@@ -48,10 +48,12 @@ def init_db() -> None:
                 project_id TEXT PRIMARY KEY,
                 title TEXT,
                 style TEXT,
-                created_at TEXT
+                created_at TEXT,
+                final_video_path TEXT
             )
             """
         )
+        _ensure_column(conn, "projects", "final_video_path", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS scenes (
@@ -107,7 +109,7 @@ def upsert_project(
             (project_id, title, style, created_at),
         )
         row = conn.execute(
-            "SELECT project_id, title, style, created_at FROM projects WHERE project_id = ?",
+            "SELECT project_id, title, style, created_at, final_video_path FROM projects WHERE project_id = ?",
             (project_id,),
         ).fetchone()
     return dict(row)
@@ -117,7 +119,7 @@ def get_project(project_id: str) -> dict[str, Any] | None:
     """Fetch a single project by ID, or None if not found."""
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT project_id, title, style, created_at FROM projects WHERE project_id = ?",
+            "SELECT project_id, title, style, created_at, final_video_path FROM projects WHERE project_id = ?",
             (project_id,),
         ).fetchone()
     return dict(row) if row is not None else None
@@ -127,9 +129,32 @@ def list_projects() -> list[dict[str, Any]]:
     """Return all saved projects, most recently created first."""
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT project_id, title, style, created_at FROM projects ORDER BY created_at DESC, rowid DESC"
+            "SELECT project_id, title, style, created_at, final_video_path FROM projects ORDER BY created_at DESC, rowid DESC"
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def update_project_final_video(
+    project_id: str,
+    final_video_path: str,
+) -> dict[str, Any] | None:
+    """Update a project's final_video_path and return the updated project row."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE projects
+            SET final_video_path = ?
+            WHERE project_id = ?
+            """,
+            (final_video_path, project_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            "SELECT project_id, title, style, created_at, final_video_path FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
 
 
 def replace_scenes(

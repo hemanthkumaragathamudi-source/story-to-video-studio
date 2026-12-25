@@ -1,5 +1,6 @@
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -7,6 +8,15 @@ from typing import Any
 def check_ffmpeg_available() -> bool:
     """Return True if ffmpeg is available on PATH."""
     return shutil.which("ffmpeg") is not None
+
+
+def _stderr_tail(stderr: str | None) -> str:
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+    return " | ".join(lines[-4:]) if lines else "Unknown FFmpeg error."
+
+
+def _escape_concat_path(path: Path) -> str:
+    return path.resolve().as_posix().replace("'", "'\\''")
 
 
 def render_scene_clip(
@@ -117,12 +127,10 @@ def render_scene_clip(
             "message": "Rendered 1280x720 24fps H.264 MP4 clip with Ken Burns motion.",
         }
 
-    # Remove empty/partial output file if FFmpeg exited with an error.
     if target.exists() and target.stat().st_size == 0:
         target.unlink()
 
-    stderr_lines = [line.strip() for line in (completed.stderr or "").splitlines() if line.strip()]
-    stderr_tail = " | ".join(stderr_lines[-4:]) if stderr_lines else "Unknown FFmpeg error."
+    tail = _stderr_tail(completed.stderr)
 
     if source.suffix.lower() == ".svg":
         return {
@@ -134,7 +142,7 @@ def render_scene_clip(
                 "This FFmpeg build could not decode the SVG placeholder keyframe directly. "
                 "Provide a PNG/JPG keyframe (or an FFmpeg build with librsvg enabled) to render an MP4 clip."
             ),
-            "details": stderr_tail,
+            "details": tail,
         }
 
     return {
@@ -143,5 +151,267 @@ def render_scene_clip(
         "ffmpeg_available": True,
         "output_path": None,
         "message": f"FFmpeg exited with code {completed.returncode}.",
-        "details": stderr_tail,
+        "details": tail,
     }
+
+
+def assemble_final_video(
+    scenes: list[dict[str, Any]],
+    output_path: str,
+) -> dict[str, Any]:
+    """Normalize and concatenate rendered scene clips (plus optional audio) into one MP4.
+
+    Never uses shell=True and cleans up all temporary segment files afterward.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    target = Path(output_path)
+
+    if ffmpeg_bin is None:
+        return {
+            "status": "ffmpeg_missing",
+            "assembled": False,
+            "ffmpeg_available": False,
+            "output_path": None,
+            "scenes_included": 0,
+            "size_bytes": 0,
+            "message": (
+                "FFmpeg is not installed or not available on PATH. "
+                "Install FFmpeg (e.g. 'winget install Gyan.FFmpeg') to export a final MP4 video."
+            ),
+        }
+
+    ordered_scenes = sorted(
+        scenes,
+        key=lambda s: int(s.get("scene_number") or 0),
+    )
+
+    valid_scenes: list[tuple[dict[str, Any], Path, Path | None]] = []
+    for scene in ordered_scenes:
+        raw_clip = scene.get("clip_path")
+        if not raw_clip:
+            continue
+        clip_file = Path(str(raw_clip))
+        if not clip_file.is_file() or clip_file.stat().st_size == 0:
+            continue
+
+        audio_file: Path | None = None
+        raw_audio = scene.get("audio_path")
+        if raw_audio:
+            candidate = Path(str(raw_audio))
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                audio_file = candidate
+
+        valid_scenes.append((scene, clip_file, audio_file))
+
+    if not valid_scenes:
+        return {
+            "status": "no_clips",
+            "assembled": False,
+            "ffmpeg_available": True,
+            "output_path": None,
+            "scenes_included": 0,
+            "size_bytes": 0,
+            "message": "No rendered MP4 scene clips found. Render at least one scene clip first.",
+        }
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".assemble_", dir=str(target.parent)))
+    segment_paths: list[Path] = []
+    norm_video_filter = (
+        "scale=1280:720:force_original_aspect_ratio=decrease,"
+        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+        "fps=24,"
+        "format=yuv420p"
+    )
+
+    try:
+        for index, (scene, clip_file, audio_file) in enumerate(valid_scenes, start=1):
+            segment_file = tmp_dir / f"segment_{index:04d}.mp4"
+            if audio_file is not None:
+                seg_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(clip_file),
+                    "-i",
+                    str(audio_file),
+                    "-vf",
+                    norm_video_filter,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    "-af",
+                    "apad",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(segment_file),
+                ]
+            else:
+                seg_cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(clip_file),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-vf",
+                    norm_video_filter,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                    "-movflags",
+                    "+faststart",
+                    str(segment_file),
+                ]
+
+            try:
+                seg_result = subprocess.run(
+                    seg_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=180,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "status": "timeout",
+                    "assembled": False,
+                    "ffmpeg_available": True,
+                    "output_path": None,
+                    "scenes_included": 0,
+                    "size_bytes": 0,
+                    "message": f"Timed out preparing scene {scene.get('scene_number', index)}.",
+                }
+            except OSError as exc:
+                return {
+                    "status": "assembly_failed",
+                    "assembled": False,
+                    "ffmpeg_available": True,
+                    "output_path": None,
+                    "scenes_included": 0,
+                    "size_bytes": 0,
+                    "message": f"Failed to launch FFmpeg: {exc}",
+                }
+
+            if (
+                seg_result.returncode != 0
+                or not segment_file.is_file()
+                or segment_file.stat().st_size == 0
+            ):
+                return {
+                    "status": "assembly_failed",
+                    "assembled": False,
+                    "ffmpeg_available": True,
+                    "output_path": None,
+                    "scenes_included": 0,
+                    "size_bytes": 0,
+                    "message": f"Failed preparing scene {scene.get('scene_number', index)}.",
+                    "details": _stderr_tail(seg_result.stderr),
+                }
+
+            segment_paths.append(segment_file)
+
+        concat_list = tmp_dir / "concat.txt"
+        concat_list.write_text(
+            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in segment_paths),
+            encoding="utf-8",
+        )
+
+        concat_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c",
+            "copy",
+            "-movflags",
+            "+faststart",
+            str(target),
+        ]
+
+        try:
+            concat_result = subprocess.run(
+                concat_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=180,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "status": "timeout",
+                "assembled": False,
+                "ffmpeg_available": True,
+                "output_path": None,
+                "scenes_included": 0,
+                "size_bytes": 0,
+                "message": "FFmpeg final concatenation timed out after 180 seconds.",
+            }
+        except OSError as exc:
+            return {
+                "status": "assembly_failed",
+                "assembled": False,
+                "ffmpeg_available": True,
+                "output_path": None,
+                "scenes_included": 0,
+                "size_bytes": 0,
+                "message": f"Failed to launch FFmpeg concat: {exc}",
+            }
+
+        if (
+            concat_result.returncode == 0
+            and target.is_file()
+            and target.stat().st_size > 0
+        ):
+            size_bytes = target.stat().st_size
+            return {
+                "status": "assembled",
+                "assembled": True,
+                "ffmpeg_available": True,
+                "output_path": str(target),
+                "scenes_included": len(segment_paths),
+                "size_bytes": size_bytes,
+                "message": f"Assembled {len(segment_paths)} scene clip(s) into final MP4 video.",
+            }
+
+        if target.exists() and target.stat().st_size == 0:
+            target.unlink()
+
+        return {
+            "status": "assembly_failed",
+            "assembled": False,
+            "ffmpeg_available": True,
+            "output_path": None,
+            "scenes_included": 0,
+            "size_bytes": 0,
+            "message": f"FFmpeg concat exited with code {concat_result.returncode}.",
+            "details": _stderr_tail(concat_result.stderr),
+        }
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)

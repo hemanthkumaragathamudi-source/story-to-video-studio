@@ -22,6 +22,7 @@ from app.models.database import (
     list_projects,
     list_scenes,
     replace_scenes,
+    update_project_final_video,
     update_scene_audio,
     update_scene_clip,
     update_scene_keyframe,
@@ -30,7 +31,11 @@ from app.models.database import (
 from app.providers.audio_provider import MockAudioProvider
 from app.providers.image_provider import MockImageProvider
 from app.services.scene_splitter import split_story_into_scenes
-from app.services.video_assembler import check_ffmpeg_available, render_scene_clip
+from app.services.video_assembler import (
+    assemble_final_video,
+    check_ffmpeg_available,
+    render_scene_clip,
+)
 
 load_dotenv()
 
@@ -643,6 +648,90 @@ async def get_project_audio(project_id: str, filename: str) -> FileResponse:
 
     if target_file.suffix.lower() == ".wav":
         media_type = "audio/wav"
+    else:
+        guessed, _ = mimetypes.guess_type(str(target_file))
+        media_type = guessed or "application/octet-stream"
+
+    return FileResponse(target_file, media_type=media_type)
+
+
+@app.post("/projects/{project_id}/export")
+async def export_project_video(project_id: str) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    repo_root = REPO_ROOT.resolve()
+    raw_scenes = list_scenes(project_id)
+    resolved_scenes: list[dict[str, Any]] = []
+    for scene in raw_scenes:
+        entry = dict(scene)
+        raw_clip = entry.get("clip_path")
+        if raw_clip:
+            clip_candidate = (repo_root / str(raw_clip)).resolve()
+            entry["clip_path"] = (
+                str(clip_candidate) if repo_root in clip_candidate.parents else None
+            )
+        raw_audio = entry.get("audio_path")
+        if raw_audio:
+            audio_candidate = (repo_root / str(raw_audio)).resolve()
+            entry["audio_path"] = (
+                str(audio_candidate) if repo_root in audio_candidate.parents else None
+            )
+        resolved_scenes.append(entry)
+
+    exports_dir = (project_dir / "exports").resolve()
+    if project_dir not in exports_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid exports path.")
+
+    output_file = (exports_dir / "final.mp4").resolve()
+    if exports_dir not in output_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid export output path.")
+
+    export_result = assemble_final_video(
+        scenes=resolved_scenes,
+        output_path=str(output_file),
+    )
+
+    updated_project = project
+    if export_result.get("assembled"):
+        relative_export_path = output_file.relative_to(REPO_ROOT).as_posix()
+        saved = update_project_final_video(
+            project_id=project_id,
+            final_video_path=relative_export_path,
+        )
+        if saved is not None:
+            updated_project = saved
+        export_result["output_path"] = relative_export_path
+
+    return {
+        "export": export_result,
+        "project": updated_project,
+    }
+
+
+@app.get("/projects/{project_id}/exports/{filename}")
+async def get_project_export(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    exports_dir = (project_dir / "exports").resolve()
+    if project_dir not in exports_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid exports path.")
+
+    target_file = (exports_dir / safe_filename).resolve()
+    if exports_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Export '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    if target_file.suffix.lower() == ".mp4":
+        media_type = "video/mp4"
     else:
         guessed, _ = mimetypes.guess_type(str(target_file))
         media_type = guessed or "application/octet-stream"
