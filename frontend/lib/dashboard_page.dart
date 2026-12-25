@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
 import 'api_client.dart';
@@ -73,6 +74,12 @@ class _DashboardPageState extends State<DashboardPage> {
   final Set<String> _generatingKeyframeKeys = <String>{};
   final Map<String, String> _keyframeErrors = <String, String>{};
   final Map<String, int> _keyframeVersions = <String, int>{};
+
+  final Set<String> _renderingClipKeys = <String>{};
+  final Map<String, RenderInfo> _renderOutcomes = <String, RenderInfo>{};
+  final Map<String, String> _renderErrors = <String, String>{};
+
+  bool? _ffmpegAvailable;
 
   HealthStatus? _health;
   bool _checkingHealth = false;
@@ -248,12 +255,94 @@ class _DashboardPageState extends State<DashboardPage> {
     setState(() {
       _health = status;
       _checkingHealth = false;
+      if (!status.isOnline) {
+        _ffmpegAvailable = null;
+      }
     });
 
     if (status.isOnline) {
-      await _loadProjects();
+      await Future.wait<void>(<Future<void>>[
+        _checkFfmpeg(),
+        _loadProjects(),
+      ]);
     } else if (_projects.isEmpty) {
       await _loadProjects();
+    }
+  }
+
+  Future<void> _checkFfmpeg() async {
+    try {
+      final available = await _api.checkFfmpegAvailable();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _ffmpegAvailable = available;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _ffmpegAvailable = null;
+      });
+    }
+  }
+
+  Future<void> _renderSceneClip(StudioProject project, Scene scene) async {
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    if (_renderingClipKeys.contains(key)) {
+      return;
+    }
+
+    setState(() {
+      _renderingClipKeys.add(key);
+      _renderErrors.remove(key);
+      _renderOutcomes.remove(key);
+    });
+
+    try {
+      final result = await _api.renderSceneClip(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      if (result.render.rendered) {
+        final idx = project.scenes.indexWhere(
+          (s) => s.sceneNumber == result.scene.sceneNumber,
+        );
+        if (idx >= 0) {
+          project.scenes[idx] = result.scene;
+        }
+      }
+
+      setState(() {
+        _renderingClipKeys.remove(key);
+        _renderOutcomes[key] = result.render;
+        _renderErrors.remove(key);
+        if (result.render.ffmpegAvailable != null) {
+          _ffmpegAvailable = result.render.ffmpegAvailable;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _renderingClipKeys.remove(key);
+        _renderErrors[key] = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _renderingClipKeys.remove(key);
+        _renderErrors[key] = 'Unable to render scene clip: $e';
+      });
     }
   }
 
@@ -929,6 +1018,60 @@ class _DashboardPageState extends State<DashboardPage> {
             ],
           ),
           const Spacer(),
+          Tooltip(
+            message: _ffmpegAvailable == null
+                ? 'Endpoint: ${_api.baseUrl}/system/ffmpeg (status unavailable)'
+                : _ffmpegAvailable!
+                    ? 'FFmpeg is installed and ready on PATH.'
+                    : 'FFmpeg was not detected on PATH.',
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(
+                  color: _ffmpegAvailable == true
+                      ? _Palette.borderStrong
+                      : _Palette.border,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 7,
+                    height: 7,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: _ffmpegAvailable == true
+                          ? _Palette.ink
+                          : Colors.transparent,
+                      border: Border.all(
+                        color: _ffmpegAvailable == true
+                            ? _Palette.ink
+                            : _Palette.inkMuted,
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 7),
+                  Text(
+                    _ffmpegAvailable == null
+                        ? 'FFmpeg: --'
+                        : _ffmpegAvailable!
+                            ? 'FFmpeg: Ready'
+                            : 'FFmpeg: Missing',
+                    style: const TextStyle(
+                      color: _Palette.ink,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
           Tooltip(
             message: health?.errorMessage ??
                 'Endpoint: ${_api.baseUrl}/health\nStatus: $statusLabel',
@@ -1752,6 +1895,11 @@ class _DashboardPageState extends State<DashboardPage> {
     final keyframeFilename = scene.keyframeFilename;
     final keyframeVersion = _keyframeVersions[key];
 
+    final isRenderingClip = _renderingClipKeys.contains(key);
+    final renderOutcome = _renderOutcomes[key];
+    final renderError = _renderErrors[key];
+    final clipFilename = scene.clipFilename;
+
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
@@ -1903,6 +2051,34 @@ class _DashboardPageState extends State<DashboardPage> {
                           : 'Regenerate Keyframe',
                 ),
               ),
+              const SizedBox(width: 8),
+              Tooltip(
+                message: keyframeFilename == null
+                    ? 'Generate a keyframe first before rendering a clip.'
+                    : 'Render a 1280×720 24fps MP4 clip with FFmpeg.',
+                child: FilledButton.icon(
+                  onPressed: (isRenderingClip || keyframeFilename == null)
+                      ? null
+                      : () => _renderSceneClip(project, scene),
+                  icon: isRenderingClip
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: _Palette.inverseInk,
+                          ),
+                        )
+                      : const Icon(Icons.movie_creation_outlined, size: 16),
+                  label: Text(
+                    isRenderingClip
+                        ? 'Rendering...'
+                        : clipFilename == null
+                            ? 'Render Clip'
+                            : 'Re-render Clip',
+                  ),
+                ),
+              ),
               if (keyframeFilename != null) ...<Widget>[
                 const SizedBox(width: 10),
                 Expanded(
@@ -1919,6 +2095,153 @@ class _DashboardPageState extends State<DashboardPage> {
               ],
             ],
           ),
+          if (clipFilename != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const Icon(
+                    Icons.check_circle_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          'Clip ready: $clipFilename',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: _Palette.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        SelectableText(
+                          _api.clipUrl(project.id, clipFilename),
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy clip URL',
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(
+                          text: _api.clipUrl(project.id, clipFilename),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 15),
+                    color: _Palette.ink,
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (renderError != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.error_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SelectableText(
+                      renderError,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (renderOutcome != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(
+                  color: renderOutcome.rendered
+                      ? _Palette.borderStrong
+                      : _Palette.border,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(
+                    renderOutcome.rendered
+                        ? Icons.check_rounded
+                        : Icons.info_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            _buildTag(renderOutcome.status, filled: false),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          renderOutcome.message,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                        if (renderOutcome.details != null) ...<Widget>[
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            renderOutcome.details!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (keyframeError != null) ...<Widget>[
             const SizedBox(height: 10),
             Container(

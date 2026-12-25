@@ -510,6 +510,87 @@ class StudioApiClient {
     }
   }
 
+  String clipUrl(String projectId, String filename) {
+    return '$baseUrl/projects/${Uri.encodeComponent(projectId)}/clips/${Uri.encodeComponent(filename)}';
+  }
+
+  Future<bool> checkFfmpegAvailable() async {
+    try {
+      final response = await _client
+          .get(_endpoint('/system/ffmpeg'))
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode != 200) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to check FFmpeg status (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /system/ffmpeg.',
+        );
+      }
+
+      return decoded['ffmpeg_available'] == true;
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Checking FFmpeg availability timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /system/ffmpeg: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to check FFmpeg availability: $e');
+    }
+  }
+
+  Future<RenderResult> renderSceneClip({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    try {
+      final response = await _client
+          .post(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/render',
+            ),
+          )
+          .timeout(const Duration(seconds: 120));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to render scene clip (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /render.',
+        );
+      }
+
+      return RenderResult.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Rendering scene clip timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /render: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to render scene clip: $e');
+    }
+  }
+
   void dispose() {
     _client.close();
   }

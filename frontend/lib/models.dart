@@ -120,6 +120,7 @@ class Scene {
     required this.cameraAngle,
     required this.durationSeconds,
     this.keyframePath,
+    this.clipPath,
   });
 
   final int? id;
@@ -131,15 +132,20 @@ class Scene {
   final String cameraAngle;
   final int durationSeconds;
   final String? keyframePath;
+  final String? clipPath;
 
-  String? get keyframeFilename {
-    final raw = keyframePath?.trim();
+  String? _extractBasename(String? path) {
+    final raw = path?.trim();
     if (raw == null || raw.isEmpty) {
       return null;
     }
     final segments = raw.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
     return segments.isEmpty ? null : segments.last;
   }
+
+  String? get keyframeFilename => _extractBasename(keyframePath);
+
+  String? get clipFilename => _extractBasename(clipPath);
 
   factory Scene.fromJson(Map<String, dynamic> json) {
     int parseInt(dynamic value, {int fallback = 0}) {
@@ -153,6 +159,7 @@ class Scene {
     }
 
     final rawKeyframe = json['keyframe_path']?.toString().trim();
+    final rawClip = json['clip_path']?.toString().trim();
 
     return Scene(
       id: json['id'] == null ? null : parseInt(json['id']),
@@ -165,6 +172,77 @@ class Scene {
       durationSeconds: parseInt(json['duration_seconds'], fallback: 3),
       keyframePath:
           (rawKeyframe == null || rawKeyframe.isEmpty) ? null : rawKeyframe,
+      clipPath: (rawClip == null || rawClip.isEmpty) ? null : rawClip,
+    );
+  }
+}
+
+@immutable
+class RenderInfo {
+  const RenderInfo({
+    required this.status,
+    required this.rendered,
+    required this.message,
+    this.ffmpegAvailable,
+    this.outputPath,
+    this.details,
+  });
+
+  final String status;
+  final bool rendered;
+  final String message;
+  final bool? ffmpegAvailable;
+  final String? outputPath;
+  final String? details;
+
+  factory RenderInfo.fromJson(Map<String, dynamic> json) {
+    final rawOutput = json['output_path']?.toString().trim();
+    final rawDetails = json['details']?.toString().trim();
+    final rawFfmpeg = json['ffmpeg_available'];
+
+    return RenderInfo(
+      status: (json['status'] ?? 'unknown').toString(),
+      rendered: json['rendered'] == true,
+      message: (json['message'] ?? '').toString(),
+      ffmpegAvailable: rawFfmpeg is bool ? rawFfmpeg : null,
+      outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
+      details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
+    );
+  }
+}
+
+@immutable
+class RenderResult {
+  const RenderResult({
+    required this.render,
+    required this.scene,
+  });
+
+  final RenderInfo render;
+  final Scene scene;
+
+  factory RenderResult.fromJson(Map<String, dynamic> json) {
+    final rawRender = json['render'];
+    final rawScene = json['scene'];
+    return RenderResult(
+      render: rawRender is Map<String, dynamic>
+          ? RenderInfo.fromJson(rawRender)
+          : const RenderInfo(
+              status: 'unknown',
+              rendered: false,
+              message: 'No render details returned by backend.',
+            ),
+      scene: rawScene is Map<String, dynamic>
+          ? Scene.fromJson(rawScene)
+          : const Scene(
+              projectId: '',
+              sceneNumber: 1,
+              title: '',
+              narration: '',
+              visualPrompt: '',
+              cameraAngle: 'medium shot',
+              durationSeconds: 3,
+            ),
     );
   }
 }
