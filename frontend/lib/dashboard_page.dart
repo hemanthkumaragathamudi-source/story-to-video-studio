@@ -34,6 +34,8 @@ class _DashboardPageState extends State<DashboardPage> {
   late final bool _ownsApiClient;
   late final ApiKeyStorage _keyStorage;
   final TextEditingController _titleController = TextEditingController();
+  final TextEditingController _storyFilenameController =
+      TextEditingController();
 
   final Map<ApiKeyProvider, TextEditingController> _keyControllers =
       <ApiKeyProvider, TextEditingController>{
@@ -51,6 +53,13 @@ class _DashboardPageState extends State<DashboardPage> {
 
   final List<StudioProject> _projects = <StudioProject>[];
   String? _selectedProjectId;
+  bool _loadingProjects = false;
+  bool _creatingProject = false;
+  String? _projectsLoadError;
+
+  bool _loadingScenes = false;
+  bool _generatingScenes = false;
+  String? _scenesError;
 
   HealthStatus? _health;
   bool _checkingHealth = false;
@@ -69,6 +78,7 @@ class _DashboardPageState extends State<DashboardPage> {
     _api = widget.apiClient ?? StudioApiClient();
     _keyStorage = widget.apiKeyStorage ?? ApiKeyStorage();
     _titleController.addListener(() => setState(() {}));
+    _storyFilenameController.addListener(() => setState(() {}));
     for (final controller in _keyControllers.values) {
       controller.addListener(() => setState(() {}));
     }
@@ -80,6 +90,7 @@ class _DashboardPageState extends State<DashboardPage> {
   void dispose() {
     _keysFeedbackTimer?.cancel();
     _titleController.dispose();
+    _storyFilenameController.dispose();
     for (final controller in _keyControllers.values) {
       controller.dispose();
     }
@@ -219,9 +230,209 @@ class _DashboardPageState extends State<DashboardPage> {
       _health = status;
       _checkingHealth = false;
     });
+
+    if (status.isOnline) {
+      await _loadProjects();
+    } else if (_projects.isEmpty) {
+      await _loadProjects();
+    }
   }
 
-  void _createProject() {
+  Future<void> _loadProjects() async {
+    if (_loadingProjects) {
+      return;
+    }
+    setState(() {
+      _loadingProjects = true;
+      _projectsLoadError = null;
+    });
+
+    try {
+      final fetched = await _api.listProjects();
+      if (!mounted) {
+        return;
+      }
+
+      // Preserve in-memory upload history & last split filename across refreshes.
+      final existingById = <String, StudioProject>{
+        for (final project in _projects) project.id: project,
+      };
+      final merged = fetched.map((project) {
+        final previous = existingById[project.id];
+        if (previous != null) {
+          project.uploads.addAll(previous.uploads);
+          project.scenes.addAll(previous.scenes);
+          project.lastSplitFilename = previous.lastSplitFilename;
+        }
+        return project;
+      }).toList();
+
+      String? nextSelectedId = _selectedProjectId;
+      if (nextSelectedId == null ||
+          !merged.any((p) => p.id == nextSelectedId)) {
+        nextSelectedId = merged.isNotEmpty ? merged.first.id : null;
+      }
+
+      setState(() {
+        _projects
+          ..clear()
+          ..addAll(merged);
+        _selectedProjectId = nextSelectedId;
+        _loadingProjects = false;
+        _projectsLoadError = null;
+      });
+
+      if (nextSelectedId != null) {
+        await _fetchProjectScenes(nextSelectedId);
+      }
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loadingProjects = false;
+        _projectsLoadError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loadingProjects = false;
+        _projectsLoadError = 'Unable to load projects: $e';
+      });
+    }
+  }
+
+  Future<void> _selectProject(StudioProject project) async {
+    setState(() {
+      _selectedProjectId = project.id;
+      _lastUploadResult = null;
+      _uploadError = null;
+      _scenesError = null;
+      _storyFilenameController.text = project.latestStoryFilename ?? '';
+    });
+    await _fetchProjectScenes(project.id);
+  }
+
+  Future<void> _fetchProjectScenes(String projectId) async {
+    setState(() {
+      _loadingScenes = true;
+      _scenesError = null;
+    });
+
+    try {
+      final scenes = await _api.getProjectScenes(projectId);
+      if (!mounted) {
+        return;
+      }
+
+      for (final project in _projects) {
+        if (project.id == projectId) {
+          project.scenes
+            ..clear()
+            ..addAll(scenes);
+          break;
+        }
+      }
+
+      if (_selectedProjectId != projectId) {
+        return;
+      }
+
+      setState(() {
+        _loadingScenes = false;
+        _scenesError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _loadingScenes = false;
+        _scenesError = e.message;
+      });
+    } catch (e) {
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _loadingScenes = false;
+        _scenesError = 'Unable to load scenes: $e';
+      });
+    }
+  }
+
+  Future<void> _generateScenes() async {
+    final project = _selectedProject;
+    if (project == null || _generatingScenes) {
+      return;
+    }
+
+    final manualFilename = _storyFilenameController.text.trim();
+    final filename = manualFilename.isNotEmpty
+        ? manualFilename
+        : project.latestStoryFilename;
+
+    setState(() {
+      _generatingScenes = true;
+      _scenesError = null;
+    });
+
+    try {
+      final result = await _api.splitStoryIntoScenes(
+        projectId: project.id,
+        filename: filename,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      project.scenes
+        ..clear()
+        ..addAll(result.scenes);
+      project.lastSplitFilename = result.filename;
+
+      if (_selectedProjectId != project.id) {
+        setState(() {
+          _generatingScenes = false;
+        });
+        return;
+      }
+
+      if (_storyFilenameController.text.trim().isEmpty &&
+          result.filename.isNotEmpty) {
+        _storyFilenameController.text = result.filename;
+      }
+
+      setState(() {
+        _generatingScenes = false;
+        _scenesError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingScenes = false;
+        _scenesError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingScenes = false;
+        _scenesError = 'Unable to generate scenes: $e';
+      });
+    }
+  }
+
+  Future<void> _createProject() async {
+    if (_creatingProject) {
+      return;
+    }
+
     final title = _titleController.text.trim();
     if (title.isEmpty) {
       setState(() {
@@ -231,20 +442,54 @@ class _DashboardPageState extends State<DashboardPage> {
     }
 
     final id = buildUniqueProjectId(title, _projects.map((p) => p.id));
-    final project = StudioProject(
-      id: id,
-      title: title,
-      createdAt: DateTime.now(),
-    );
 
     setState(() {
-      _projects.insert(0, project);
-      _selectedProjectId = project.id;
+      _creatingProject = true;
       _projectError = null;
-      _lastUploadResult = null;
-      _uploadError = null;
-      _titleController.clear();
     });
+
+    try {
+      final created = await _api.createProject(
+        projectId: id,
+        title: title,
+        style: 'anime',
+      );
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _projects.removeWhere((p) => p.id == created.id);
+        _projects.insert(0, created);
+        _selectedProjectId = created.id;
+        _creatingProject = false;
+        _projectError = null;
+        _projectsLoadError = null;
+        _lastUploadResult = null;
+        _uploadError = null;
+        _scenesError = null;
+        _storyFilenameController.clear();
+        _titleController.clear();
+      });
+
+      await _fetchProjectScenes(created.id);
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _creatingProject = false;
+        _projectError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _creatingProject = false;
+        _projectError = 'Failed to create project: $e';
+      });
+    }
   }
 
   Future<void> _pickFile() async {
@@ -320,6 +565,9 @@ class _DashboardPageState extends State<DashboardPage> {
 
       setState(() {
         project.uploads.insert(0, result);
+        if (isStoryFilename(result.filename)) {
+          _storyFilenameController.text = result.filename;
+        }
         _lastUploadResult = result;
         _isUploading = false;
       });
@@ -564,6 +812,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 12),
           TextField(
             controller: _titleController,
+            enabled: !_creatingProject,
             onSubmitted: (_) => _createProject(),
             decoration: InputDecoration(
               labelText: 'Project title',
@@ -620,9 +869,18 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           const SizedBox(height: 14),
           FilledButton.icon(
-            onPressed: _createProject,
-            icon: const Icon(Icons.add, size: 16),
-            label: const Text('Create Project'),
+            onPressed: _creatingProject ? null : _createProject,
+            icon: _creatingProject
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _Palette.inverseInk,
+                    ),
+                  )
+                : const Icon(Icons.add, size: 16),
+            label: Text(_creatingProject ? 'Creating...' : 'Create Project'),
           ),
         ],
       ),
@@ -633,7 +891,7 @@ class _DashboardPageState extends State<DashboardPage> {
     final header = Row(
       children: <Widget>[
         const Text(
-          'LOCAL PROJECTS',
+          'SAVED PROJECTS',
           style: TextStyle(
             fontSize: 11,
             fontWeight: FontWeight.w700,
@@ -642,15 +900,25 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
         ),
         const Spacer(),
-        Text(
-          '${_projects.length}',
-          style: const TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w700,
-            fontFamily: 'monospace',
-            color: _Palette.inkMuted,
+        if (_loadingProjects)
+          const SizedBox(
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(
+              strokeWidth: 1.5,
+              color: _Palette.ink,
+            ),
+          )
+        else
+          Text(
+            '${_projects.length}',
+            style: const TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              fontFamily: 'monospace',
+              color: _Palette.inkMuted,
+            ),
           ),
-        ),
       ],
     );
 
@@ -667,9 +935,12 @@ class _DashboardPageState extends State<DashboardPage> {
               border: Border.all(color: _Palette.border),
               borderRadius: BorderRadius.circular(6),
             ),
-            child: const Text(
-              'No local projects yet. Create one above to upload a story or comic pages.',
-              style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+            child: Text(
+              _loadingProjects
+                  ? 'Loading saved projects...'
+                  : _projectsLoadError ??
+                      'No saved projects yet. Create one above to upload a story or comic pages.',
+              style: const TextStyle(fontSize: 12, color: _Palette.inkMuted),
             ),
           ),
         ],
@@ -680,13 +951,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final project = _projects[index];
       final isSelected = project.id == _selectedProjectId;
       return InkWell(
-        onTap: () {
-          setState(() {
-            _selectedProjectId = project.id;
-            _lastUploadResult = null;
-            _uploadError = null;
-          });
-        },
+        onTap: () => _selectProject(project),
         borderRadius: BorderRadius.circular(6),
         child: Container(
           padding: const EdgeInsets.all(12),
@@ -805,11 +1070,308 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildUploadCard(project),
           const SizedBox(height: 20),
+          _buildStoryboardCard(project),
+          const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
         ],
         const SizedBox(height: 20),
         _buildApiKeysSettingsCard(),
       ],
+    );
+  }
+
+  Widget _buildStoryboardCard(StudioProject project) {
+    final activeFilename = _storyFilenameController.text.trim().isNotEmpty
+        ? _storyFilenameController.text.trim()
+        : project.latestStoryFilename;
+    final canGenerate = !_generatingScenes &&
+        (activeFilename != null || project.scenes.isNotEmpty);
+    final totalSeconds = project.scenes.fold<int>(
+      0,
+      (sum, scene) => sum + scene.durationSeconds,
+    );
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.view_agenda_outlined,
+                size: 16,
+                color: _Palette.inkSecondary,
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'STORYBOARD SCENES',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              if (project.scenes.isNotEmpty)
+                Text(
+                  '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: _Palette.inkMuted,
+                  ),
+                ),
+              const Spacer(),
+              FilledButton.icon(
+                onPressed: canGenerate ? _generateScenes : null,
+                icon: _generatingScenes
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.inverseInk,
+                        ),
+                      )
+                    : const Icon(Icons.auto_awesome_mosaic_outlined, size: 16),
+                label: Text(
+                  _generatingScenes ? 'Generating...' : 'Generate Scenes',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              Expanded(
+                child: TextField(
+                  controller: _storyFilenameController,
+                  enabled: !_generatingScenes,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: _Palette.ink,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'Story filename (.txt / .md)',
+                    hintText: 'Auto-filled on upload or enter existing filename',
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (activeFilename == null && project.scenes.isEmpty) ...<Widget>[
+            const SizedBox(height: 8),
+            const Text(
+              'Upload a .txt or .md story file above (or enter an already-uploaded filename) to enable Generate Scenes.',
+              style: TextStyle(fontSize: 11, color: _Palette.inkMuted),
+            ),
+          ],
+          if (_loadingScenes || _generatingScenes) ...<Widget>[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: _Palette.ink,
+              backgroundColor: _Palette.subtle,
+            ),
+          ],
+          if (_scenesError != null) ...<Widget>[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong, width: 1.2),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.error_outline,
+                    size: 16,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SelectableText(
+                      _scenesError!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          if (!_loadingScenes && project.scenes.isEmpty)
+            Container(
+              padding: const EdgeInsets.all(16),
+              decoration: BoxDecoration(
+                color: _Palette.bg,
+                border: Border.all(color: _Palette.border),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: const Text(
+                'No scenes generated for this project yet.',
+                style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+              ),
+            )
+          else
+            Column(
+              children: <Widget>[
+                for (var i = 0; i < project.scenes.length; i++) ...<Widget>[
+                  _buildSceneCard(project.scenes[i]),
+                  if (i < project.scenes.length - 1) const SizedBox(height: 12),
+                ],
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSceneCard(Scene scene) {
+    final numberText = scene.sceneNumber.toString().padLeft(2, '0');
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _Palette.bg,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: _Palette.ink,
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Text(
+                  'SCENE $numberText',
+                  style: const TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 0.8,
+                    fontFamily: 'monospace',
+                    color: _Palette.inverseInk,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  scene.title,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: _Palette.ink,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              _buildTag(scene.cameraAngle, filled: false),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: _Palette.surface,
+                  border: Border.all(color: _Palette.border),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    const Icon(
+                      Icons.schedule_outlined,
+                      size: 12,
+                      color: _Palette.inkSecondary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${scene.durationSeconds}s',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        fontFamily: 'monospace',
+                        color: _Palette.ink,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          const Text(
+            'NARRATION',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.0,
+              color: _Palette.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 4),
+          SelectableText(
+            scene.narration,
+            style: const TextStyle(
+              fontSize: 13,
+              height: 1.45,
+              color: _Palette.ink,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: _Palette.surface,
+              border: Border.all(color: _Palette.border),
+              borderRadius: BorderRadius.circular(4),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  'VISUAL PROMPT',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.0,
+                    color: _Palette.inkMuted,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  scene.visualPrompt,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.4,
+                    fontFamily: 'monospace',
+                    color: _Palette.inkSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 

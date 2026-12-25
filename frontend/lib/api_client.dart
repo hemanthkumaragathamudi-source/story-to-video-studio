@@ -27,6 +27,19 @@ class StudioApiClient {
 
   Uri _endpoint(String path) => Uri.parse('$baseUrl$path');
 
+  String _extractErrorDetail(http.Response response, String fallback) {
+    String detail = response.body.trim();
+    try {
+      final parsed = jsonDecode(response.body);
+      if (parsed is Map<String, dynamic> && parsed['detail'] != null) {
+        detail = parsed['detail'].toString();
+      }
+    } catch (_) {
+      // Keep raw response body if it is not JSON.
+    }
+    return detail.isEmpty ? fallback : 'HTTP ${response.statusCode}: $detail';
+  }
+
   Future<HealthStatus> checkHealth() async {
     final now = DateTime.now();
     try {
@@ -40,7 +53,8 @@ class StudioApiClient {
           status: 'error',
           providerMode: 'unknown',
           checkedAt: now,
-          errorMessage: 'HTTP ${response.statusCode}: ${response.reasonPhrase ?? 'Unexpected response'}',
+          errorMessage:
+              'HTTP ${response.statusCode}: ${response.reasonPhrase ?? 'Unexpected response'}',
         );
       }
 
@@ -95,6 +109,87 @@ class StudioApiClient {
     }
   }
 
+  Future<List<StudioProject>> listProjects() async {
+    try {
+      final response = await _client
+          .get(_endpoint('/projects'))
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode != 200) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to load projects (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! List) {
+        throw const ApiException('Unexpected non-list response from /projects.');
+      }
+
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(StudioProject.fromJson)
+          .toList();
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Loading projects timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /projects: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to load projects: $e');
+    }
+  }
+
+  Future<StudioProject> createProject({
+    required String projectId,
+    required String title,
+    String style = 'anime',
+  }) async {
+    try {
+      final response = await _client
+          .post(
+            _endpoint('/projects'),
+            headers: const <String, String>{'Content-Type': 'application/json'},
+            body: jsonEncode(<String, String>{
+              'project_id': projectId,
+              'title': title,
+              'style': style,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to create project (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException('Unexpected non-object response from /projects.');
+      }
+
+      return StudioProject.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Creating project timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /projects: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to create project: $e');
+    }
+  }
+
   Future<UploadResult> uploadFile({
     required String projectId,
     required String filename,
@@ -130,19 +225,11 @@ class StudioApiClient {
       final response = await http.Response.fromStream(streamed);
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
-        String detail = response.body.trim();
-        try {
-          final parsed = jsonDecode(response.body);
-          if (parsed is Map<String, dynamic> && parsed['detail'] != null) {
-            detail = parsed['detail'].toString();
-          }
-        } catch (_) {
-          // Keep raw response body if it is not JSON.
-        }
         throw ApiException(
-          detail.isEmpty
-              ? 'Upload failed with HTTP ${response.statusCode}.'
-              : 'HTTP ${response.statusCode}: $detail',
+          _extractErrorDetail(
+            response,
+            'Upload failed with HTTP ${response.statusCode}.',
+          ),
           statusCode: response.statusCode,
         );
       }
@@ -161,6 +248,87 @@ class StudioApiClient {
       throw ApiException('Invalid JSON returned by backend: ${e.message}');
     } catch (e) {
       throw ApiException('Upload failed: $e');
+    }
+  }
+
+  Future<SplitResult> splitStoryIntoScenes({
+    required String projectId,
+    String? filename,
+  }) async {
+    final trimmedFilename = filename?.trim();
+    final body = (trimmedFilename != null && trimmedFilename.isNotEmpty)
+        ? <String, dynamic>{'filename': trimmedFilename}
+        : <String, dynamic>{};
+
+    try {
+      final response = await _client
+          .post(
+            _endpoint('/projects/${Uri.encodeComponent(projectId)}/split'),
+            headers: const <String, String>{'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to generate scenes (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException('Unexpected non-object response from /split.');
+      }
+
+      return SplitResult.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Generating scenes timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /split: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to generate scenes: $e');
+    }
+  }
+
+  Future<List<Scene>> getProjectScenes(String projectId) async {
+    try {
+      final response = await _client
+          .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/scenes'))
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode != 200) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to load scenes (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! List) {
+        throw const ApiException('Unexpected non-list response from /scenes.');
+      }
+
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(Scene.fromJson)
+          .toList();
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Loading scenes timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /scenes: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to load scenes: $e');
     }
   }
 

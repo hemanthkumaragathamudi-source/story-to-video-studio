@@ -11,6 +11,17 @@ const List<String> kAllowedUploadExtensions = <String>[
   'pdf',
 ];
 
+const List<String> kStoryExtensions = <String>['txt', 'md'];
+
+bool isStoryFilename(String filename) {
+  final dot = filename.lastIndexOf('.');
+  if (dot < 0 || dot == filename.length - 1) {
+    return false;
+  }
+  final ext = filename.substring(dot + 1).toLowerCase();
+  return kStoryExtensions.contains(ext);
+}
+
 @immutable
 class HealthStatus {
   const HealthStatus({
@@ -58,6 +69,88 @@ class UploadResult {
   }
 }
 
+@immutable
+class Scene {
+  const Scene({
+    this.id,
+    required this.projectId,
+    required this.sceneNumber,
+    required this.title,
+    required this.narration,
+    required this.visualPrompt,
+    required this.cameraAngle,
+    required this.durationSeconds,
+  });
+
+  final int? id;
+  final String projectId;
+  final int sceneNumber;
+  final String title;
+  final String narration;
+  final String visualPrompt;
+  final String cameraAngle;
+  final int durationSeconds;
+
+  factory Scene.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic value, {int fallback = 0}) {
+      if (value is int) {
+        return value;
+      }
+      if (value is num) {
+        return value.toInt();
+      }
+      return int.tryParse(value?.toString() ?? '') ?? fallback;
+    }
+
+    return Scene(
+      id: json['id'] == null ? null : parseInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      sceneNumber: parseInt(json['scene_number'], fallback: 1),
+      title: (json['title'] ?? '').toString(),
+      narration: (json['narration'] ?? '').toString(),
+      visualPrompt: (json['visual_prompt'] ?? '').toString(),
+      cameraAngle: (json['camera_angle'] ?? 'medium shot').toString(),
+      durationSeconds: parseInt(json['duration_seconds'], fallback: 3),
+    );
+  }
+}
+
+@immutable
+class SplitResult {
+  const SplitResult({
+    required this.projectId,
+    required this.filename,
+    required this.sceneCount,
+    required this.scenes,
+  });
+
+  final String projectId;
+  final String filename;
+  final int sceneCount;
+  final List<Scene> scenes;
+
+  factory SplitResult.fromJson(Map<String, dynamic> json) {
+    final rawScenes = json['scenes'];
+    final scenes = rawScenes is List
+        ? rawScenes
+            .whereType<Map<String, dynamic>>()
+            .map(Scene.fromJson)
+            .toList()
+        : <Scene>[];
+    final countValue = json['scene_count'];
+    final sceneCount = countValue is int
+        ? countValue
+        : int.tryParse(countValue?.toString() ?? '') ?? scenes.length;
+
+    return SplitResult(
+      projectId: (json['project_id'] ?? '').toString(),
+      filename: (json['filename'] ?? '').toString(),
+      sceneCount: sceneCount,
+      scenes: scenes,
+    );
+  }
+}
+
 class StudioProject {
   StudioProject({
     required this.id,
@@ -65,13 +158,42 @@ class StudioProject {
     required this.createdAt,
     this.styleTag = kFixedAnimeStyleTag,
     List<UploadResult>? uploads,
-  }) : uploads = uploads ?? <UploadResult>[];
+    List<Scene>? scenes,
+    this.lastSplitFilename,
+  })  : uploads = uploads ?? <UploadResult>[],
+        scenes = scenes ?? <Scene>[];
 
   final String id;
   final String title;
   final String styleTag;
   final DateTime createdAt;
   final List<UploadResult> uploads;
+  final List<Scene> scenes;
+  String? lastSplitFilename;
+
+  String? get latestStoryFilename {
+    for (final upload in uploads) {
+      if (isStoryFilename(upload.filename)) {
+        return upload.filename;
+      }
+    }
+    return lastSplitFilename;
+  }
+
+  factory StudioProject.fromJson(Map<String, dynamic> json) {
+    final rawStyle = (json['style'] ?? kFixedAnimeStyleTag).toString().trim();
+    final rawCreatedAt = json['created_at']?.toString();
+    final parsedCreatedAt = rawCreatedAt != null
+        ? DateTime.tryParse(rawCreatedAt)?.toLocal()
+        : null;
+
+    return StudioProject(
+      id: (json['project_id'] ?? '').toString(),
+      title: (json['title'] ?? '').toString(),
+      styleTag: rawStyle.isEmpty ? kFixedAnimeStyleTag : rawStyle,
+      createdAt: parsedCreatedAt ?? DateTime.now(),
+    );
+  }
 }
 
 /// Converts a human-readable title into a URL-safe project_id that matches
