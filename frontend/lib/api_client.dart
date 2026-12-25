@@ -514,6 +514,106 @@ class StudioApiClient {
     return '$baseUrl/projects/${Uri.encodeComponent(projectId)}/clips/${Uri.encodeComponent(filename)}';
   }
 
+  String audioUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/audio/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
+  }
+
+  Future<Scene> uploadSceneKeyframe({
+    required String projectId,
+    required int sceneNumber,
+    required String filePath,
+  }) async {
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/keyframe/upload',
+    );
+    final request = http.MultipartRequest('POST', uri);
+
+    try {
+      request.files.add(
+        await http.MultipartFile.fromPath('file', filePath),
+      );
+
+      final streamed = await _client
+          .send(request)
+          .timeout(const Duration(seconds: 60));
+      final response = await http.Response.fromStream(streamed);
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to upload keyframe (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /keyframe/upload.',
+        );
+      }
+
+      return Scene.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Uploading keyframe timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /keyframe/upload: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to upload keyframe: $e');
+    }
+  }
+
+  Future<AudioResult> generateSceneAudio({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    try {
+      final response = await _client
+          .post(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/audio',
+            ),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to generate audio (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /audio.',
+        );
+      }
+
+      return AudioResult.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Generating audio timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /audio: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to generate audio: $e');
+    }
+  }
+
   Future<bool> checkFfmpegAvailable() async {
     try {
       final response = await _client

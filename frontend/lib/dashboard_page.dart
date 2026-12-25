@@ -72,8 +72,14 @@ class _DashboardPageState extends State<DashboardPage> {
   String? _charactersError;
 
   final Set<String> _generatingKeyframeKeys = <String>{};
+  final Set<String> _uploadingKeyframeKeys = <String>{};
   final Map<String, String> _keyframeErrors = <String, String>{};
   final Map<String, int> _keyframeVersions = <String, int>{};
+
+  final Set<String> _generatingAudioKeys = <String>{};
+  final Map<String, AudioInfo> _audioOutcomes = <String, AudioInfo>{};
+  final Map<String, String> _audioErrors = <String, String>{};
+  final Map<String, int> _audioVersions = <String, int>{};
 
   final Set<String> _renderingClipKeys = <String>{};
   final Map<String, RenderInfo> _renderOutcomes = <String, RenderInfo>{};
@@ -628,6 +634,144 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _generatingKeyframeKeys.remove(key);
         _keyframeErrors[key] = 'Unable to generate keyframe: $e';
+      });
+    }
+  }
+
+  Future<void> _uploadKeyframeImage(StudioProject project, Scene scene) async {
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    if (_uploadingKeyframeKeys.contains(key)) {
+      return;
+    }
+
+    setState(() {
+      _keyframeErrors.remove(key);
+    });
+
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select PNG/JPG keyframe for Scene ${scene.sceneNumber}',
+        type: FileType.custom,
+        allowedExtensions: const <String>['png', 'jpg', 'jpeg'],
+      );
+
+      if (picked == null || !mounted) {
+        return;
+      }
+
+      final filePath = picked.path;
+      if (filePath == null || filePath.isEmpty) {
+        setState(() {
+          _keyframeErrors[key] =
+              'Selected file does not have a local disk path.';
+        });
+        return;
+      }
+
+      final ext = (picked.extension ?? '').toLowerCase();
+      if (!const <String>['png', 'jpg', 'jpeg'].contains(ext)) {
+        setState(() {
+          _keyframeErrors[key] =
+              'Unsupported keyframe type ".$ext". Allowed: .png, .jpg, .jpeg.';
+        });
+        return;
+      }
+
+      setState(() {
+        _uploadingKeyframeKeys.add(key);
+        _keyframeErrors.remove(key);
+      });
+
+      final updated = await _api.uploadSceneKeyframe(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+        filePath: filePath,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final idx = project.scenes.indexWhere(
+        (s) => s.sceneNumber == updated.sceneNumber,
+      );
+      if (idx >= 0) {
+        project.scenes[idx] = updated;
+      }
+
+      setState(() {
+        _uploadingKeyframeKeys.remove(key);
+        _keyframeErrors.remove(key);
+        _renderOutcomes.remove(key);
+        _renderErrors.remove(key);
+        _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadingKeyframeKeys.remove(key);
+        _keyframeErrors[key] = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadingKeyframeKeys.remove(key);
+        _keyframeErrors[key] = 'Unable to upload keyframe: $e';
+      });
+    }
+  }
+
+  Future<void> _generateSceneAudio(StudioProject project, Scene scene) async {
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    if (_generatingAudioKeys.contains(key)) {
+      return;
+    }
+
+    setState(() {
+      _generatingAudioKeys.add(key);
+      _audioErrors.remove(key);
+    });
+
+    try {
+      final result = await _api.generateSceneAudio(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final idx = project.scenes.indexWhere(
+        (s) => s.sceneNumber == result.scene.sceneNumber,
+      );
+      if (idx >= 0) {
+        project.scenes[idx] = result.scene;
+      }
+
+      setState(() {
+        _generatingAudioKeys.remove(key);
+        _audioOutcomes[key] = result.audio;
+        _audioErrors.remove(key);
+        _audioVersions[key] = DateTime.now().millisecondsSinceEpoch;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingAudioKeys.remove(key);
+        _audioErrors[key] = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingAudioKeys.remove(key);
+        _audioErrors[key] = 'Unable to generate audio: $e';
       });
     }
   }
@@ -1891,9 +2035,16 @@ class _DashboardPageState extends State<DashboardPage> {
     final numberText = scene.sceneNumber.toString().padLeft(2, '0');
     final key = _sceneKey(project.id, scene.sceneNumber);
     final isGeneratingKeyframe = _generatingKeyframeKeys.contains(key);
+    final isUploadingKeyframe = _uploadingKeyframeKeys.contains(key);
     final keyframeError = _keyframeErrors[key];
     final keyframeFilename = scene.keyframeFilename;
     final keyframeVersion = _keyframeVersions[key];
+
+    final isGeneratingAudio = _generatingAudioKeys.contains(key);
+    final audioOutcome = _audioOutcomes[key];
+    final audioError = _audioErrors[key];
+    final audioFilename = scene.audioFilename;
+    final audioVersion = _audioVersions[key];
 
     final isRenderingClip = _renderingClipKeys.contains(key);
     final renderOutcome = _renderOutcomes[key];
@@ -2027,10 +2178,13 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
           ),
           const SizedBox(height: 12),
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               OutlinedButton.icon(
-                onPressed: isGeneratingKeyframe
+                onPressed: (isGeneratingKeyframe || isUploadingKeyframe)
                     ? null
                     : () => _generateKeyframe(project, scene),
                 icon: isGeneratingKeyframe
@@ -2051,10 +2205,49 @@ class _DashboardPageState extends State<DashboardPage> {
                           : 'Regenerate Keyframe',
                 ),
               ),
-              const SizedBox(width: 8),
+              OutlinedButton.icon(
+                onPressed: (isUploadingKeyframe || isGeneratingKeyframe)
+                    ? null
+                    : () => _uploadKeyframeImage(project, scene),
+                icon: isUploadingKeyframe
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      )
+                    : const Icon(Icons.upload_outlined, size: 16),
+                label: Text(
+                  isUploadingKeyframe ? 'Uploading...' : 'Upload Keyframe',
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: isGeneratingAudio
+                    ? null
+                    : () => _generateSceneAudio(project, scene),
+                icon: isGeneratingAudio
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      )
+                    : const Icon(Icons.graphic_eq_outlined, size: 16),
+                label: Text(
+                  isGeneratingAudio
+                      ? 'Generating Audio...'
+                      : audioFilename == null
+                          ? 'Generate Audio'
+                          : 'Regenerate Audio',
+                ),
+              ),
               Tooltip(
                 message: keyframeFilename == null
-                    ? 'Generate a keyframe first before rendering a clip.'
+                    ? 'Generate or upload a keyframe first before rendering a clip.'
                     : 'Render a 1280×720 24fps MP4 clip with FFmpeg.',
                 child: FilledButton.icon(
                   onPressed: (isRenderingClip || keyframeFilename == null)
@@ -2079,22 +2272,117 @@ class _DashboardPageState extends State<DashboardPage> {
                   ),
                 ),
               ),
-              if (keyframeFilename != null) ...<Widget>[
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    scene.keyframePath ?? keyframeFilename,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontFamily: 'monospace',
-                      color: _Palette.inkMuted,
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
+          if (keyframeFilename != null) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                fontFamily: 'monospace',
+                color: _Palette.inkMuted,
+              ),
+            ),
+          ],
+          if (audioFilename != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const Icon(
+                    Icons.volume_up_outlined,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          'Audio ready: $audioFilename'
+                          '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: _Palette.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        SelectableText(
+                          _api.audioUrl(
+                            project.id,
+                            audioFilename,
+                            version: audioVersion,
+                          ),
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy audio URL',
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(
+                          text: _api.audioUrl(
+                            project.id,
+                            audioFilename,
+                            version: audioVersion,
+                          ),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 15),
+                    color: _Palette.ink,
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (audioError != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.error_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SelectableText(
+                      audioError,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
           if (clipFilename != null) ...<Widget>[
             const SizedBox(height: 10),
             Container(
@@ -2272,38 +2560,76 @@ class _DashboardPageState extends State<DashboardPage> {
                     border: Border.all(color: _Palette.borderStrong),
                     borderRadius: BorderRadius.circular(4),
                   ),
-                  child: SvgPicture.network(
-                    _api.keyframeUrl(
-                      project.id,
-                      keyframeFilename,
-                      version: keyframeVersion,
-                    ),
-                    fit: BoxFit.contain,
-                    placeholderBuilder: (_) => const Center(
-                      child: SizedBox(
-                        width: 22,
-                        height: 22,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: _Palette.inverseInk,
-                        ),
-                      ),
-                    ),
-                    errorBuilder: (_, error, _) => Center(
-                      child: Padding(
-                        padding: const EdgeInsets.all(16),
-                        child: Text(
-                          'Unable to preview keyframe SVG.\n$error',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontFamily: 'monospace',
-                            color: _Palette.inverseInk,
+                  child: scene.isSvgKeyframe
+                      ? SvgPicture.network(
+                          _api.keyframeUrl(
+                            project.id,
+                            keyframeFilename,
+                            version: keyframeVersion,
+                          ),
+                          fit: BoxFit.contain,
+                          placeholderBuilder: (_) => const Center(
+                            child: SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: _Palette.inverseInk,
+                              ),
+                            ),
+                          ),
+                          errorBuilder: (_, error, _) => Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(
+                                'Unable to preview keyframe SVG.\n$error',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontFamily: 'monospace',
+                                  color: _Palette.inverseInk,
+                                ),
+                              ),
+                            ),
+                          ),
+                        )
+                      : Image.network(
+                          _api.keyframeUrl(
+                            project.id,
+                            keyframeFilename,
+                            version: keyframeVersion,
+                          ),
+                          fit: BoxFit.contain,
+                          loadingBuilder: (context, child, loadingProgress) {
+                            if (loadingProgress == null) {
+                              return child;
+                            }
+                            return const Center(
+                              child: SizedBox(
+                                width: 22,
+                                height: 22,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: _Palette.inverseInk,
+                                ),
+                              ),
+                            );
+                          },
+                          errorBuilder: (_, error, _) => Center(
+                            child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Text(
+                                'Unable to preview keyframe image.\n$error',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontFamily: 'monospace',
+                                  color: _Palette.inverseInk,
+                                ),
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
                 ),
               ),
             ),

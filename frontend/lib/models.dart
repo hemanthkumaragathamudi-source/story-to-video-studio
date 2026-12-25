@@ -121,6 +121,7 @@ class Scene {
     required this.durationSeconds,
     this.keyframePath,
     this.clipPath,
+    this.audioPath,
   });
 
   final int? id;
@@ -133,6 +134,7 @@ class Scene {
   final int durationSeconds;
   final String? keyframePath;
   final String? clipPath;
+  final String? audioPath;
 
   String? _extractBasename(String? path) {
     final raw = path?.trim();
@@ -147,6 +149,13 @@ class Scene {
 
   String? get clipFilename => _extractBasename(clipPath);
 
+  String? get audioFilename => _extractBasename(audioPath);
+
+  bool get isSvgKeyframe {
+    final name = keyframeFilename?.toLowerCase();
+    return name != null && name.endsWith('.svg');
+  }
+
   factory Scene.fromJson(Map<String, dynamic> json) {
     int parseInt(dynamic value, {int fallback = 0}) {
       if (value is int) {
@@ -160,6 +169,7 @@ class Scene {
 
     final rawKeyframe = json['keyframe_path']?.toString().trim();
     final rawClip = json['clip_path']?.toString().trim();
+    final rawAudio = json['audio_path']?.toString().trim();
 
     return Scene(
       id: json['id'] == null ? null : parseInt(json['id']),
@@ -173,6 +183,80 @@ class Scene {
       keyframePath:
           (rawKeyframe == null || rawKeyframe.isEmpty) ? null : rawKeyframe,
       clipPath: (rawClip == null || rawClip.isEmpty) ? null : rawClip,
+      audioPath: (rawAudio == null || rawAudio.isEmpty) ? null : rawAudio,
+    );
+  }
+}
+
+@immutable
+class AudioInfo {
+  const AudioInfo({
+    required this.status,
+    required this.provider,
+    required this.message,
+    this.outputPath,
+    this.voicePreset,
+    this.durationSeconds,
+  });
+
+  final String status;
+  final String provider;
+  final String message;
+  final String? outputPath;
+  final String? voicePreset;
+  final double? durationSeconds;
+
+  factory AudioInfo.fromJson(Map<String, dynamic> json) {
+    final rawOutput = json['output_path']?.toString().trim();
+    final rawVoice = json['voice_preset']?.toString().trim();
+    final rawDuration = json['duration_seconds'];
+    final duration = rawDuration is num
+        ? rawDuration.toDouble()
+        : double.tryParse(rawDuration?.toString() ?? '');
+
+    return AudioInfo(
+      status: (json['status'] ?? 'unknown').toString(),
+      provider: (json['provider'] ?? 'mock').toString(),
+      message: (json['message'] ?? '').toString(),
+      outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
+      voicePreset: (rawVoice == null || rawVoice.isEmpty) ? null : rawVoice,
+      durationSeconds: duration,
+    );
+  }
+}
+
+@immutable
+class AudioResult {
+  const AudioResult({
+    required this.audio,
+    required this.scene,
+  });
+
+  final AudioInfo audio;
+  final Scene scene;
+
+  factory AudioResult.fromJson(Map<String, dynamic> json) {
+    final rawAudio = json['audio'];
+    final rawScene = json['scene'];
+    return AudioResult(
+      audio: rawAudio is Map<String, dynamic>
+          ? AudioInfo.fromJson(rawAudio)
+          : const AudioInfo(
+              status: 'unknown',
+              provider: 'mock',
+              message: 'No audio details returned by backend.',
+            ),
+      scene: rawScene is Map<String, dynamic>
+          ? Scene.fromJson(rawScene)
+          : const Scene(
+              projectId: '',
+              sceneNumber: 1,
+              title: '',
+              narration: '',
+              visualPrompt: '',
+              cameraAngle: 'medium shot',
+              durationSeconds: 3,
+            ),
     );
   }
 }
