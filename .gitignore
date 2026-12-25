@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.env
+*.db
+
+# Project storage (keep .gitkeep)
+storage/projects/*
+!storage/projects/.gitkeep
+
+# Flutter
+build/
+.dart_tool/
