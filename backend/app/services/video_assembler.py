@@ -60,13 +60,15 @@ def render_scene_clip(
     total_frames = duration * fps
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    # Subtle centered Ken Burns zoom from 1.0x up to 1.12x.
+    # Pre-scale to 3840x2160 (3x) before zoompan for sub-pixel smoothness,
+    # then apply a gentle centered Ken Burns zoom from 1.0x up to 1.10x at 1280x720.
     video_filter = (
-        "scale=1280:720:force_original_aspect_ratio=increase,"
-        "crop=1280:720,"
-        f"zoompan=z='min(zoom+0.001,1.12)':"
+        "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,"
+        "crop=3840:2160,"
+        f"zoompan=z='min(zoom+0.0008,1.10)':"
         f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
         f"d={total_frames}:s=1280x720:fps={fps},"
+        "setsar=1,"
         "format=yuv420p"
     )
 
