@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import 'api_client.dart';
 import 'models.dart';
+import 'services/api_key_storage.dart';
 
 class _Palette {
   static const Color bg = Color(0xFFF7F7F7);
@@ -17,9 +20,10 @@ class _Palette {
 }
 
 class DashboardPage extends StatefulWidget {
-  const DashboardPage({super.key, this.apiClient});
+  const DashboardPage({super.key, this.apiClient, this.apiKeyStorage});
 
   final StudioApiClient? apiClient;
+  final ApiKeyStorage? apiKeyStorage;
 
   @override
   State<DashboardPage> createState() => _DashboardPageState();
@@ -28,7 +32,22 @@ class DashboardPage extends StatefulWidget {
 class _DashboardPageState extends State<DashboardPage> {
   late final StudioApiClient _api;
   late final bool _ownsApiClient;
+  late final ApiKeyStorage _keyStorage;
   final TextEditingController _titleController = TextEditingController();
+
+  final Map<ApiKeyProvider, TextEditingController> _keyControllers =
+      <ApiKeyProvider, TextEditingController>{
+    for (final provider in ApiKeyProvider.values)
+      provider: TextEditingController(),
+  };
+  final Map<ApiKeyProvider, bool> _keyVisible = <ApiKeyProvider, bool>{
+    for (final provider in ApiKeyProvider.values) provider: false,
+  };
+  bool _loadingKeys = true;
+  bool _savingKeys = false;
+  String? _keysFeedback;
+  String? _keysError;
+  Timer? _keysFeedbackTimer;
 
   final List<StudioProject> _projects = <StudioProject>[];
   String? _selectedProjectId;
@@ -48,17 +67,130 @@ class _DashboardPageState extends State<DashboardPage> {
     super.initState();
     _ownsApiClient = widget.apiClient == null;
     _api = widget.apiClient ?? StudioApiClient();
+    _keyStorage = widget.apiKeyStorage ?? ApiKeyStorage();
     _titleController.addListener(() => setState(() {}));
+    for (final controller in _keyControllers.values) {
+      controller.addListener(() => setState(() {}));
+    }
     _checkBackendHealth();
+    _loadApiKeys();
   }
 
   @override
   void dispose() {
+    _keysFeedbackTimer?.cancel();
     _titleController.dispose();
+    for (final controller in _keyControllers.values) {
+      controller.dispose();
+    }
     if (_ownsApiClient) {
       _api.dispose();
     }
     super.dispose();
+  }
+
+  void _showKeysFeedback(String message) {
+    _keysFeedbackTimer?.cancel();
+    setState(() {
+      _keysFeedback = message;
+      _keysError = null;
+    });
+    _keysFeedbackTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _keysFeedback = null;
+      });
+    });
+  }
+
+  Future<void> _loadApiKeys() async {
+    try {
+      final stored = await _keyStorage.loadAll();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        for (final provider in ApiKeyProvider.values) {
+          _keyControllers[provider]!.text = stored[provider] ?? '';
+        }
+        _loadingKeys = false;
+        _keysError = null;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loadingKeys = false;
+        _keysError = 'Unable to load saved keys from secure storage.';
+      });
+    }
+  }
+
+  Future<void> _saveApiKeys() async {
+    if (_savingKeys) {
+      return;
+    }
+    setState(() {
+      _savingKeys = true;
+      _keysError = null;
+      _keysFeedback = null;
+    });
+    try {
+      final values = <ApiKeyProvider, String>{
+        for (final provider in ApiKeyProvider.values)
+          provider: _keyControllers[provider]!.text,
+      };
+      await _keyStorage.saveAll(values);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingKeys = false;
+      });
+      _showKeysFeedback('Keys saved locally.');
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingKeys = false;
+        _keysError = 'Unable to save keys to secure storage.';
+      });
+    }
+  }
+
+  Future<void> _clearApiKey(ApiKeyProvider provider) async {
+    if (_savingKeys) {
+      return;
+    }
+    setState(() {
+      _savingKeys = true;
+      _keysError = null;
+      _keysFeedback = null;
+    });
+    try {
+      await _keyStorage.clearKey(provider);
+      if (!mounted) {
+        return;
+      }
+      _keyControllers[provider]!.clear();
+      setState(() {
+        _keyVisible[provider] = false;
+        _savingKeys = false;
+      });
+      _showKeysFeedback('${provider.label} cleared.');
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingKeys = false;
+        _keysError = 'Unable to clear ${provider.label}.';
+      });
+    }
   }
 
   StudioProject? get _selectedProject {
@@ -675,6 +807,203 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
         ],
+        const SizedBox(height: 20),
+        _buildApiKeysSettingsCard(),
+      ],
+    );
+  }
+
+  Widget _buildApiKeysSettingsCard() {
+    final configuredCount = _keyControllers.values
+        .where((controller) => controller.text.trim().isNotEmpty)
+        .length;
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.key_outlined,
+                size: 16,
+                color: _Palette.inkSecondary,
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'SETTINGS — API KEYS (OPTIONAL)',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '$configuredCount / ${ApiKeyProvider.values.length} set',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: _Palette.inkMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Leave empty to stay in Free / Mock mode.',
+            style: TextStyle(
+              fontSize: 12,
+              color: _Palette.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 16),
+          if (_loadingKeys)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 12),
+              child: LinearProgressIndicator(
+                minHeight: 2,
+                color: _Palette.ink,
+                backgroundColor: _Palette.subtle,
+              ),
+            )
+          else ...<Widget>[
+            for (var i = 0; i < ApiKeyProvider.values.length; i++) ...<Widget>[
+              _buildApiKeyRow(ApiKeyProvider.values[i]),
+              if (i < ApiKeyProvider.values.length - 1)
+                const SizedBox(height: 10),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              children: <Widget>[
+                FilledButton.icon(
+                  onPressed: _savingKeys ? null : _saveApiKeys,
+                  icon: _savingKeys
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: _Palette.inverseInk,
+                          ),
+                        )
+                      : const Icon(Icons.save_outlined, size: 16),
+                  label: Text(_savingKeys ? 'Saving...' : 'Save Keys'),
+                ),
+                const SizedBox(width: 12),
+                if (_keysFeedback != null)
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: <Widget>[
+                      const Icon(
+                        Icons.check_rounded,
+                        size: 15,
+                        color: _Palette.ink,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        _keysFeedback!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: _Palette.ink,
+                        ),
+                      ),
+                    ],
+                  )
+                else if (_keysError != null)
+                  Expanded(
+                    child: Text(
+                      _keysError!,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: _Palette.ink,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildApiKeyRow(ApiKeyProvider provider) {
+    final controller = _keyControllers[provider]!;
+    final isVisible = _keyVisible[provider] ?? false;
+    final hasValue = controller.text.isNotEmpty;
+
+    return Row(
+      children: <Widget>[
+        SizedBox(
+          width: 148,
+          child: Text(
+            provider.label,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: _Palette.ink,
+            ),
+          ),
+        ),
+        const SizedBox(width: 12),
+        Expanded(
+          child: TextField(
+            controller: controller,
+            obscureText: !isVisible,
+            enableSuggestions: false,
+            autocorrect: false,
+            enabled: !_savingKeys,
+            style: const TextStyle(
+              fontSize: 12,
+              fontFamily: 'monospace',
+              color: _Palette.ink,
+            ),
+            decoration: InputDecoration(
+              hintText: 'Not configured',
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  IconButton(
+                    tooltip: isVisible ? 'Hide key' : 'Show key',
+                    onPressed: () {
+                      setState(() {
+                        _keyVisible[provider] = !isVisible;
+                      });
+                    },
+                    icon: Icon(
+                      isVisible
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 16,
+                      color: _Palette.inkSecondary,
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Clear ${provider.label}',
+                    onPressed:
+                        (!hasValue || _savingKeys) ? null : () => _clearApiKey(provider),
+                    icon: Icon(
+                      Icons.close_rounded,
+                      size: 16,
+                      color: hasValue ? _Palette.ink : _Palette.inkMuted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ],
     );
   }
