@@ -1,0 +1,1217 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+
+import 'api_client.dart';
+import 'models.dart';
+
+class _Palette {
+  static const Color bg = Color(0xFFF7F7F7);
+  static const Color surface = Color(0xFFFFFFFF);
+  static const Color subtle = Color(0xFFF0F0F0);
+  static const Color border = Color(0xFFE0E0E0);
+  static const Color borderStrong = Color(0xFF1A1A1A);
+  static const Color ink = Color(0xFF0A0A0A);
+  static const Color inkSecondary = Color(0xFF595959);
+  static const Color inkMuted = Color(0xFF8C8C8C);
+  static const Color inverseInk = Color(0xFFFFFFFF);
+}
+
+class DashboardPage extends StatefulWidget {
+  const DashboardPage({super.key, this.apiClient});
+
+  final StudioApiClient? apiClient;
+
+  @override
+  State<DashboardPage> createState() => _DashboardPageState();
+}
+
+class _DashboardPageState extends State<DashboardPage> {
+  late final StudioApiClient _api;
+  late final bool _ownsApiClient;
+  final TextEditingController _titleController = TextEditingController();
+
+  final List<StudioProject> _projects = <StudioProject>[];
+  String? _selectedProjectId;
+
+  HealthStatus? _health;
+  bool _checkingHealth = false;
+
+  PlatformFile? _selectedFile;
+  int? _selectedFileSize;
+  bool _isUploading = false;
+  UploadResult? _lastUploadResult;
+  String? _uploadError;
+  String? _projectError;
+
+  @override
+  void initState() {
+    super.initState();
+    _ownsApiClient = widget.apiClient == null;
+    _api = widget.apiClient ?? StudioApiClient();
+    _titleController.addListener(() => setState(() {}));
+    _checkBackendHealth();
+  }
+
+  @override
+  void dispose() {
+    _titleController.dispose();
+    if (_ownsApiClient) {
+      _api.dispose();
+    }
+    super.dispose();
+  }
+
+  StudioProject? get _selectedProject {
+    if (_selectedProjectId == null) {
+      return null;
+    }
+    for (final project in _projects) {
+      if (project.id == _selectedProjectId) {
+        return project;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _checkBackendHealth() async {
+    setState(() {
+      _checkingHealth = true;
+    });
+
+    final status = await _api.checkHealth();
+    if (!mounted) {
+      return;
+    }
+
+    setState(() {
+      _health = status;
+      _checkingHealth = false;
+    });
+  }
+
+  void _createProject() {
+    final title = _titleController.text.trim();
+    if (title.isEmpty) {
+      setState(() {
+        _projectError = 'Enter a project title to continue.';
+      });
+      return;
+    }
+
+    final id = buildUniqueProjectId(title, _projects.map((p) => p.id));
+    final project = StudioProject(
+      id: id,
+      title: title,
+      createdAt: DateTime.now(),
+    );
+
+    setState(() {
+      _projects.insert(0, project);
+      _selectedProjectId = project.id;
+      _projectError = null;
+      _lastUploadResult = null;
+      _uploadError = null;
+      _titleController.clear();
+    });
+  }
+
+  Future<void> _pickFile() async {
+    setState(() {
+      _uploadError = null;
+    });
+
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select story or comic file',
+        type: FileType.custom,
+        allowedExtensions: kAllowedUploadExtensions,
+      );
+
+      if (picked == null || !mounted) {
+        return;
+      }
+
+      final ext = picked.extension?.toLowerCase() ?? '';
+      if (!kAllowedUploadExtensions.contains(ext)) {
+        setState(() {
+          _uploadError =
+              'Unsupported file type ".$ext". Allowed: ${kAllowedUploadExtensions.map((e) => '.$e').join(', ')}.';
+        });
+        return;
+      }
+
+      final size = picked.lengthSync() ?? await picked.length();
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        _selectedFile = picked;
+        _selectedFileSize = size;
+        _lastUploadResult = null;
+        _uploadError = null;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadError = 'Failed to open file picker: $e';
+      });
+    }
+  }
+
+  Future<void> _uploadSelectedFile() async {
+    final project = _selectedProject;
+    final file = _selectedFile;
+    if (project == null || file == null || _isUploading) {
+      return;
+    }
+
+    setState(() {
+      _isUploading = true;
+      _uploadError = null;
+      _lastUploadResult = null;
+    });
+
+    try {
+      final result = await _api.uploadFile(
+        projectId: project.id,
+        filename: file.name,
+        filePath: file.path,
+        readBytes: file.readAsBytes,
+      );
+
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        project.uploads.insert(0, result);
+        _lastUploadResult = result;
+        _isUploading = false;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadError = e.message;
+        _isUploading = false;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadError = 'Unexpected upload error: $e';
+        _isUploading = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: _Palette.bg,
+      body: Column(
+        children: <Widget>[
+          _buildTopBar(),
+          const Divider(height: 1, thickness: 1, color: _Palette.border),
+          Expanded(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final isWide = constraints.maxWidth >= 820;
+                if (isWide) {
+                  return Row(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: <Widget>[
+                      SizedBox(
+                        width: 320,
+                        child: _buildSidebar(),
+                      ),
+                      const VerticalDivider(
+                        width: 1,
+                        thickness: 1,
+                        color: _Palette.border,
+                      ),
+                      Expanded(child: _buildWorkspace()),
+                    ],
+                  );
+                }
+
+                return ListView(
+                  padding: const EdgeInsets.all(20),
+                  children: <Widget>[
+                    _buildCreateProjectCard(),
+                    const SizedBox(height: 16),
+                    _buildProjectsListCard(scrollable: false),
+                    const SizedBox(height: 20),
+                    _buildWorkspaceContent(),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTopBar() {
+    final health = _health;
+    final isOnline = health?.isOnline ?? false;
+    final statusLabel = _checkingHealth
+        ? 'Checking...'
+        : health == null
+            ? 'Unknown'
+            : isOnline
+                ? 'Online'
+                : 'Offline';
+    final modeLabel = health?.providerMode ?? 'unknown';
+
+    return Container(
+      height: 64,
+      color: _Palette.surface,
+      padding: const EdgeInsets.symmetric(horizontal: 24),
+      child: Row(
+        children: <Widget>[
+          Container(
+            width: 28,
+            height: 28,
+            decoration: BoxDecoration(
+              color: _Palette.ink,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            alignment: Alignment.center,
+            child: const Text(
+              'S',
+              style: TextStyle(
+                color: _Palette.inverseInk,
+                fontWeight: FontWeight.w700,
+                fontSize: 15,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          const Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                'STORY TO VIDEO STUDIO',
+                style: TextStyle(
+                  color: _Palette.ink,
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.4,
+                ),
+              ),
+              Text(
+                'Local Desktop Workspace',
+                style: TextStyle(
+                  color: _Palette.inkMuted,
+                  fontSize: 11,
+                ),
+              ),
+            ],
+          ),
+          const Spacer(),
+          Tooltip(
+            message: health?.errorMessage ??
+                'Endpoint: ${_api.baseUrl}/health\nStatus: $statusLabel',
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(
+                  color: isOnline ? _Palette.borderStrong : _Palette.border,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isOnline ? _Palette.ink : Colors.transparent,
+                      border: Border.all(
+                        color: isOnline ? _Palette.ink : _Palette.inkMuted,
+                        width: 1.5,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Text(
+                    'Backend: $statusLabel',
+                    style: const TextStyle(
+                      color: _Palette.ink,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Container(width: 1, height: 12, color: _Palette.border),
+                  const SizedBox(width: 10),
+                  Text(
+                    'mode: $modeLabel',
+                    style: const TextStyle(
+                      color: _Palette.inkSecondary,
+                      fontSize: 12,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            onPressed: _checkingHealth ? null : _checkBackendHealth,
+            tooltip: 'Refresh backend health',
+            icon: _checkingHealth
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _Palette.ink,
+                    ),
+                  )
+                : const Icon(Icons.refresh, size: 18),
+            color: _Palette.ink,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSidebar() {
+    return Container(
+      color: _Palette.surface,
+      padding: const EdgeInsets.all(20),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          _buildCreateProjectCard(),
+          const SizedBox(height: 20),
+          Expanded(child: _buildProjectsListCard(scrollable: true)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCreateProjectCard() {
+    final previewTitle = _titleController.text.trim();
+    final previewId = previewTitle.isEmpty
+        ? 'auto-generated on create'
+        : buildUniqueProjectId(previewTitle, _projects.map((p) => p.id));
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const Text(
+            'NEW PROJECT',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.2,
+              color: _Palette.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _titleController,
+            onSubmitted: (_) => _createProject(),
+            decoration: InputDecoration(
+              labelText: 'Project title',
+              hintText: 'e.g. Rooftop Duel Ch. 1',
+              errorText: _projectError,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              const Text(
+                'ID:',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: _Palette.inkMuted,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  previewId,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontFamily: 'monospace',
+                    color: previewTitle.isEmpty
+                        ? _Palette.inkMuted
+                        : _Palette.ink,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: <Widget>[
+              const Text(
+                'Style:',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: _Palette.inkMuted,
+                ),
+              ),
+              const SizedBox(width: 8),
+              _buildTag(kFixedAnimeStyleTag, filled: false),
+              const SizedBox(width: 6),
+              const Text(
+                '(fixed)',
+                style: TextStyle(fontSize: 11, color: _Palette.inkMuted),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            onPressed: _createProject,
+            icon: const Icon(Icons.add, size: 16),
+            label: const Text('Create Project'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProjectsListCard({required bool scrollable}) {
+    final header = Row(
+      children: <Widget>[
+        const Text(
+          'LOCAL PROJECTS',
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 1.2,
+            color: _Palette.inkSecondary,
+          ),
+        ),
+        const Spacer(),
+        Text(
+          '${_projects.length}',
+          style: const TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w700,
+            fontFamily: 'monospace',
+            color: _Palette.inkMuted,
+          ),
+        ),
+      ],
+    );
+
+    if (_projects.isEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          header,
+          const SizedBox(height: 12),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: _Palette.bg,
+              border: Border.all(color: _Palette.border),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: const Text(
+              'No local projects yet. Create one above to upload a story or comic pages.',
+              style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+            ),
+          ),
+        ],
+      );
+    }
+
+    Widget buildItem(int index) {
+      final project = _projects[index];
+      final isSelected = project.id == _selectedProjectId;
+      return InkWell(
+        onTap: () {
+          setState(() {
+            _selectedProjectId = project.id;
+            _lastUploadResult = null;
+            _uploadError = null;
+          });
+        },
+        borderRadius: BorderRadius.circular(6),
+        child: Container(
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: isSelected ? _Palette.ink : _Palette.surface,
+            border: Border.all(
+              color: isSelected ? _Palette.ink : _Palette.border,
+            ),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                project.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: isSelected ? _Palette.inverseInk : _Palette.ink,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                project.id,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: isSelected
+                      ? const Color(0xFFBDBDBD)
+                      : _Palette.inkMuted,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: <Widget>[
+                  _buildTag(
+                    project.styleTag,
+                    filled: isSelected,
+                    inverted: isSelected,
+                  ),
+                  const Spacer(),
+                  Text(
+                    '${project.uploads.length} file${project.uploads.length == 1 ? '' : 's'}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: isSelected
+                          ? const Color(0xFFD9D9D9)
+                          : _Palette.inkSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        header,
+        const SizedBox(height: 12),
+        if (scrollable)
+          Expanded(
+            child: ListView.separated(
+              itemCount: _projects.length,
+              separatorBuilder: (_, _) => const SizedBox(height: 8),
+              itemBuilder: (_, index) => buildItem(index),
+            ),
+          )
+        else
+          Column(
+            children: <Widget>[
+              for (var i = 0; i < _projects.length; i++) ...<Widget>[
+                buildItem(i),
+                if (i < _projects.length - 1) const SizedBox(height: 8),
+              ],
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _buildWorkspace() {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(28),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 860),
+          child: _buildWorkspaceContent(),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildWorkspaceContent() {
+    final health = _health;
+    final project = _selectedProject;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        if (health != null && !health.isOnline) ...<Widget>[
+          _buildOfflineBanner(health),
+          const SizedBox(height: 20),
+        ],
+        if (project == null)
+          _buildEmptyWorkspace()
+        else ...<Widget>[
+          _buildProjectHeaderCard(project),
+          const SizedBox(height: 20),
+          _buildUploadCard(project),
+          const SizedBox(height: 20),
+          _buildUploadsHistoryCard(project),
+        ],
+      ],
+    );
+  }
+
+  Widget _buildOfflineBanner(HealthStatus health) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.borderStrong, width: 1.2),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Icon(Icons.error_outline, size: 18, color: _Palette.ink),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                const Text(
+                  'Backend is offline',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                    color: _Palette.ink,
+                  ),
+                ),
+                const SizedBox(height: 3),
+                Text(
+                  health.errorMessage ??
+                      'Could not connect to ${_api.baseUrl}/health.',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: _Palette.inkSecondary,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  'Last checked at ${formatClockTime(health.checkedAt)}',
+                  style: const TextStyle(
+                    fontSize: 11,
+                    color: _Palette.inkMuted,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          OutlinedButton(
+            onPressed: _checkingHealth ? null : _checkBackendHealth,
+            child: const Text('Retry'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildEmptyWorkspace() {
+    return Container(
+      padding: const EdgeInsets.symmetric(vertical: 72, horizontal: 32),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: const Column(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: <Widget>[
+          Icon(Icons.folder_outlined, size: 36, color: _Palette.inkMuted),
+          SizedBox(height: 14),
+          Text(
+            'No project selected',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: _Palette.ink,
+            ),
+          ),
+          SizedBox(height: 6),
+          Text(
+            'Create a local project on the left to generate a URL-safe project ID and upload story or comic files.',
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 13,
+              color: _Palette.inkSecondary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildProjectHeaderCard(StudioProject project) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  project.title,
+                  style: const TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.w700,
+                    color: _Palette.ink,
+                    letterSpacing: -0.3,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: _Palette.subtle,
+                        borderRadius: BorderRadius.circular(4),
+                        border: Border.all(color: _Palette.border),
+                      ),
+                      child: Text(
+                        'project_id: ${project.id}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontFamily: 'monospace',
+                          color: _Palette.ink,
+                        ),
+                      ),
+                    ),
+                    _buildTag(project.styleTag, filled: false),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 12),
+          Text(
+            'Created ${formatClockTime(project.createdAt)}',
+            style: const TextStyle(
+              fontSize: 11,
+              fontFamily: 'monospace',
+              color: _Palette.inkMuted,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUploadCard(StudioProject project) {
+    final file = _selectedFile;
+    final endpointText = '${_api.baseUrl}/projects/${project.id}/upload';
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          const Text(
+            'UPLOAD SOURCE FILE',
+            style: TextStyle(
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.2,
+              color: _Palette.inkSecondary,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Stories (.txt, .md) or comic pages (.png, .jpg, .jpeg, .pdf)  →  POST $endpointText',
+            style: const TextStyle(
+              fontSize: 12,
+              color: _Palette.inkMuted,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Container(
+            padding: const EdgeInsets.all(16),
+            decoration: BoxDecoration(
+              color: _Palette.bg,
+              border: Border.all(color: _Palette.border),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Row(
+              children: <Widget>[
+                const Icon(
+                  Icons.upload_file_outlined,
+                  size: 22,
+                  color: _Palette.ink,
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: file == null
+                      ? const Text(
+                          'No file selected.',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: _Palette.inkSecondary,
+                          ),
+                        )
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              file.name,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '${(file.extension ?? 'file').toUpperCase()}'
+                              '${_selectedFileSize != null ? '  ·  ${formatBytes(_selectedFileSize!)}' : ''}',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                color: _Palette.inkMuted,
+                              ),
+                            ),
+                          ],
+                        ),
+                ),
+                const SizedBox(width: 12),
+                OutlinedButton(
+                  onPressed: _isUploading ? null : _pickFile,
+                  child: Text(file == null ? 'Choose File' : 'Change'),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: (file == null || _isUploading)
+                      ? null
+                      : _uploadSelectedFile,
+                  child: Text(_isUploading ? 'Uploading...' : 'Upload'),
+                ),
+              ],
+            ),
+          ),
+          if (_isUploading) ...<Widget>[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: _Palette.ink,
+              backgroundColor: _Palette.subtle,
+            ),
+          ],
+          if (_uploadError != null) ...<Widget>[
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong, width: 1.2),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.close_rounded,
+                    size: 16,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        const Text(
+                          'Upload failed',
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: _Palette.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        SelectableText(
+                          _uploadError!,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_lastUploadResult != null) ...<Widget>[
+            const SizedBox(height: 14),
+            _buildUploadSuccessBox(_lastUploadResult!),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUploadSuccessBox(UploadResult result) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: _Palette.subtle,
+        border: Border.all(color: _Palette.borderStrong),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          const Row(
+            children: <Widget>[
+              Icon(Icons.check_rounded, size: 16, color: _Palette.ink),
+              SizedBox(width: 6),
+              Text(
+                'Upload complete — Backend response',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: _Palette.ink,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _buildKeyValue('project_id', result.projectId),
+          _buildKeyValue('filename', result.filename),
+          _buildKeyValue('path', result.path),
+          _buildKeyValue(
+            'size_bytes',
+            '${result.sizeBytes} (${formatBytes(result.sizeBytes)})',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildKeyValue(String key, String value) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 100,
+            child: Text(
+              key,
+              style: const TextStyle(
+                fontSize: 12,
+                fontFamily: 'monospace',
+                color: _Palette.inkMuted,
+              ),
+            ),
+          ),
+          Expanded(
+            child: SelectableText(
+              value,
+              style: const TextStyle(
+                fontSize: 12,
+                fontFamily: 'monospace',
+                color: _Palette.ink,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildUploadsHistoryCard(StudioProject project) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Text(
+                'UPLOADED FILES',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${project.uploads.length}',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  fontFamily: 'monospace',
+                  color: _Palette.inkMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (project.uploads.isEmpty)
+            const Text(
+              'No files uploaded to this project yet.',
+              style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: project.uploads.length,
+              separatorBuilder: (_, _) => const Divider(
+                height: 16,
+                thickness: 1,
+                color: _Palette.border,
+              ),
+              itemBuilder: (_, index) {
+                final item = project.uploads[index];
+                return Row(
+                  children: <Widget>[
+                    const Icon(
+                      Icons.description_outlined,
+                      size: 18,
+                      color: _Palette.inkSecondary,
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text(
+                            item.filename,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: _Palette.ink,
+                            ),
+                          ),
+                          Text(
+                            item.path,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      formatBytes(item.sizeBytes),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontFamily: 'monospace',
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Text(
+                      formatClockTime(item.uploadedAt),
+                      style: const TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: _Palette.inkMuted,
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTag(
+    String label, {
+    required bool filled,
+    bool inverted = false,
+  }) {
+    final bg = inverted
+        ? _Palette.inverseInk
+        : filled
+            ? _Palette.ink
+            : _Palette.subtle;
+    final fg = inverted
+        ? _Palette.ink
+        : filled
+            ? _Palette.inverseInk
+            : _Palette.ink;
+    final border = inverted ? _Palette.inverseInk : _Palette.border;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        border: Border.all(color: border),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Text(
+        label.toUpperCase(),
+        style: TextStyle(
+          fontSize: 10,
+          fontWeight: FontWeight.w700,
+          letterSpacing: 0.8,
+          color: fg,
+        ),
+      ),
+    );
+  }
+}
