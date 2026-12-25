@@ -1,8 +1,23 @@
+import json
 import math
 import re
+import urllib.error
+import urllib.request
+from typing import Any
 
 HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
 BLANK_LINE_SPLIT_RE = re.compile(r"\n\s*\n+")
+CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+GEMINI_MODEL = "gemini-helium"
+GROQ_MODEL = "openai/gpt-oss-120b"
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+
+def _redact(message: str, secret: str) -> str:
+    if not secret:
+        return message
+    return message.replace(secret, "[REDACTED]")
 
 
 def _estimate_duration_seconds(text: str) -> int:
@@ -79,7 +94,6 @@ def split_story_into_scenes(text: str, style: str = "anime") -> list[dict]:
 
     flush_body()
 
-    # Handle a file that consists solely of headings with no body paragraphs.
     if not raw_sections:
         for line in normalized.split("\n"):
             heading_match = HEADING_RE.match(line)
@@ -112,3 +126,186 @@ def split_story_into_scenes(text: str, style: str = "anime") -> list[dict]:
         )
 
     return scenes
+
+
+def _build_ai_prompt(text: str, style: str) -> str:
+    return (
+        f"Split the following story into sequential video scenes in '{style}' style.\n"
+        "Return ONLY valid JSON: an array of objects where each object has:\n"
+        "- scene_number (integer starting at 1)\n"
+        "- title (short string)\n"
+        "- narration (string)\n"
+        "- visual_prompt (detailed visual generation prompt in the requested style)\n"
+        "- camera_angle (e.g. 'wide shot', 'medium shot', 'close-up')\n"
+        "- duration_seconds (integer between 3 and 20)\n\n"
+        "Story:\n"
+        f"{text}"
+    )
+
+
+def _parse_ai_scenes(raw_content: str, style: str) -> list[dict[str, Any]]:
+    cleaned = CODE_FENCE_RE.sub("", raw_content.strip()).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        # Attempt to locate a JSON array substring if wrapped in prose.
+        start = cleaned.find("[")
+        end = cleaned.rfind("]")
+        if start == -1 or end <= start:
+            raise ValueError("AI provider returned invalid JSON for scenes.") from exc
+        parsed = json.loads(cleaned[start : end + 1])
+
+    if isinstance(parsed, dict):
+        parsed = parsed.get("scenes")
+
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError("AI provider did not return a non-empty scene array.")
+
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(parsed, start=1):
+        if not isinstance(item, dict):
+            continue
+        narration = str(item.get("narration") or "").strip()
+        title = str(item.get("title") or _derive_title(narration, index)).strip()
+        camera_angle = str(item.get("camera_angle") or "medium shot").strip()
+        visual_prompt = str(
+            item.get("visual_prompt")
+            or _build_visual_prompt(narration, style, camera_angle)
+        ).strip()
+        raw_duration = item.get("duration_seconds")
+        try:
+            duration = int(raw_duration)
+        except (TypeError, ValueError):
+            duration = _estimate_duration_seconds(narration)
+        duration = max(1, min(60, duration))
+
+        normalized.append(
+            {
+                "scene_number": index,
+                "title": title,
+                "narration": narration,
+                "visual_prompt": visual_prompt,
+                "camera_angle": camera_angle,
+                "duration_seconds": duration,
+            }
+        )
+
+    if not normalized:
+        raise ValueError("AI provider returned no usable scene objects.")
+    return normalized
+
+
+def _call_gemini(text: str, style: str, api_key: str) -> list[dict[str, Any]]:
+    url = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/"
+        f"{GEMINI_MODEL}:generateContent"
+    )
+    body = {
+        "contents": [
+            {
+                "parts": [{"text": _build_ai_prompt(text, style)}],
+            }
+        ],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "temperature": 0.4,
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        msg = _redact(f"Gemini API error (HTTP {exc.code}): {err_body[:240]}", api_key)
+        raise ValueError(msg) from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise ValueError(_redact(f"Gemini API request failed: {exc}", api_key)) from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError("Gemini API returned malformed JSON.") from exc
+
+    try:
+        parts = payload["candidates"][0]["content"]["parts"]
+        raw_text = "".join(str(part.get("text", "")) for part in parts)
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Gemini API response did not contain scene text.") from exc
+
+    return _parse_ai_scenes(raw_text, style)
+
+
+def _call_groq(text: str, style: str, api_key: str) -> list[dict[str, Any]]:
+    body = {
+        "model": GROQ_MODEL,
+        "temperature": 0.4,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "You are a storyboard assistant. Output ONLY a JSON object with a "
+                    "'scenes' array of scene objects containing scene_number, title, "
+                    "narration, visual_prompt, camera_angle, and duration_seconds."
+                ),
+            },
+            {
+                "role": "user",
+                "content": _build_ai_prompt(text, style),
+            },
+        ],
+    }
+    req = urllib.request.Request(
+        GROQ_CHAT_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "story-to-video-studio/1.0",
+        },
+        method="POST",
+    )
+
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")
+        msg = _redact(f"Groq API error (HTTP {exc.code}): {err_body[:240]}", api_key)
+        raise ValueError(msg) from exc
+    except (urllib.error.URLError, TimeoutError) as exc:
+        raise ValueError(_redact(f"Groq API request failed: {exc}", api_key)) from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError("Groq API returned malformed JSON.") from exc
+
+    try:
+        raw_text = str(payload["choices"][0]["message"]["content"])
+    except (KeyError, IndexError, TypeError) as exc:
+        raise ValueError("Groq API response did not contain scene text.") from exc
+
+    return _parse_ai_scenes(raw_text, style)
+
+
+def split_story_with_ai(
+    text: str,
+    style: str = "anime",
+    gemini_key: str | None = None,
+    groq_key: str | None = None,
+) -> tuple[list[dict], str]:
+    """Split story text using BYOK Gemini/Groq when provided, else rule-based splitter."""
+    clean_style = style.strip() or "anime"
+    clean_gemini = (gemini_key or "").strip()
+    clean_groq = (groq_key or "").strip()
+
+    if clean_gemini:
+        return _call_gemini(text, clean_style, clean_gemini), "gemini"
+    if clean_groq:
+        return _call_groq(text, clean_style, clean_groq), "groq"
+    return split_story_into_scenes(text, style=clean_style), "rule_based"

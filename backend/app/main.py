@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
@@ -28,9 +28,10 @@ from app.models.database import (
     update_scene_keyframe,
     upsert_project,
 )
-from app.providers.audio_provider import MockAudioProvider
+from app.providers.audio_provider import ElevenLabsAudioProvider, MockAudioProvider
 from app.providers.image_provider import MockImageProvider
-from app.services.scene_splitter import split_story_into_scenes
+from app.providers.runway_provider import RunwayVideoProvider
+from app.services.scene_splitter import split_story_with_ai
 from app.services.video_assembler import (
     assemble_final_video,
     check_ffmpeg_available,
@@ -59,6 +60,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_credentials=False,
     allow_methods=["*"],
+    # Includes BYOK headers: X-Gemini-Key, X-Groq-Key, X-ElevenLabs-Key, X-Runway-Key.
     allow_headers=["*"],
 )
 
@@ -174,6 +176,8 @@ async def upload_project_file(
 async def split_project_story(
     project_id: str,
     payload: SplitStoryRequest | None = Body(default=None),
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id)
@@ -224,15 +228,22 @@ async def split_project_story(
             detail=f"Unable to decode '{target_file.name}' as UTF-8 text.",
         ) from exc
 
-    generated_scenes = split_story_into_scenes(
-        story_text,
-        style=project.get("style") or "anime",
-    )
+    try:
+        generated_scenes, provider_used = split_story_with_ai(
+            story_text,
+            style=project.get("style") or "anime",
+            gemini_key=x_gemini_key,
+            groq_key=x_groq_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
     saved_scenes = replace_scenes(project_id, generated_scenes)
 
     return {
         "project_id": project_id,
         "filename": target_file.name,
+        "provider_used": provider_used,
         "scene_count": len(saved_scenes),
         "scenes": saved_scenes,
     }
@@ -411,6 +422,7 @@ async def get_project_keyframe(project_id: str, filename: str) -> FileResponse:
 async def render_project_scene_clip(
     project_id: str,
     scene_number: int,
+    x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
 ) -> dict[str, Any]:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -453,11 +465,21 @@ async def render_project_scene_clip(
     if clips_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid clip output path.")
 
-    render_result = render_scene_clip(
-        keyframe_path=str(keyframe_file),
-        output_path=str(output_file),
-        duration_seconds=int(scene.get("duration_seconds") or 5),
-    )
+    clean_runway_key = (x_runway_key or "").strip()
+    if clean_runway_key and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+        runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
+        render_result = runway_provider.generate_clip(
+            keyframe_path=str(keyframe_file),
+            prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
+            output_path=str(output_file),
+            duration=int(scene.get("duration_seconds") or 5),
+        )
+    else:
+        render_result = render_scene_clip(
+            keyframe_path=str(keyframe_file),
+            output_path=str(output_file),
+            duration_seconds=int(scene.get("duration_seconds") or 5),
+        )
 
     updated_scene = scene
     if render_result.get("rendered"):
@@ -570,6 +592,7 @@ async def upload_scene_keyframe(
 async def generate_scene_audio(
     project_id: str,
     scene_number: int,
+    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
 ) -> dict[str, Any]:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -600,16 +623,32 @@ async def generate_scene_audio(
         raise HTTPException(status_code=400, detail="Invalid audio path.")
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
-    if audio_dir not in output_file.parents:
-        raise HTTPException(status_code=400, detail="Invalid audio output path.")
+    clean_elevenlabs_key = (x_elevenlabs_key or "").strip()
+    narration_text = scene.get("narration") or scene.get("title") or f"Scene {scene_number}"
 
-    provider = MockAudioProvider()
-    audio_info = provider.generate_narration(
-        text=scene.get("narration") or scene.get("title") or f"Scene {scene_number}",
-        output_path=str(output_file),
-        voice_preset=voice_preset,
-    )
+    if clean_elevenlabs_key:
+        output_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
+        if audio_dir not in output_file.parents:
+            raise HTTPException(status_code=400, detail="Invalid audio output path.")
+        try:
+            provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
+            audio_info = provider.generate_narration(
+                text=narration_text,
+                output_path=str(output_file),
+                voice_preset=voice_preset,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+    else:
+        output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
+        if audio_dir not in output_file.parents:
+            raise HTTPException(status_code=400, detail="Invalid audio output path.")
+        provider = MockAudioProvider()
+        audio_info = provider.generate_narration(
+            text=narration_text,
+            output_path=str(output_file),
+            voice_preset=voice_preset,
+        )
 
     relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(
@@ -646,8 +685,11 @@ async def get_project_audio(project_id: str, filename: str) -> FileResponse:
             detail=f"Audio file '{safe_filename}' not found in project '{project_id}'.",
         )
 
-    if target_file.suffix.lower() == ".wav":
+    suffix = target_file.suffix.lower()
+    if suffix == ".wav":
         media_type = "audio/wav"
+    elif suffix == ".mp3":
+        media_type = "audio/mpeg"
     else:
         guessed, _ = mimetypes.guess_type(str(target_file))
         media_type = guessed or "application/octet-stream"

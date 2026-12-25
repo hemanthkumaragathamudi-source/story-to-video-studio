@@ -1,9 +1,23 @@
+import json
 import math
+import re
 import struct
+import urllib.error
+import urllib.request
 import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
+
+DEFAULT_ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
+ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
+VOICE_ID_RE = re.compile(r"^[A-Za-z0-9]{15,30}$")
+
+
+def _redact(message: str, secret: str) -> str:
+    if not secret:
+        return message
+    return message.replace(secret, "[REDACTED]")
 
 
 class AudioProvider(ABC):
@@ -71,4 +85,87 @@ class MockAudioProvider(AudioProvider):
             "sample_rate": sample_rate,
             "size_bytes": size_bytes,
             "message": "Generated local mock WAV narration placeholder.",
+        }
+
+
+class ElevenLabsAudioProvider(AudioProvider):
+    """BYOK ElevenLabs REST TTS provider (never logs or echoes the API key)."""
+
+    def __init__(self, api_key: str) -> None:
+        cleaned = (api_key or "").strip()
+        if not cleaned:
+            raise ValueError("ElevenLabs API key must not be empty.")
+        self._api_key = cleaned
+
+    def _resolve_voice_id(self, voice_preset: str | None) -> str:
+        candidate = (voice_preset or "").strip()
+        if VOICE_ID_RE.match(candidate):
+            return candidate
+        return DEFAULT_ELEVENLABS_VOICE_ID
+
+    def generate_narration(
+        self,
+        text: str,
+        output_path: str,
+        voice_preset: str | None = None,
+    ) -> dict[str, Any]:
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise ValueError("Narration text must not be empty.")
+
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        voice_id = self._resolve_voice_id(voice_preset)
+
+        is_wav = target.suffix.lower() == ".wav"
+        accept_header = "audio/wav" if is_wav else "audio/mpeg"
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}"
+        if is_wav:
+            url = f"{url}?output_format=pcm_22050"
+
+        payload = {
+            "text": clean_text,
+            "model_id": ELEVENLABS_MODEL_ID,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "xi-api-key": self._api_key,
+                "Content-Type": "application/json",
+                "Accept": accept_header,
+            },
+            method="POST",
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                audio_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            raise ValueError(
+                _redact(
+                    f"ElevenLabs API error (HTTP {exc.code}): {err_body[:240]}",
+                    self._api_key,
+                )
+            ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            raise ValueError(
+                _redact(f"ElevenLabs API request failed: {exc}", self._api_key)
+            ) from exc
+
+        if not audio_bytes:
+            raise ValueError("ElevenLabs API returned empty audio data.")
+
+        target.write_bytes(audio_bytes)
+        size_bytes = target.stat().st_size
+
+        return {
+            "status": "generated",
+            "provider": "elevenlabs",
+            "output_path": str(target),
+            "voice_preset": (voice_preset or "").strip() or "default",
+            "voice_id": voice_id,
+            "size_bytes": size_bytes,
+            "message": "Generated narration audio via ElevenLabs TTS.",
         }
