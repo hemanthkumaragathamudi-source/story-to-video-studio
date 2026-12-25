@@ -267,6 +267,7 @@ class RenderInfo {
     required this.status,
     required this.rendered,
     required this.message,
+    this.provider,
     this.ffmpegAvailable,
     this.outputPath,
     this.details,
@@ -275,11 +276,13 @@ class RenderInfo {
   final String status;
   final bool rendered;
   final String message;
+  final String? provider;
   final bool? ffmpegAvailable;
   final String? outputPath;
   final String? details;
 
   factory RenderInfo.fromJson(Map<String, dynamic> json) {
+    final rawProvider = json['provider']?.toString().trim();
     final rawOutput = json['output_path']?.toString().trim();
     final rawDetails = json['details']?.toString().trim();
     final rawFfmpeg = json['ffmpeg_available'];
@@ -288,6 +291,8 @@ class RenderInfo {
       status: (json['status'] ?? 'unknown').toString(),
       rendered: json['rendered'] == true,
       message: (json['message'] ?? '').toString(),
+      provider:
+          (rawProvider == null || rawProvider.isEmpty) ? null : rawProvider,
       ffmpegAvailable: rawFfmpeg is bool ? rawFfmpeg : null,
       outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
       details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
@@ -338,12 +343,14 @@ class SplitResult {
     required this.filename,
     required this.sceneCount,
     required this.scenes,
+    this.providerUsed,
   });
 
   final String projectId;
   final String filename;
   final int sceneCount;
   final List<Scene> scenes;
+  final String? providerUsed;
 
   factory SplitResult.fromJson(Map<String, dynamic> json) {
     final rawScenes = json['scenes'];
@@ -357,12 +364,15 @@ class SplitResult {
     final sceneCount = countValue is int
         ? countValue
         : int.tryParse(countValue?.toString() ?? '') ?? scenes.length;
+    final rawProvider = json['provider_used']?.toString().trim();
 
     return SplitResult(
       projectId: (json['project_id'] ?? '').toString(),
       filename: (json['filename'] ?? '').toString(),
       sceneCount: sceneCount,
       scenes: scenes,
+      providerUsed:
+          (rawProvider == null || rawProvider.isEmpty) ? null : rawProvider,
     );
   }
 }

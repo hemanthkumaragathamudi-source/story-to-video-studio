@@ -254,20 +254,32 @@ class StudioApiClient {
   Future<SplitResult> splitStoryIntoScenes({
     required String projectId,
     String? filename,
+    String? geminiKey,
+    String? groqKey,
   }) async {
     final trimmedFilename = filename?.trim();
     final body = (trimmedFilename != null && trimmedFilename.isNotEmpty)
         ? <String, dynamic>{'filename': trimmedFilename}
         : <String, dynamic>{};
 
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    final cleanGemini = geminiKey?.trim();
+    final cleanGroq = groqKey?.trim();
+    if (cleanGemini != null && cleanGemini.isNotEmpty) {
+      headers['X-Gemini-Key'] = cleanGemini;
+    }
+    if (cleanGroq != null && cleanGroq.isNotEmpty) {
+      headers['X-Groq-Key'] = cleanGroq;
+    }
+
     try {
       final response = await _client
           .post(
             _endpoint('/projects/${Uri.encodeComponent(projectId)}/split'),
-            headers: const <String, String>{'Content-Type': 'application/json'},
+            headers: headers,
             body: jsonEncode(body),
           )
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 60));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(
@@ -575,15 +587,23 @@ class StudioApiClient {
   Future<AudioResult> generateSceneAudio({
     required String projectId,
     required int sceneNumber,
+    String? elevenLabsKey,
   }) async {
+    final headers = <String, String>{};
+    final cleanKey = elevenLabsKey?.trim();
+    if (cleanKey != null && cleanKey.isNotEmpty) {
+      headers['X-ElevenLabs-Key'] = cleanKey;
+    }
+
     try {
       final response = await _client
           .post(
             _endpoint(
               '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/audio',
             ),
+            headers: headers.isEmpty ? null : headers,
           )
-          .timeout(const Duration(seconds: 30));
+          .timeout(const Duration(seconds: 60));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(
@@ -652,13 +672,21 @@ class StudioApiClient {
   Future<RenderResult> renderSceneClip({
     required String projectId,
     required int sceneNumber,
+    String? runwayKey,
   }) async {
+    final headers = <String, String>{};
+    final cleanKey = runwayKey?.trim();
+    if (cleanKey != null && cleanKey.isNotEmpty) {
+      headers['X-Runway-Key'] = cleanKey;
+    }
+
     try {
       final response = await _client
           .post(
             _endpoint(
               '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/render',
             ),
+            headers: headers.isEmpty ? null : headers,
           )
           .timeout(const Duration(seconds: 120));
 

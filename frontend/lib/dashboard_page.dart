@@ -65,6 +65,7 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _loadingScenes = false;
   bool _generatingScenes = false;
   String? _scenesError;
+  final Map<String, String> _splitProviders = <String, String>{};
 
   bool _loadingCharacters = false;
   bool _savingCharacter = false;
@@ -316,6 +317,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.renderSceneClip(
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
+        runwayKey: _keyControllers[ApiKeyProvider.runway]?.text,
       );
       if (!mounted) {
         return;
@@ -796,6 +798,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.generateSceneAudio(
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
+        elevenLabsKey: _keyControllers[ApiKeyProvider.elevenLabs]?.text,
       );
       if (!mounted) {
         return;
@@ -901,6 +904,8 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.splitStoryIntoScenes(
         projectId: project.id,
         filename: filename,
+        geminiKey: _keyControllers[ApiKeyProvider.gemini]?.text,
+        groqKey: _keyControllers[ApiKeyProvider.groq]?.text,
       );
       if (!mounted) {
         return;
@@ -910,6 +915,9 @@ class _DashboardPageState extends State<DashboardPage> {
         ..clear()
         ..addAll(result.scenes);
       project.lastSplitFilename = result.filename;
+      if (result.providerUsed != null && result.providerUsed!.isNotEmpty) {
+        _splitProviders[project.id] = result.providerUsed!;
+      }
 
       if (_selectedProjectId != project.id) {
         setState(() {
@@ -2230,6 +2238,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     color: _Palette.inkMuted,
                   ),
                 ),
+              if (_splitProviders[project.id] != null) ...<Widget>[
+                const SizedBox(width: 8),
+                _buildTag(
+                  'Split via: ${_splitProviders[project.id]}',
+                  filled: false,
+                ),
+              ],
               const Spacer(),
               FilledButton.icon(
                 onPressed: canGenerate ? _generateScenes : null,
@@ -2619,14 +2634,26 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          'Audio ready: $audioFilename'
-                          '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: _Palette.ink,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              'Audio ready: $audioFilename'
+                              '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            if (audioOutcome != null)
+                              _buildTag(
+                                'Audio via: ${audioOutcome.provider}',
+                                filled: false,
+                              ),
+                          ],
                         ),
                         const SizedBox(height: 2),
                         SelectableText(
@@ -2811,9 +2838,16 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Row(
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: <Widget>[
                             _buildTag(renderOutcome.status, filled: false),
+                            _buildTag(
+                              'Render via: ${renderOutcome.provider ?? 'ffmpeg'}',
+                              filled: false,
+                            ),
                           ],
                         ),
                         const SizedBox(height: 4),
@@ -3001,6 +3035,40 @@ class _DashboardPageState extends State<DashboardPage> {
               fontSize: 12,
               color: _Palette.inkMuted,
             ),
+          ),
+          const SizedBox(height: 6),
+          Builder(
+            builder: (_) {
+              final activeNames = <String>[
+                if ((_keyControllers[ApiKeyProvider.gemini]?.text.trim() ?? '')
+                    .isNotEmpty)
+                  'Gemini',
+                if ((_keyControllers[ApiKeyProvider.groq]?.text.trim() ?? '')
+                    .isNotEmpty)
+                  'Groq',
+                if ((_keyControllers[ApiKeyProvider.runway]?.text.trim() ?? '')
+                    .isNotEmpty)
+                  'Runway',
+                if ((_keyControllers[ApiKeyProvider.elevenLabs]?.text.trim() ??
+                        '')
+                    .isNotEmpty)
+                  'ElevenLabs',
+              ];
+              final statusText = activeNames.isEmpty
+                  ? 'Running in Free / Mock mode'
+                  : 'Active AI keys: ${activeNames.join(', ')}';
+              return Text(
+                statusText,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  fontWeight: FontWeight.w600,
+                  color: activeNames.isEmpty
+                      ? _Palette.inkMuted
+                      : _Palette.ink,
+                ),
+              );
+            },
           ),
           const SizedBox(height: 16),
           if (_loadingKeys)
