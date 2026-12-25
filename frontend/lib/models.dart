@@ -367,6 +367,86 @@ class SplitResult {
   }
 }
 
+@immutable
+class ExportInfo {
+  const ExportInfo({
+    required this.status,
+    required this.assembled,
+    required this.scenesIncluded,
+    required this.sizeBytes,
+    required this.message,
+    this.ffmpegAvailable,
+    this.outputPath,
+    this.details,
+  });
+
+  final String status;
+  final bool assembled;
+  final int scenesIncluded;
+  final int sizeBytes;
+  final String message;
+  final bool? ffmpegAvailable;
+  final String? outputPath;
+  final String? details;
+
+  factory ExportInfo.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic value) {
+      if (value is int) {
+        return value;
+      }
+      if (value is num) {
+        return value.toInt();
+      }
+      return int.tryParse(value?.toString() ?? '') ?? 0;
+    }
+
+    final rawOutput = json['output_path']?.toString().trim();
+    final rawDetails = json['details']?.toString().trim();
+    final rawFfmpeg = json['ffmpeg_available'];
+
+    return ExportInfo(
+      status: (json['status'] ?? 'unknown').toString(),
+      assembled: json['assembled'] == true,
+      scenesIncluded: parseInt(json['scenes_included']),
+      sizeBytes: parseInt(json['size_bytes']),
+      message: (json['message'] ?? '').toString(),
+      ffmpegAvailable: rawFfmpeg is bool ? rawFfmpeg : null,
+      outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
+      details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
+    );
+  }
+}
+
+@immutable
+class ExportResult {
+  const ExportResult({
+    required this.export,
+    required this.project,
+  });
+
+  final ExportInfo export;
+  final StudioProject project;
+
+  factory ExportResult.fromJson(Map<String, dynamic> json) {
+    final rawExport = json['export'];
+    final rawProject = json['project'];
+    return ExportResult(
+      export: rawExport is Map<String, dynamic>
+          ? ExportInfo.fromJson(rawExport)
+          : const ExportInfo(
+              status: 'unknown',
+              assembled: false,
+              scenesIncluded: 0,
+              sizeBytes: 0,
+              message: 'No export details returned by backend.',
+            ),
+      project: rawProject is Map<String, dynamic>
+          ? StudioProject.fromJson(rawProject)
+          : StudioProject(id: '', title: '', createdAt: DateTime.now()),
+    );
+  }
+}
+
 class StudioProject {
   StudioProject({
     required this.id,
@@ -377,6 +457,7 @@ class StudioProject {
     List<Scene>? scenes,
     List<Character>? characters,
     this.lastSplitFilename,
+    this.finalVideoPath,
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -389,6 +470,16 @@ class StudioProject {
   final List<Scene> scenes;
   final List<Character> characters;
   String? lastSplitFilename;
+  String? finalVideoPath;
+
+  String? get finalVideoFilename {
+    final raw = finalVideoPath?.trim();
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    final segments = raw.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? null : segments.last;
+  }
 
   String? get latestStoryFilename {
     for (final upload in uploads) {
@@ -405,12 +496,16 @@ class StudioProject {
     final parsedCreatedAt = rawCreatedAt != null
         ? DateTime.tryParse(rawCreatedAt)?.toLocal()
         : null;
+    final rawFinalVideo = json['final_video_path']?.toString().trim();
 
     return StudioProject(
       id: (json['project_id'] ?? '').toString(),
       title: (json['title'] ?? '').toString(),
       styleTag: rawStyle.isEmpty ? kFixedAnimeStyleTag : rawStyle,
       createdAt: parsedCreatedAt ?? DateTime.now(),
+      finalVideoPath: (rawFinalVideo == null || rawFinalVideo.isEmpty)
+          ? null
+          : rawFinalVideo,
     );
   }
 }

@@ -85,6 +85,11 @@ class _DashboardPageState extends State<DashboardPage> {
   final Map<String, RenderInfo> _renderOutcomes = <String, RenderInfo>{};
   final Map<String, String> _renderErrors = <String, String>{};
 
+  final Set<String> _exportingProjectIds = <String>{};
+  final Map<String, ExportInfo> _exportOutcomes = <String, ExportInfo>{};
+  final Map<String, String> _exportErrors = <String, String>{};
+  final Map<String, int> _exportVersions = <String, int>{};
+
   bool? _ffmpegAvailable;
 
   HealthStatus? _health;
@@ -348,6 +353,58 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _renderingClipKeys.remove(key);
         _renderErrors[key] = 'Unable to render scene clip: $e';
+      });
+    }
+  }
+
+  Future<void> _exportFinalVideo(StudioProject project) async {
+    if (_exportingProjectIds.contains(project.id)) {
+      return;
+    }
+
+    setState(() {
+      _exportingProjectIds.add(project.id);
+      _exportErrors.remove(project.id);
+      _exportOutcomes.remove(project.id);
+    });
+
+    try {
+      final result = await _api.exportProjectVideo(project.id);
+      if (!mounted) {
+        return;
+      }
+
+      if (result.export.assembled) {
+        project.finalVideoPath =
+            result.project.finalVideoPath ?? result.export.outputPath;
+      }
+
+      setState(() {
+        _exportingProjectIds.remove(project.id);
+        _exportOutcomes[project.id] = result.export;
+        _exportErrors.remove(project.id);
+        if (result.export.ffmpegAvailable != null) {
+          _ffmpegAvailable = result.export.ffmpegAvailable;
+        }
+        if (result.export.assembled) {
+          _exportVersions[project.id] = DateTime.now().millisecondsSinceEpoch;
+        }
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _exportingProjectIds.remove(project.id);
+        _exportErrors[project.id] = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _exportingProjectIds.remove(project.id);
+        _exportErrors[project.id] = 'Unable to export final video: $e';
       });
     }
   }
@@ -1591,6 +1648,8 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildCharacterSheetCard(project),
           const SizedBox(height: 20),
+          _buildExportCard(project),
+          const SizedBox(height: 20),
           _buildStoryboardCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
@@ -1598,6 +1657,259 @@ class _DashboardPageState extends State<DashboardPage> {
         const SizedBox(height: 20),
         _buildApiKeysSettingsCard(),
       ],
+    );
+  }
+
+  Widget _buildExportCard(StudioProject project) {
+    final isExporting = _exportingProjectIds.contains(project.id);
+    final exportOutcome = _exportOutcomes[project.id];
+    final exportError = _exportErrors[project.id];
+    final finalFilename = project.finalVideoFilename;
+    final exportVersion = _exportVersions[project.id];
+    final renderedClipsCount =
+        project.scenes.where((s) => s.clipFilename != null).length;
+
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.movie_outlined,
+                size: 16,
+                color: _Palette.inkSecondary,
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'EXPORT FINAL VIDEO',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+              const SizedBox(width: 10),
+              Text(
+                '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: _Palette.inkMuted,
+                ),
+              ),
+              const Spacer(),
+              FilledButton.icon(
+                onPressed: isExporting ? null : () => _exportFinalVideo(project),
+                icon: isExporting
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.inverseInk,
+                        ),
+                      )
+                    : const Icon(Icons.video_file_outlined, size: 16),
+                label: Text(
+                  isExporting
+                      ? 'Exporting...'
+                      : finalFilename == null
+                          ? 'Export Final Video'
+                          : 'Re-export Video',
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Concatenates all rendered MP4 scene clips (with narration audio when present) into exports/final.mp4.',
+            style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+          ),
+          if (isExporting) ...<Widget>[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: _Palette.ink,
+              backgroundColor: _Palette.subtle,
+            ),
+          ],
+          if (exportError != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.error_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SelectableText(
+                      exportError,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (exportOutcome != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(
+                  color: exportOutcome.assembled
+                      ? _Palette.borderStrong
+                      : _Palette.border,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Icon(
+                    exportOutcome.assembled
+                        ? Icons.check_rounded
+                        : Icons.info_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            _buildTag(exportOutcome.status, filled: false),
+                            if (exportOutcome.assembled)
+                              Text(
+                                '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'} · ${formatBytes(exportOutcome.sizeBytes)}',
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  fontFamily: 'monospace',
+                                  color: _Palette.inkSecondary,
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 4),
+                        SelectableText(
+                          exportOutcome.message,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                        if (exportOutcome.details != null) ...<Widget>[
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            exportOutcome.details!,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (finalFilename != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Row(
+                children: <Widget>[
+                  const Icon(
+                    Icons.check_circle_outline,
+                    size: 15,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Text(
+                          'Final video ready: $finalFilename',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                            color: _Palette.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        SelectableText(
+                          _api.exportUrl(
+                            project.id,
+                            finalFilename,
+                            version: exportVersion,
+                          ),
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: _Palette.inkSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Copy export URL',
+                    onPressed: () {
+                      Clipboard.setData(
+                        ClipboardData(
+                          text: _api.exportUrl(
+                            project.id,
+                            finalFilename,
+                            version: exportVersion,
+                          ),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 15),
+                    color: _Palette.ink,
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 

@@ -691,6 +691,52 @@ class StudioApiClient {
     }
   }
 
+  String exportUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/exports/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
+  }
+
+  Future<ExportResult> exportProjectVideo(String projectId) async {
+    try {
+      final response = await _client
+          .post(
+            _endpoint('/projects/${Uri.encodeComponent(projectId)}/export'),
+          )
+          .timeout(const Duration(seconds: 180));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to export final video (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /export.',
+        );
+      }
+
+      return ExportResult.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Exporting final video timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /export: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to export final video: $e');
+    }
+  }
+
   void dispose() {
     _client.close();
   }
