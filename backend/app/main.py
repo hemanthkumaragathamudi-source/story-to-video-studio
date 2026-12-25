@@ -1,3 +1,4 @@
+import mimetypes
 import os
 import re
 import shutil
@@ -8,16 +9,23 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from app.models.database import (
+    add_character,
+    delete_character,
     get_project,
+    get_scene,
     init_db,
+    list_characters,
     list_projects,
     list_scenes,
     replace_scenes,
+    update_scene_keyframe,
     upsert_project,
 )
+from app.providers.image_provider import MockImageProvider
 from app.services.scene_splitter import split_story_into_scenes
 
 load_dotenv()
@@ -53,6 +61,13 @@ class ProjectCreateRequest(BaseModel):
 
 class SplitStoryRequest(BaseModel):
     filename: str | None = None
+
+
+class CharacterCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    description: str = ""
+    reference_image_path: str | None = None
+    voice_preset: str | None = None
 
 
 def _validate_project_id(project_id: str) -> str:
@@ -216,3 +231,160 @@ async def get_project_scenes(project_id: str) -> list[dict[str, Any]]:
             detail=f"Project '{project_id}' not found.",
         )
     return list_scenes(project_id)
+
+
+@app.post("/projects/{project_id}/characters", status_code=201)
+async def create_project_character(
+    project_id: str,
+    payload: CharacterCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Character name must not be empty.")
+    description = payload.description.strip()
+    reference_image_path = (
+        payload.reference_image_path.strip()
+        if payload.reference_image_path and payload.reference_image_path.strip()
+        else None
+    )
+    voice_preset = (
+        payload.voice_preset.strip()
+        if payload.voice_preset and payload.voice_preset.strip()
+        else None
+    )
+    return add_character(
+        project_id=project_id,
+        name=name,
+        description=description,
+        reference_image_path=reference_image_path,
+        voice_preset=voice_preset,
+    )
+
+
+@app.get("/projects/{project_id}/characters")
+async def get_project_characters(project_id: str) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+    return list_characters(project_id)
+
+
+@app.delete("/projects/{project_id}/characters/{character_id}")
+async def remove_project_character(
+    project_id: str,
+    character_id: int,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+    deleted = delete_character(project_id=project_id, character_id=character_id)
+    if not deleted:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Character '{character_id}' not found in project '{project_id}'.",
+        )
+    return {
+        "deleted": True,
+        "project_id": project_id,
+        "character_id": character_id,
+    }
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/keyframe")
+async def generate_scene_keyframe(
+    project_id: str,
+    scene_number: int,
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    scene = get_scene(project_id=project_id, scene_number=scene_number)
+    if scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+
+    characters = list_characters(project_id)
+    character_descriptions = [
+        f"{c['name']}: {c['description']}" if c.get("description") else str(c["name"])
+        for c in characters
+        if c.get("name")
+    ]
+
+    keyframes_dir = (project_dir / "keyframes").resolve()
+    if project_dir not in keyframes_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframes path.")
+    keyframes_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = (keyframes_dir / f"scene_{scene_number}.svg").resolve()
+    if keyframes_dir not in output_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframe output path.")
+
+    provider = MockImageProvider()
+    provider.generate_keyframe(
+        prompt=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
+        output_path=str(output_file),
+        character_descriptions=character_descriptions,
+    )
+
+    relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+    updated = update_scene_keyframe(
+        project_id=project_id,
+        scene_number=scene_number,
+        keyframe_path=relative_keyframe_path,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    return updated
+
+
+@app.get("/projects/{project_id}/keyframes/{filename}")
+async def get_project_keyframe(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    keyframes_dir = (project_dir / "keyframes").resolve()
+    if project_dir not in keyframes_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframes path.")
+
+    target_file = (keyframes_dir / safe_filename).resolve()
+    if keyframes_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Keyframe '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    if target_file.suffix.lower() == ".svg":
+        media_type = "image/svg+xml"
+    else:
+        guessed, _ = mimetypes.guess_type(str(target_file))
+        media_type = guessed or "application/octet-stream"
+
+    return FileResponse(target_file, media_type=media_type)

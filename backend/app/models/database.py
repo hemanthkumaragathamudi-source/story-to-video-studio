@@ -25,8 +25,22 @@ def get_connection() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+def _ensure_column(
+    conn: sqlite3.Connection,
+    table: str,
+    column: str,
+    column_def: str,
+) -> None:
+    existing = {
+        row["name"]
+        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {column_def}")
+
+
 def init_db() -> None:
-    """Create SQLite tables if they do not already exist."""
+    """Create SQLite tables and apply safe additive migrations if needed."""
     with get_connection() as conn:
         conn.execute(
             """
@@ -49,6 +63,21 @@ def init_db() -> None:
                 visual_prompt TEXT,
                 camera_angle TEXT,
                 duration_seconds INTEGER,
+                keyframe_path TEXT,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        _ensure_column(conn, "scenes", "keyframe_path", "TEXT")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS characters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT,
+                name TEXT,
+                description TEXT,
+                reference_image_path TEXT,
+                voice_preset TEXT,
                 FOREIGN KEY(project_id) REFERENCES projects(project_id)
             )
             """
@@ -115,9 +144,10 @@ def replace_scenes(
                 narration,
                 visual_prompt,
                 camera_angle,
-                duration_seconds
+                duration_seconds,
+                keyframe_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -128,6 +158,7 @@ def replace_scenes(
                     str(scene["visual_prompt"]),
                     str(scene["camera_angle"]),
                     int(scene["duration_seconds"]),
+                    scene.get("keyframe_path"),
                 )
                 for scene in scenes
             ],
@@ -142,7 +173,8 @@ def replace_scenes(
                 narration,
                 visual_prompt,
                 camera_angle,
-                duration_seconds
+                duration_seconds,
+                keyframe_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -165,7 +197,8 @@ def list_scenes(project_id: str) -> list[dict[str, Any]]:
                 narration,
                 visual_prompt,
                 camera_angle,
-                duration_seconds
+                duration_seconds,
+                keyframe_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -173,3 +206,133 @@ def list_scenes(project_id: str) -> list[dict[str, Any]]:
             (project_id,),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def get_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
+    """Fetch a single scene by project_id and scene_number."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path
+            FROM scenes
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (project_id, scene_number),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_scene_keyframe(
+    project_id: str,
+    scene_number: int,
+    keyframe_path: str,
+) -> dict[str, Any] | None:
+    """Update a scene's keyframe_path and return the updated scene row."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE scenes
+            SET keyframe_path = ?
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (keyframe_path, project_id, scene_number),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path
+            FROM scenes
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (project_id, scene_number),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def add_character(
+    project_id: str,
+    name: str,
+    description: str,
+    reference_image_path: str | None = None,
+    voice_preset: str | None = None,
+) -> dict[str, Any]:
+    """Insert a character sheet record for a project."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO characters (
+                project_id,
+                name,
+                description,
+                reference_image_path,
+                voice_preset
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (project_id, name, description, reference_image_path, voice_preset),
+        )
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                name,
+                description,
+                reference_image_path,
+                voice_preset
+            FROM characters
+            WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def list_characters(project_id: str) -> list[dict[str, Any]]:
+    """Return all saved characters for a project ordered by creation order."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                name,
+                description,
+                reference_image_path,
+                voice_preset
+            FROM characters
+            WHERE project_id = ?
+            ORDER BY id ASC
+            """,
+            (project_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def delete_character(project_id: str, character_id: int) -> bool:
+    """Delete a character belonging to project_id. Returns True if deleted."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "DELETE FROM characters WHERE project_id = ? AND id = ?",
+            (project_id, character_id),
+        )
+        return cursor.rowcount > 0
