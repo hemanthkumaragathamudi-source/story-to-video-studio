@@ -22,10 +22,12 @@ from app.models.database import (
     list_projects,
     list_scenes,
     replace_scenes,
+    update_scene_audio,
     update_scene_clip,
     update_scene_keyframe,
     upsert_project,
 )
+from app.providers.audio_provider import MockAudioProvider
 from app.providers.image_provider import MockImageProvider
 from app.services.scene_splitter import split_story_into_scenes
 from app.services.video_assembler import check_ffmpeg_available, render_scene_clip
@@ -36,6 +38,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECTS_DIR = REPO_ROOT / "storage" / "projects"
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 STORY_EXTENSIONS = {".txt", ".md"}
+KEYFRAME_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 
 
 @asynccontextmanager
@@ -487,6 +490,159 @@ async def get_project_clip(project_id: str, filename: str) -> FileResponse:
 
     if target_file.suffix.lower() == ".mp4":
         media_type = "video/mp4"
+    else:
+        guessed, _ = mimetypes.guess_type(str(target_file))
+        media_type = guessed or "application/octet-stream"
+
+    return FileResponse(target_file, media_type=media_type)
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/keyframe/upload")
+async def upload_scene_keyframe(
+    project_id: str,
+    scene_number: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    scene = get_scene(project_id=project_id, scene_number=scene_number)
+    if scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
+
+    safe_upload_name = Path(file.filename).name
+    ext = Path(safe_upload_name).suffix.lower()
+    if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail="Only .png, .jpg, and .jpeg keyframe images are allowed.",
+        )
+
+    keyframes_dir = (project_dir / "keyframes").resolve()
+    if project_dir not in keyframes_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframes path.")
+    keyframes_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = (keyframes_dir / f"scene_{scene_number}{ext}").resolve()
+    if keyframes_dir not in output_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframe output path.")
+
+    try:
+        with output_file.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+    finally:
+        await file.close()
+
+    relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+    updated = update_scene_keyframe(
+        project_id=project_id,
+        scene_number=scene_number,
+        keyframe_path=relative_keyframe_path,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    return updated
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/audio")
+async def generate_scene_audio(
+    project_id: str,
+    scene_number: int,
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    scene = get_scene(project_id=project_id, scene_number=scene_number)
+    if scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+
+    characters = list_characters(project_id)
+    voice_preset = next(
+        (str(c["voice_preset"]) for c in characters if c.get("voice_preset")),
+        None,
+    )
+
+    audio_dir = (project_dir / "audio").resolve()
+    if project_dir not in audio_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid audio path.")
+    audio_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
+    if audio_dir not in output_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid audio output path.")
+
+    provider = MockAudioProvider()
+    audio_info = provider.generate_narration(
+        text=scene.get("narration") or scene.get("title") or f"Scene {scene_number}",
+        output_path=str(output_file),
+        voice_preset=voice_preset,
+    )
+
+    relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
+    updated_scene = update_scene_audio(
+        project_id=project_id,
+        scene_number=scene_number,
+        audio_path=relative_audio_path,
+    )
+    if updated_scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    audio_info["output_path"] = relative_audio_path
+
+    return {
+        "audio": audio_info,
+        "scene": updated_scene,
+    }
+
+
+@app.get("/projects/{project_id}/audio/{filename}")
+async def get_project_audio(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    audio_dir = (project_dir / "audio").resolve()
+    if project_dir not in audio_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid audio path.")
+
+    target_file = (audio_dir / safe_filename).resolve()
+    if audio_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Audio file '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    if target_file.suffix.lower() == ".wav":
+        media_type = "audio/wav"
     else:
         guessed, _ = mimetypes.guess_type(str(target_file))
         media_type = guessed or "application/octet-stream"

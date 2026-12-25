@@ -65,12 +65,14 @@ def init_db() -> None:
                 duration_seconds INTEGER,
                 keyframe_path TEXT,
                 clip_path TEXT,
+                audio_path TEXT,
                 FOREIGN KEY(project_id) REFERENCES projects(project_id)
             )
             """
         )
         _ensure_column(conn, "scenes", "keyframe_path", "TEXT")
         _ensure_column(conn, "scenes", "clip_path", "TEXT")
+        _ensure_column(conn, "scenes", "audio_path", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS characters (
@@ -148,9 +150,10 @@ def replace_scenes(
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -163,6 +166,7 @@ def replace_scenes(
                     int(scene["duration_seconds"]),
                     scene.get("keyframe_path"),
                     scene.get("clip_path"),
+                    scene.get("audio_path"),
                 )
                 for scene in scenes
             ],
@@ -179,7 +183,8 @@ def replace_scenes(
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -204,7 +209,8 @@ def list_scenes(project_id: str) -> list[dict[str, Any]]:
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -229,7 +235,8 @@ def get_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
             FROM scenes
             WHERE project_id = ? AND scene_number = ?
             """,
@@ -267,7 +274,8 @@ def update_scene_keyframe(
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
             FROM scenes
             WHERE project_id = ? AND scene_number = ?
             """,
@@ -305,7 +313,47 @@ def update_scene_clip(
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
-                clip_path
+                clip_path,
+                audio_path
+            FROM scenes
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (project_id, scene_number),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_scene_audio(
+    project_id: str,
+    scene_number: int,
+    audio_path: str,
+) -> dict[str, Any] | None:
+    """Update a scene's audio_path and return the updated scene row."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE scenes
+            SET audio_path = ?
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (audio_path, project_id, scene_number),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path,
+                clip_path,
+                audio_path
             FROM scenes
             WHERE project_id = ? AND scene_number = ?
             """,
