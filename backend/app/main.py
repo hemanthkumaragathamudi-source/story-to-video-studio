@@ -22,11 +22,13 @@ from app.models.database import (
     list_projects,
     list_scenes,
     replace_scenes,
+    update_scene_clip,
     update_scene_keyframe,
     upsert_project,
 )
 from app.providers.image_provider import MockImageProvider
 from app.services.scene_splitter import split_story_into_scenes
+from app.services.video_assembler import check_ffmpeg_available, render_scene_clip
 
 load_dotenv()
 
@@ -99,6 +101,13 @@ async def health_check() -> dict[str, str]:
     return {
         "status": "ok",
         "provider_mode": os.getenv("AI_PROVIDER_MODE", "mock"),
+    }
+
+
+@app.get("/system/ffmpeg")
+async def ffmpeg_status() -> dict[str, bool]:
+    return {
+        "ffmpeg_available": check_ffmpeg_available(),
     }
 
 
@@ -383,6 +392,101 @@ async def get_project_keyframe(project_id: str, filename: str) -> FileResponse:
 
     if target_file.suffix.lower() == ".svg":
         media_type = "image/svg+xml"
+    else:
+        guessed, _ = mimetypes.guess_type(str(target_file))
+        media_type = guessed or "application/octet-stream"
+
+    return FileResponse(target_file, media_type=media_type)
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/render")
+async def render_project_scene_clip(
+    project_id: str,
+    scene_number: int,
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    scene = get_scene(project_id=project_id, scene_number=scene_number)
+    if scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+
+    raw_keyframe = scene.get("keyframe_path")
+    if not raw_keyframe:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Scene {scene_number} does not have a keyframe yet. Generate a keyframe first.",
+        )
+
+    repo_root = REPO_ROOT.resolve()
+    keyframe_file = (repo_root / raw_keyframe).resolve()
+    if repo_root not in keyframe_file.parents or not keyframe_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Keyframe file for scene {scene_number} was not found on disk.",
+        )
+
+    clips_dir = (project_dir / "clips").resolve()
+    if project_dir not in clips_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid clips path.")
+
+    output_file = (clips_dir / f"scene_{scene_number}.mp4").resolve()
+    if clips_dir not in output_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid clip output path.")
+
+    render_result = render_scene_clip(
+        keyframe_path=str(keyframe_file),
+        output_path=str(output_file),
+        duration_seconds=int(scene.get("duration_seconds") or 5),
+    )
+
+    updated_scene = scene
+    if render_result.get("rendered"):
+        relative_clip_path = output_file.relative_to(REPO_ROOT).as_posix()
+        saved = update_scene_clip(
+            project_id=project_id,
+            scene_number=scene_number,
+            clip_path=relative_clip_path,
+        )
+        if saved is not None:
+            updated_scene = saved
+        render_result["output_path"] = relative_clip_path
+
+    return {
+        "render": render_result,
+        "scene": updated_scene,
+    }
+
+
+@app.get("/projects/{project_id}/clips/{filename}")
+async def get_project_clip(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    clips_dir = (project_dir / "clips").resolve()
+    if project_dir not in clips_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid clips path.")
+
+    target_file = (clips_dir / safe_filename).resolve()
+    if clips_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Clip '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    if target_file.suffix.lower() == ".mp4":
+        media_type = "video/mp4"
     else:
         guessed, _ = mimetypes.guess_type(str(target_file))
         media_type = guessed or "application/octet-stream"

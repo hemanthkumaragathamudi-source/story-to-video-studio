@@ -64,11 +64,13 @@ def init_db() -> None:
                 camera_angle TEXT,
                 duration_seconds INTEGER,
                 keyframe_path TEXT,
+                clip_path TEXT,
                 FOREIGN KEY(project_id) REFERENCES projects(project_id)
             )
             """
         )
         _ensure_column(conn, "scenes", "keyframe_path", "TEXT")
+        _ensure_column(conn, "scenes", "clip_path", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS characters (
@@ -145,9 +147,10 @@ def replace_scenes(
                 visual_prompt,
                 camera_angle,
                 duration_seconds,
-                keyframe_path
+                keyframe_path,
+                clip_path
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -159,6 +162,7 @@ def replace_scenes(
                     str(scene["camera_angle"]),
                     int(scene["duration_seconds"]),
                     scene.get("keyframe_path"),
+                    scene.get("clip_path"),
                 )
                 for scene in scenes
             ],
@@ -174,7 +178,8 @@ def replace_scenes(
                 visual_prompt,
                 camera_angle,
                 duration_seconds,
-                keyframe_path
+                keyframe_path,
+                clip_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -198,7 +203,8 @@ def list_scenes(project_id: str) -> list[dict[str, Any]]:
                 visual_prompt,
                 camera_angle,
                 duration_seconds,
-                keyframe_path
+                keyframe_path,
+                clip_path
             FROM scenes
             WHERE project_id = ?
             ORDER BY scene_number ASC
@@ -222,7 +228,8 @@ def get_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
                 visual_prompt,
                 camera_angle,
                 duration_seconds,
-                keyframe_path
+                keyframe_path,
+                clip_path
             FROM scenes
             WHERE project_id = ? AND scene_number = ?
             """,
@@ -259,7 +266,46 @@ def update_scene_keyframe(
                 visual_prompt,
                 camera_angle,
                 duration_seconds,
-                keyframe_path
+                keyframe_path,
+                clip_path
+            FROM scenes
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (project_id, scene_number),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_scene_clip(
+    project_id: str,
+    scene_number: int,
+    clip_path: str,
+) -> dict[str, Any] | None:
+    """Update a scene's clip_path and return the updated scene row."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            UPDATE scenes
+            SET clip_path = ?
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (clip_path, project_id, scene_number),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path,
+                clip_path
             FROM scenes
             WHERE project_id = ? AND scene_number = ?
             """,
