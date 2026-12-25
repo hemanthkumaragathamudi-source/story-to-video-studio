@@ -70,6 +70,45 @@ class UploadResult {
 }
 
 @immutable
+class Character {
+  const Character({
+    required this.id,
+    required this.projectId,
+    required this.name,
+    required this.description,
+    this.referenceImagePath,
+    this.voicePreset,
+  });
+
+  final int id;
+  final String projectId;
+  final String name;
+  final String description;
+  final String? referenceImagePath;
+  final String? voicePreset;
+
+  factory Character.fromJson(Map<String, dynamic> json) {
+    final rawId = json['id'];
+    final id = rawId is int
+        ? rawId
+        : rawId is num
+            ? rawId.toInt()
+            : int.tryParse(rawId?.toString() ?? '') ?? 0;
+    final ref = json['reference_image_path']?.toString().trim();
+    final voice = json['voice_preset']?.toString().trim();
+
+    return Character(
+      id: id,
+      projectId: (json['project_id'] ?? '').toString(),
+      name: (json['name'] ?? '').toString(),
+      description: (json['description'] ?? '').toString(),
+      referenceImagePath: (ref == null || ref.isEmpty) ? null : ref,
+      voicePreset: (voice == null || voice.isEmpty) ? null : voice,
+    );
+  }
+}
+
+@immutable
 class Scene {
   const Scene({
     this.id,
@@ -80,6 +119,7 @@ class Scene {
     required this.visualPrompt,
     required this.cameraAngle,
     required this.durationSeconds,
+    this.keyframePath,
   });
 
   final int? id;
@@ -90,6 +130,16 @@ class Scene {
   final String visualPrompt;
   final String cameraAngle;
   final int durationSeconds;
+  final String? keyframePath;
+
+  String? get keyframeFilename {
+    final raw = keyframePath?.trim();
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    final segments = raw.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? null : segments.last;
+  }
 
   factory Scene.fromJson(Map<String, dynamic> json) {
     int parseInt(dynamic value, {int fallback = 0}) {
@@ -102,6 +152,8 @@ class Scene {
       return int.tryParse(value?.toString() ?? '') ?? fallback;
     }
 
+    final rawKeyframe = json['keyframe_path']?.toString().trim();
+
     return Scene(
       id: json['id'] == null ? null : parseInt(json['id']),
       projectId: (json['project_id'] ?? '').toString(),
@@ -111,6 +163,8 @@ class Scene {
       visualPrompt: (json['visual_prompt'] ?? '').toString(),
       cameraAngle: (json['camera_angle'] ?? 'medium shot').toString(),
       durationSeconds: parseInt(json['duration_seconds'], fallback: 3),
+      keyframePath:
+          (rawKeyframe == null || rawKeyframe.isEmpty) ? null : rawKeyframe,
     );
   }
 }
@@ -159,9 +213,11 @@ class StudioProject {
     this.styleTag = kFixedAnimeStyleTag,
     List<UploadResult>? uploads,
     List<Scene>? scenes,
+    List<Character>? characters,
     this.lastSplitFilename,
   })  : uploads = uploads ?? <UploadResult>[],
-        scenes = scenes ?? <Scene>[];
+        scenes = scenes ?? <Scene>[],
+        characters = characters ?? <Character>[];
 
   final String id;
   final String title;
@@ -169,6 +225,7 @@ class StudioProject {
   final DateTime createdAt;
   final List<UploadResult> uploads;
   final List<Scene> scenes;
+  final List<Character> characters;
   String? lastSplitFilename;
 
   String? get latestStoryFilename {

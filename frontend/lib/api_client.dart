@@ -332,6 +332,184 @@ class StudioApiClient {
     }
   }
 
+  String keyframeUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/keyframes/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
+  }
+
+  Future<List<Character>> listCharacters(String projectId) async {
+    try {
+      final response = await _client
+          .get(
+            _endpoint('/projects/${Uri.encodeComponent(projectId)}/characters'),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode != 200) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to load characters (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! List) {
+        throw const ApiException(
+          'Unexpected non-list response from /characters.',
+        );
+      }
+
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(Character.fromJson)
+          .toList();
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Loading characters timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /characters: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to load characters: $e');
+    }
+  }
+
+  Future<Character> addCharacter({
+    required String projectId,
+    required String name,
+    required String description,
+    String? voicePreset,
+    String? referenceImagePath,
+  }) async {
+    final trimmedVoice = voicePreset?.trim();
+    final trimmedRef = referenceImagePath?.trim();
+
+    try {
+      final response = await _client
+          .post(
+            _endpoint('/projects/${Uri.encodeComponent(projectId)}/characters'),
+            headers: const <String, String>{'Content-Type': 'application/json'},
+            body: jsonEncode(<String, dynamic>{
+              'name': name,
+              'description': description,
+              'voice_preset': (trimmedVoice == null || trimmedVoice.isEmpty)
+                  ? null
+                  : trimmedVoice,
+              'reference_image_path':
+                  (trimmedRef == null || trimmedRef.isEmpty) ? null : trimmedRef,
+            }),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to add character (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /characters.',
+        );
+      }
+
+      return Character.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Adding character timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /characters: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to add character: $e');
+    }
+  }
+
+  Future<void> deleteCharacter({
+    required String projectId,
+    required int characterId,
+  }) async {
+    try {
+      final response = await _client
+          .delete(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId',
+            ),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to delete character (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Deleting character timed out.');
+    } catch (e) {
+      throw ApiException('Failed to delete character: $e');
+    }
+  }
+
+  Future<Scene> generateSceneKeyframe({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    try {
+      final response = await _client
+          .post(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/keyframe',
+            ),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to generate keyframe (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /keyframe.',
+        );
+      }
+
+      return Scene.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Generating keyframe timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /keyframe: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to generate keyframe: $e');
+    }
+  }
+
   void dispose() {
     _client.close();
   }

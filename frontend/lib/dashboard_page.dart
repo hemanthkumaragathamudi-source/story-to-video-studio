@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_svg/flutter_svg.dart';
 
 import 'api_client.dart';
 import 'models.dart';
@@ -36,6 +37,9 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _storyFilenameController =
       TextEditingController();
+  final TextEditingController _charNameController = TextEditingController();
+  final TextEditingController _charDescController = TextEditingController();
+  final TextEditingController _charVoiceController = TextEditingController();
 
   final Map<ApiKeyProvider, TextEditingController> _keyControllers =
       <ApiKeyProvider, TextEditingController>{
@@ -60,6 +64,15 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _loadingScenes = false;
   bool _generatingScenes = false;
   String? _scenesError;
+
+  bool _loadingCharacters = false;
+  bool _savingCharacter = false;
+  final Set<int> _deletingCharacterIds = <int>{};
+  String? _charactersError;
+
+  final Set<String> _generatingKeyframeKeys = <String>{};
+  final Map<String, String> _keyframeErrors = <String, String>{};
+  final Map<String, int> _keyframeVersions = <String, int>{};
 
   HealthStatus? _health;
   bool _checkingHealth = false;
@@ -91,6 +104,9 @@ class _DashboardPageState extends State<DashboardPage> {
     _keysFeedbackTimer?.cancel();
     _titleController.dispose();
     _storyFilenameController.dispose();
+    _charNameController.dispose();
+    _charDescController.dispose();
+    _charVoiceController.dispose();
     for (final controller in _keyControllers.values) {
       controller.dispose();
     }
@@ -99,6 +115,9 @@ class _DashboardPageState extends State<DashboardPage> {
     }
     super.dispose();
   }
+
+  String _sceneKey(String projectId, int sceneNumber) =>
+      '$projectId::$sceneNumber';
 
   void _showKeysFeedback(String message) {
     _keysFeedbackTimer?.cancel();
@@ -262,6 +281,7 @@ class _DashboardPageState extends State<DashboardPage> {
         if (previous != null) {
           project.uploads.addAll(previous.uploads);
           project.scenes.addAll(previous.scenes);
+          project.characters.addAll(previous.characters);
           project.lastSplitFilename = previous.lastSplitFilename;
         }
         return project;
@@ -283,7 +303,10 @@ class _DashboardPageState extends State<DashboardPage> {
       });
 
       if (nextSelectedId != null) {
-        await _fetchProjectScenes(nextSelectedId);
+        await Future.wait<void>(<Future<void>>[
+          _fetchProjectScenes(nextSelectedId),
+          _fetchProjectCharacters(nextSelectedId),
+        ]);
       }
     } on ApiException catch (e) {
       if (!mounted) {
@@ -310,9 +333,214 @@ class _DashboardPageState extends State<DashboardPage> {
       _lastUploadResult = null;
       _uploadError = null;
       _scenesError = null;
+      _charactersError = null;
       _storyFilenameController.text = project.latestStoryFilename ?? '';
     });
-    await _fetchProjectScenes(project.id);
+    await Future.wait<void>(<Future<void>>[
+      _fetchProjectScenes(project.id),
+      _fetchProjectCharacters(project.id),
+    ]);
+  }
+
+  Future<void> _fetchProjectCharacters(String projectId) async {
+    setState(() {
+      _loadingCharacters = true;
+      _charactersError = null;
+    });
+
+    try {
+      final characters = await _api.listCharacters(projectId);
+      if (!mounted) {
+        return;
+      }
+
+      for (final project in _projects) {
+        if (project.id == projectId) {
+          project.characters
+            ..clear()
+            ..addAll(characters);
+          break;
+        }
+      }
+
+      if (_selectedProjectId != projectId) {
+        return;
+      }
+
+      setState(() {
+        _loadingCharacters = false;
+        _charactersError = null;
+      });
+    } on ApiException catch (e) {
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _loadingCharacters = false;
+        _charactersError = e.message;
+      });
+    } catch (e) {
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _loadingCharacters = false;
+        _charactersError = 'Unable to load characters: $e';
+      });
+    }
+  }
+
+  Future<void> _addCharacter() async {
+    final project = _selectedProject;
+    if (project == null || _savingCharacter) {
+      return;
+    }
+
+    final name = _charNameController.text.trim();
+    if (name.isEmpty) {
+      setState(() {
+        _charactersError = 'Enter a character name.';
+      });
+      return;
+    }
+
+    final description = _charDescController.text.trim();
+    final voicePreset = _charVoiceController.text.trim();
+
+    setState(() {
+      _savingCharacter = true;
+      _charactersError = null;
+    });
+
+    try {
+      final created = await _api.addCharacter(
+        projectId: project.id,
+        name: name,
+        description: description,
+        voicePreset: voicePreset.isEmpty ? null : voicePreset,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        project.characters.add(created);
+        _savingCharacter = false;
+        _charactersError = null;
+        _charNameController.clear();
+        _charDescController.clear();
+        _charVoiceController.clear();
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingCharacter = false;
+        _charactersError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingCharacter = false;
+        _charactersError = 'Unable to add character: $e';
+      });
+    }
+  }
+
+  Future<void> _deleteCharacter(StudioProject project, Character character) async {
+    if (_deletingCharacterIds.contains(character.id)) {
+      return;
+    }
+
+    setState(() {
+      _deletingCharacterIds.add(character.id);
+      _charactersError = null;
+    });
+
+    try {
+      await _api.deleteCharacter(
+        projectId: project.id,
+        characterId: character.id,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        project.characters.removeWhere((c) => c.id == character.id);
+        _deletingCharacterIds.remove(character.id);
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _deletingCharacterIds.remove(character.id);
+        _charactersError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _deletingCharacterIds.remove(character.id);
+        _charactersError = 'Unable to delete character: $e';
+      });
+    }
+  }
+
+  Future<void> _generateKeyframe(StudioProject project, Scene scene) async {
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    if (_generatingKeyframeKeys.contains(key)) {
+      return;
+    }
+
+    setState(() {
+      _generatingKeyframeKeys.add(key);
+      _keyframeErrors.remove(key);
+    });
+
+    try {
+      final updated = await _api.generateSceneKeyframe(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final idx = project.scenes.indexWhere(
+        (s) => s.sceneNumber == updated.sceneNumber,
+      );
+      if (idx >= 0) {
+        project.scenes[idx] = updated;
+      }
+
+      setState(() {
+        _generatingKeyframeKeys.remove(key);
+        _keyframeErrors.remove(key);
+        _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingKeyframeKeys.remove(key);
+        _keyframeErrors[key] = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _generatingKeyframeKeys.remove(key);
+        _keyframeErrors[key] = 'Unable to generate keyframe: $e';
+      });
+    }
   }
 
   Future<void> _fetchProjectScenes(String projectId) async {
@@ -468,11 +696,15 @@ class _DashboardPageState extends State<DashboardPage> {
         _lastUploadResult = null;
         _uploadError = null;
         _scenesError = null;
+        _charactersError = null;
         _storyFilenameController.clear();
         _titleController.clear();
       });
 
-      await _fetchProjectScenes(created.id);
+      await Future.wait<void>(<Future<void>>[
+        _fetchProjectScenes(created.id),
+        _fetchProjectCharacters(created.id),
+      ]);
     } on ApiException catch (e) {
       if (!mounted) {
         return;
@@ -1070,6 +1302,8 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildUploadCard(project),
           const SizedBox(height: 20),
+          _buildCharacterSheetCard(project),
+          const SizedBox(height: 20),
           _buildStoryboardCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
@@ -1077,6 +1311,275 @@ class _DashboardPageState extends State<DashboardPage> {
         const SizedBox(height: 20),
         _buildApiKeysSettingsCard(),
       ],
+    );
+  }
+
+  Widget _buildCharacterSheetCard(StudioProject project) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: _Palette.surface,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.badge_outlined,
+                size: 16,
+                color: _Palette.inkSecondary,
+              ),
+              const SizedBox(width: 8),
+              const Text(
+                'CHARACTER SHEET',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '${project.characters.length}',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  fontFamily: 'monospace',
+                  color: _Palette.inkMuted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Saved character descriptions are passed automatically into generated scene keyframes.',
+            style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: _Palette.bg,
+              border: Border.all(color: _Palette.border),
+              borderRadius: BorderRadius.circular(6),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _charNameController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Character name',
+                          hintText: 'e.g. Akira',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _charVoiceController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice preset (optional)',
+                          hintText: 'e.g. calm_tenor',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _charDescController,
+                  enabled: !_savingCharacter,
+                  minLines: 1,
+                  maxLines: 2,
+                  onSubmitted: (_) => _addCharacter(),
+                  decoration: const InputDecoration(
+                    labelText: 'Visual description',
+                    hintText: 'e.g. Silver hair, dark school uniform, determined eyes',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.icon(
+                    onPressed: _savingCharacter ? null : _addCharacter,
+                    icon: _savingCharacter
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: _Palette.inverseInk,
+                            ),
+                          )
+                        : const Icon(Icons.person_add_alt_1_outlined, size: 16),
+                    label: Text(
+                      _savingCharacter ? 'Adding...' : 'Add Character',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          if (_loadingCharacters) ...<Widget>[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: _Palette.ink,
+              backgroundColor: _Palette.subtle,
+            ),
+          ],
+          if (_charactersError != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong, width: 1.2),
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  const Icon(
+                    Icons.error_outline,
+                    size: 16,
+                    color: _Palette.ink,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SelectableText(
+                      _charactersError!,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 14),
+          if (!_loadingCharacters && project.characters.isEmpty)
+            const Text(
+              'No characters added yet.',
+              style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+            )
+          else
+            Column(
+              children: <Widget>[
+                for (var i = 0; i < project.characters.length; i++) ...<Widget>[
+                  _buildCharacterItem(project, project.characters[i]),
+                  if (i < project.characters.length - 1)
+                    const SizedBox(height: 8),
+                ],
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCharacterItem(StudioProject project, Character character) {
+    final isDeleting = _deletingCharacterIds.contains(character.id);
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: _Palette.bg,
+        border: Border.all(color: _Palette.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: _Palette.ink,
+              borderRadius: BorderRadius.circular(4),
+            ),
+            alignment: Alignment.center,
+            child: Text(
+              character.name.isEmpty
+                  ? '?'
+                  : character.name.substring(0, 1).toUpperCase(),
+              style: const TextStyle(
+                color: _Palette.inverseInk,
+                fontWeight: FontWeight.w700,
+                fontSize: 13,
+              ),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Flexible(
+                      child: Text(
+                        character.name,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: _Palette.ink,
+                        ),
+                      ),
+                    ),
+                    if (character.voicePreset != null) ...<Widget>[
+                      const SizedBox(width: 8),
+                      _buildTag(character.voicePreset!, filled: false),
+                    ],
+                  ],
+                ),
+                if (character.description.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    character.description,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: _Palette.inkSecondary,
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          IconButton(
+            tooltip: 'Delete ${character.name}',
+            onPressed: isDeleting
+                ? null
+                : () => _deleteCharacter(project, character),
+            icon: isDeleting
+                ? const SizedBox(
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: _Palette.ink,
+                    ),
+                  )
+                : const Icon(Icons.delete_outline, size: 18),
+            color: _Palette.inkSecondary,
+          ),
+        ],
+      ),
     );
   }
 
@@ -1231,7 +1734,7 @@ class _DashboardPageState extends State<DashboardPage> {
             Column(
               children: <Widget>[
                 for (var i = 0; i < project.scenes.length; i++) ...<Widget>[
-                  _buildSceneCard(project.scenes[i]),
+                  _buildSceneCard(project, project.scenes[i]),
                   if (i < project.scenes.length - 1) const SizedBox(height: 12),
                 ],
               ],
@@ -1241,8 +1744,13 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildSceneCard(Scene scene) {
+  Widget _buildSceneCard(StudioProject project, Scene scene) {
     final numberText = scene.sceneNumber.toString().padLeft(2, '0');
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    final isGeneratingKeyframe = _generatingKeyframeKeys.contains(key);
+    final keyframeError = _keyframeErrors[key];
+    final keyframeFilename = scene.keyframeFilename;
+    final keyframeVersion = _keyframeVersions[key];
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -1370,6 +1878,113 @@ class _DashboardPageState extends State<DashboardPage> {
               ],
             ),
           ),
+          const SizedBox(height: 12),
+          Row(
+            children: <Widget>[
+              OutlinedButton.icon(
+                onPressed: isGeneratingKeyframe
+                    ? null
+                    : () => _generateKeyframe(project, scene),
+                icon: isGeneratingKeyframe
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      )
+                    : const Icon(Icons.image_outlined, size: 16),
+                label: Text(
+                  isGeneratingKeyframe
+                      ? 'Generating...'
+                      : keyframeFilename == null
+                          ? 'Generate Keyframe'
+                          : 'Regenerate Keyframe',
+                ),
+              ),
+              if (keyframeFilename != null) ...<Widget>[
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    scene.keyframePath ?? keyframeFilename,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: _Palette.inkMuted,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (keyframeError != null) ...<Widget>[
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _Palette.surface,
+                border: Border.all(color: _Palette.borderStrong),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: SelectableText(
+                keyframeError,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: _Palette.inkSecondary,
+                ),
+              ),
+            ),
+          ],
+          if (keyframeFilename != null) ...<Widget>[
+            const SizedBox(height: 12),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: AspectRatio(
+                aspectRatio: 16 / 9,
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: _Palette.ink,
+                    border: Border.all(color: _Palette.borderStrong),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: SvgPicture.network(
+                    _api.keyframeUrl(
+                      project.id,
+                      keyframeFilename,
+                      version: keyframeVersion,
+                    ),
+                    fit: BoxFit.contain,
+                    placeholderBuilder: (_) => const Center(
+                      child: SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.inverseInk,
+                        ),
+                      ),
+                    ),
+                    errorBuilder: (_, error, _) => Center(
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text(
+                          'Unable to preview keyframe SVG.\n$error',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontFamily: 'monospace',
+                            color: _Palette.inverseInk,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
