@@ -596,11 +596,24 @@ class StudioApiClient {
     }
   }
 
-  Future<List<TtsVoice>> listTtsVoices() async {
+  Future<List<TtsVoice>> getVoices({bool all = false, String? locale}) async {
+    final queryParams = <String, String>{};
+    if (all) {
+      queryParams['all'] = 'true';
+    }
+    final cleanLocale = locale?.trim();
+    if (cleanLocale != null && cleanLocale.isNotEmpty) {
+      queryParams['locale'] = cleanLocale;
+    }
+
+    final uri = _endpoint('/audio/voices').replace(
+      queryParameters: queryParams.isEmpty ? null : queryParams,
+    );
+
     try {
       final response = await _client
-          .get(_endpoint('/audio/voices'))
-          .timeout(const Duration(seconds: 5));
+          .get(uri)
+          .timeout(const Duration(seconds: 15));
 
       if (response.statusCode != 200) {
         throw ApiException(
@@ -635,6 +648,78 @@ class StudioApiClient {
       throw ApiException('Invalid JSON from /audio/voices: ${e.message}');
     } catch (e) {
       throw ApiException('Failed to load voices: $e');
+    }
+  }
+
+  Future<List<TtsVoice>> listTtsVoices() => getVoices();
+
+  Future<Uint8List> previewVoice(
+    String voicePreset, {
+    String? text,
+  }) async {
+    final trimmedText = text?.trim();
+    final body = <String, dynamic>{
+      'voice_preset': voicePreset,
+      'text': (trimmedText == null || trimmedText.isEmpty) ? null : trimmedText,
+    };
+
+    try {
+      final response = await _client
+          .post(
+            _endpoint('/audio/preview'),
+            headers: const <String, String>{'Content-Type': 'application/json'},
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 30));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to preview voice (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      return response.bodyBytes;
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Voice preview timed out.');
+    } catch (e) {
+      throw ApiException('Failed to preview voice: $e');
+    }
+  }
+
+  Future<void> deleteScene({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    try {
+      final response = await _client
+          .delete(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber',
+            ),
+          )
+          .timeout(const Duration(seconds: 15));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to delete scene (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Deleting scene timed out.');
+    } catch (e) {
+      throw ApiException('Failed to delete scene: $e');
     }
   }
 

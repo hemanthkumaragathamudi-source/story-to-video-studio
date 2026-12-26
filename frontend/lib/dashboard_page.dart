@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -85,8 +86,14 @@ class _DashboardPageState extends State<DashboardPage> {
   final Set<int> _deletingCharacterIds = <int>{};
   final Set<int> _uploadingCharacterRefIds = <int>{};
   final Map<int, int> _characterRefVersions = <int, int>{};
+  final Set<String> _deletingSceneKeys = <String>{};
   String? _charactersError;
   List<TtsVoice> _ttsVoices = <TtsVoice>[];
+  List<TtsVoice> _curatedVoices = <TtsVoice>[];
+  List<TtsVoice> _allEnglishVoices = <TtsVoice>[];
+  bool _showAllEnglishVoices = false;
+  bool _loadingVoices = false;
+  bool _previewingVoice = false;
   String? _selectedVoiceId;
 
   final Set<String> _generatingKeyframeKeys = <String>{};
@@ -224,14 +231,26 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
-  Future<void> _loadTtsVoices() async {
+  Future<void> _loadTtsVoices({bool showAllEnglish = false}) async {
+    setState(() {
+      _loadingVoices = true;
+    });
     try {
-      final voices = await _api.listTtsVoices();
+      final voices = showAllEnglish
+          ? await _api.getVoices(all: true, locale: 'en-')
+          : await _api.getVoices(all: false);
       if (!mounted) {
         return;
       }
       setState(() {
+        if (showAllEnglish) {
+          _allEnglishVoices = voices;
+        } else {
+          _curatedVoices = voices;
+        }
+        _showAllEnglishVoices = showAllEnglish;
         _ttsVoices = voices;
+        _loadingVoices = false;
         if (_selectedVoiceId != null &&
             !voices.any((v) => v.id == _selectedVoiceId)) {
           _selectedVoiceId = null;
@@ -242,13 +261,207 @@ class _DashboardPageState extends State<DashboardPage> {
         return;
       }
       setState(() {
-        _ttsVoices = <TtsVoice>[];
+        _loadingVoices = false;
+        if (!showAllEnglish) {
+          _ttsVoices = <TtsVoice>[];
+        }
+      });
+    }
+  }
+
+  Future<void> _setVoiceLibraryMode(bool showAllEnglish) async {
+    if (showAllEnglish && _allEnglishVoices.isNotEmpty) {
+      setState(() {
+        _showAllEnglishVoices = true;
+        _ttsVoices = _allEnglishVoices;
+      });
+      return;
+    }
+    if (!showAllEnglish && _curatedVoices.isNotEmpty) {
+      setState(() {
+        _showAllEnglishVoices = false;
+        _ttsVoices = _curatedVoices;
+      });
+      return;
+    }
+    await _loadTtsVoices(showAllEnglish: showAllEnglish);
+  }
+
+  Future<void> _previewSelectedVoice(
+    String? voiceId, {
+    void Function(String?)? onError,
+    void Function(bool)? onBusy,
+  }) async {
+    final targetVoice = (voiceId ?? '').trim().isNotEmpty
+        ? voiceId!.trim()
+        : 'en-US-AndrewNeural';
+
+    if (onBusy != null) {
+      onBusy(true);
+    } else {
+      setState(() {
+        _previewingVoice = true;
+        _charactersError = null;
+      });
+    }
+
+    try {
+      final bytes = await _api.previewVoice(targetVoice);
+      if (!mounted) {
+        return;
+      }
+      final tempFile = File(
+        '${Directory.systemTemp.path}${Platform.pathSeparator}s2v_voice_preview.mp3',
+      );
+      await tempFile.writeAsBytes(bytes, flush: true);
+
+      if (Platform.isWindows) {
+        await Process.start(
+          'powershell',
+          <String>[
+            '-NoProfile',
+            '-WindowStyle',
+            'Hidden',
+            '-Command',
+            'Add-Type -AssemblyName PresentationCore; '
+                r'$p = New-Object System.Windows.Media.MediaPlayer; '
+                r'$p.Open([uri]::new($env:S2V_PREVIEW_PATH)); '
+                r'$p.Play(); '
+                'Start-Sleep -Seconds 6; '
+                r'$p.Close()',
+          ],
+          environment: <String, String>{
+            'S2V_PREVIEW_PATH': tempFile.path,
+          },
+        );
+      }
+
+      if (onError != null) {
+        onError(null);
+      }
+    } on ApiException catch (e) {
+      if (onError != null) {
+        onError(e.message);
+      } else if (mounted) {
+        setState(() {
+          _charactersError = e.message;
+        });
+      }
+    } catch (e) {
+      final msg = 'Unable to preview voice: $e';
+      if (onError != null) {
+        onError(msg);
+      } else if (mounted) {
+        setState(() {
+          _charactersError = msg;
+        });
+      }
+    } finally {
+      if (onBusy != null) {
+        onBusy(false);
+      } else if (mounted) {
+        setState(() {
+          _previewingVoice = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _confirmAndDeleteScene(
+    StudioProject project,
+    Scene scene,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          backgroundColor: _Palette.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(6),
+            side: BorderSide(color: _Palette.border),
+          ),
+          title: Text(
+            'Delete Scene ${scene.sceneNumber}?',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+              color: _Palette.ink,
+            ),
+          ),
+          content: Text(
+            'Remove "${scene.title}" and its local keyframe, audio, and clip files? Other scenes will not be affected.',
+            style: TextStyle(
+              fontSize: 13,
+              color: _Palette.inkSecondary,
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true || !mounted) {
+      return;
+    }
+
+    final key = _sceneKey(project.id, scene.sceneNumber);
+    if (_deletingSceneKeys.contains(key)) {
+      return;
+    }
+
+    setState(() {
+      _deletingSceneKeys.add(key);
+      _scenesError = null;
+    });
+
+    try {
+      await _api.deleteScene(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      setState(() {
+        project.scenes.removeWhere((s) => s.sceneNumber == scene.sceneNumber);
+        _deletingSceneKeys.remove(key);
+        _keyframeErrors.remove(key);
+        _audioErrors.remove(key);
+        _audioOutcomes.remove(key);
+        _renderErrors.remove(key);
+        _renderOutcomes.remove(key);
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _deletingSceneKeys.remove(key);
+        _scenesError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _deletingSceneKeys.remove(key);
+        _scenesError = 'Unable to delete scene: $e';
       });
     }
   }
 
   String _voiceLabelFor(String voiceId) {
-    for (final voice in _ttsVoices) {
+    for (final voice in <TtsVoice>[..._ttsVoices, ..._allEnglishVoices, ..._curatedVoices]) {
       if (voice.id == voiceId) {
         return voice.label;
       }
@@ -730,6 +943,7 @@ class _DashboardPageState extends State<DashboardPage> {
         ? character.voicePreset
         : null;
     bool saving = false;
+    bool previewingInDialog = false;
     String? dialogError;
 
     try {
@@ -824,59 +1038,152 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                         ),
                         const SizedBox(height: 10),
-                        _ttsVoices.isEmpty
-                            ? TextField(
-                                controller: voiceCtrl,
-                                enabled: !saving,
-                                decoration: const InputDecoration(
-                                  labelText: 'Voice preset (optional)',
-                                ),
-                              )
-                            : DropdownButtonFormField<String>(
-                                key: ValueKey<String>(
-                                  'edit-voice-${selectedVoice ?? 'none'}',
-                                ),
-                                initialValue: selectedVoice,
-                                isExpanded: true,
-                                dropdownColor: _Palette.surface,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: _Palette.ink,
-                                ),
-                                decoration: const InputDecoration(
-                                  labelText: 'Voice preset (optional)',
-                                ),
-                                hint: Text(
-                                  'Default (Andrew — Male, US)',
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: _Palette.inkMuted,
-                                  ),
-                                ),
-                                items: _ttsVoices
-                                    .map(
-                                      (voice) => DropdownMenuItem<String>(
-                                        value: voice.id,
-                                        child: Text(
-                                          voice.label,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            color: _Palette.ink,
-                                          ),
-                                        ),
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          children: <Widget>[
+                            ChoiceChip(
+                              label: Text(
+                                _curatedVoices.isEmpty
+                                    ? 'Curated'
+                                    : 'Curated (${_curatedVoices.length})',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              selected: !_showAllEnglishVoices,
+                              onSelected: (saving || _loadingVoices)
+                                  ? null
+                                  : (_) async {
+                                      await _setVoiceLibraryMode(false);
+                                      setDialogState(() {
+                                        if (selectedVoice != null &&
+                                            !_ttsVoices.any((v) => v.id == selectedVoice)) {
+                                          selectedVoice = null;
+                                        }
+                                      });
+                                    },
+                            ),
+                            ChoiceChip(
+                              label: Text(
+                                _allEnglishVoices.isEmpty
+                                    ? 'All English'
+                                    : 'All English (${_allEnglishVoices.length})',
+                                style: const TextStyle(fontSize: 11),
+                              ),
+                              selected: _showAllEnglishVoices,
+                              onSelected: (saving || _loadingVoices)
+                                  ? null
+                                  : (_) async {
+                                      await _setVoiceLibraryMode(true);
+                                      setDialogState(() {
+                                        if (selectedVoice != null &&
+                                            !_ttsVoices.any((v) => v.id == selectedVoice)) {
+                                          selectedVoice = null;
+                                        }
+                                      });
+                                    },
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: <Widget>[
+                            Expanded(
+                              child: _ttsVoices.isEmpty
+                                  ? TextField(
+                                      controller: voiceCtrl,
+                                      enabled: !saving,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Voice preset (optional)',
                                       ),
                                     )
-                                    .toList(),
-                                onChanged: saving
-                                    ? null
-                                    : (value) {
-                                        setDialogState(() {
-                                          selectedVoice = value;
-                                        });
-                                      },
-                              ),
+                                  : DropdownButtonFormField<String>(
+                                      key: ValueKey<String>(
+                                        'edit-voice-${_ttsVoices.length}-${selectedVoice ?? 'none'}',
+                                      ),
+                                      initialValue: selectedVoice,
+                                      isExpanded: true,
+                                      dropdownColor: _Palette.surface,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: _Palette.ink,
+                                      ),
+                                      decoration: const InputDecoration(
+                                        labelText: 'Voice preset (optional)',
+                                      ),
+                                      hint: Text(
+                                        'Default (Andrew — Male, US)',
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: _Palette.inkMuted,
+                                        ),
+                                      ),
+                                      items: _ttsVoices
+                                          .map(
+                                            (voice) => DropdownMenuItem<String>(
+                                              value: voice.id,
+                                              child: Text(
+                                                voice.label,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                  fontSize: 12,
+                                                  color: _Palette.ink,
+                                                ),
+                                              ),
+                                            ),
+                                          )
+                                          .toList(),
+                                      onChanged: saving
+                                          ? null
+                                          : (value) {
+                                              setDialogState(() {
+                                                selectedVoice = value;
+                                              });
+                                            },
+                                    ),
+                            ),
+                            const SizedBox(width: 6),
+                            IconButton(
+                              tooltip: 'Preview voice',
+                              onPressed: (previewingInDialog || saving)
+                                  ? null
+                                  : () {
+                                      final chosen = _ttsVoices.isNotEmpty
+                                          ? selectedVoice
+                                          : voiceCtrl.text.trim();
+                                      _previewSelectedVoice(
+                                        chosen,
+                                        onBusy: (busy) {
+                                          if (dialogContext.mounted) {
+                                            setDialogState(() {
+                                              previewingInDialog = busy;
+                                            });
+                                          }
+                                        },
+                                        onError: (err) {
+                                          if (dialogContext.mounted) {
+                                            setDialogState(() {
+                                              dialogError = err;
+                                            });
+                                          }
+                                        },
+                                      );
+                                    },
+                              icon: previewingInDialog
+                                  ? SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: _Palette.ink,
+                                      ),
+                                    )
+                                  : const Icon(Icons.play_arrow_rounded, size: 20),
+                              color: _Palette.ink,
+                            ),
+                          ],
+                        ),
                         const SizedBox(height: 10),
                         Row(
                           children: <Widget>[
@@ -2440,62 +2747,132 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                     const SizedBox(width: 10),
                     Expanded(
-                      flex: 2,
-                      child: _ttsVoices.isEmpty
-                          ? TextField(
-                              controller: _charVoiceController,
-                              enabled: !_savingCharacter,
-                              decoration: const InputDecoration(
-                                labelText: 'Voice preset (optional)',
-                                hintText: 'e.g. en-US-AndrewNeural',
-                              ),
-                            )
-                          : DropdownButtonFormField<String>(
-                              key: ValueKey<String>(
-                                'tts-voice-${_ttsVoices.length}-${_selectedVoiceId ?? 'none'}',
-                              ),
-                              initialValue: _selectedVoiceId,
-                              isExpanded: true,
-                              dropdownColor: _Palette.surface,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: _Palette.ink,
-                              ),
-                              decoration: const InputDecoration(
-                                labelText: 'Voice preset (optional)',
-                              ),
-                              hint: Text(
-                                'Default (Andrew — Male, US)',
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: _Palette.inkMuted,
-                                ),
-                              ),
-                              items: _ttsVoices
-                                  .map(
-                                    (voice) => DropdownMenuItem<String>(
-                                      value: voice.id,
-                                      child: Text(
-                                        voice.label,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 12,
-                                          color: _Palette.ink,
-                                        ),
-                                      ),
+                      flex: 3,
+                      child: Row(
+                        children: <Widget>[
+                          Expanded(
+                            child: _ttsVoices.isEmpty
+                                ? TextField(
+                                    controller: _charVoiceController,
+                                    enabled: !_savingCharacter,
+                                    decoration: const InputDecoration(
+                                      labelText: 'Voice preset (optional)',
+                                      hintText: 'e.g. en-US-AndrewNeural',
                                     ),
                                   )
-                                  .toList(),
-                              onChanged: _savingCharacter
-                                  ? null
-                                  : (value) {
-                                      setState(() {
-                                        _selectedVoiceId = value;
-                                      });
-                                    },
-                            ),
+                                : DropdownButtonFormField<String>(
+                                    key: ValueKey<String>(
+                                      'tts-voice-${_ttsVoices.length}-${_selectedVoiceId ?? 'none'}',
+                                    ),
+                                    initialValue: _selectedVoiceId,
+                                    isExpanded: true,
+                                    dropdownColor: _Palette.surface,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: _Palette.ink,
+                                    ),
+                                    decoration: const InputDecoration(
+                                      labelText: 'Voice preset (optional)',
+                                    ),
+                                    hint: Text(
+                                      'Default (Andrew — Male, US)',
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: _Palette.inkMuted,
+                                      ),
+                                    ),
+                                    items: _ttsVoices
+                                        .map(
+                                          (voice) => DropdownMenuItem<String>(
+                                            value: voice.id,
+                                            child: Text(
+                                              voice.label,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                color: _Palette.ink,
+                                              ),
+                                            ),
+                                          ),
+                                        )
+                                        .toList(),
+                                    onChanged: _savingCharacter
+                                        ? null
+                                        : (value) {
+                                            setState(() {
+                                              _selectedVoiceId = value;
+                                            });
+                                          },
+                                  ),
+                          ),
+                          const SizedBox(width: 4),
+                          IconButton(
+                            tooltip: 'Preview voice',
+                            onPressed: _previewingVoice
+                                ? null
+                                : () {
+                                    final chosen = _ttsVoices.isNotEmpty
+                                        ? _selectedVoiceId
+                                        : _charVoiceController.text.trim();
+                                    _previewSelectedVoice(chosen);
+                                  },
+                            icon: _previewingVoice
+                                ? SizedBox(
+                                    width: 16,
+                                    height: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: _Palette.ink,
+                                    ),
+                                  )
+                                : const Icon(Icons.play_arrow_rounded, size: 20),
+                            color: _Palette.ink,
+                          ),
+                        ],
+                      ),
                     ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: <Widget>[
+                    ChoiceChip(
+                      label: Text(
+                        _curatedVoices.isEmpty
+                            ? 'Curated'
+                            : 'Curated (${_curatedVoices.length})',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: !_showAllEnglishVoices,
+                      onSelected: _loadingVoices
+                          ? null
+                          : (_) => _setVoiceLibraryMode(false),
+                    ),
+                    ChoiceChip(
+                      label: Text(
+                        _allEnglishVoices.isEmpty
+                            ? 'All English'
+                            : 'All English (${_allEnglishVoices.length})',
+                        style: const TextStyle(fontSize: 11),
+                      ),
+                      selected: _showAllEnglishVoices,
+                      onSelected: _loadingVoices
+                          ? null
+                          : (_) => _setVoiceLibraryMode(true),
+                    ),
+                    if (_loadingVoices)
+                      SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      ),
                   ],
                 ),
                 const SizedBox(height: 10),
@@ -3192,6 +3569,27 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                tooltip: 'Delete Scene ${scene.sceneNumber}',
+                onPressed: _deletingSceneKeys.contains(key)
+                    ? null
+                    : () => _confirmAndDeleteScene(project, scene),
+                icon: _deletingSceneKeys.contains(key)
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      )
+                    : const Icon(Icons.delete_outline, size: 17),
+                color: _Palette.inkSecondary,
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
               ),
             ],
           ),
