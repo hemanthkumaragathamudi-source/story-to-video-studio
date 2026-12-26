@@ -36,6 +36,10 @@ def _find_system_font() -> str | None:
 class ImageProvider(ABC):
     """Abstract base class for scene keyframe image providers."""
 
+    source_type: str = "unknown"
+    provider_id: str = "unknown"
+    is_ai_generated: bool = False
+
     @abstractmethod
     def generate_keyframe(
         self,
@@ -46,13 +50,38 @@ class ImageProvider(ABC):
         """Generate a keyframe image for a scene and save it to output_path."""
         raise NotImplementedError
 
+    def generate_with_metadata(
+        self,
+        prompt: str,
+        output_path: str,
+        character_descriptions: list[str] | None = None,
+        style_label: str = "ANIME",
+    ) -> dict[str, object]:
+        path = self.generate_keyframe(
+            prompt=prompt,
+            output_path=output_path,
+            character_descriptions=character_descriptions,
+            style_label=style_label,  # type: ignore[call-arg]
+        )
+        return {
+            "path": path,
+            "source_type": self.source_type,
+            "provider": self.provider_id,
+            "is_ai_generated": self.is_ai_generated,
+            "label": "MOCK PLACEHOLDER" if self.source_type == "mock_placeholder" else self.source_type.upper(),
+        }
+
 
 class MockImageProvider(ImageProvider):
     """Zero-cost local provider generating a 1280x720 PNG card via FFmpeg lavfi.
 
     Falls back to a monochrome SVG placeholder only if FFmpeg is unavailable
-    or PNG generation fails.
+    or PNG generation fails. Always explicitly tagged as mock_placeholder.
     """
+
+    source_type: str = "mock_placeholder"
+    provider_id: str = "mock"
+    is_ai_generated: bool = False
 
     def _generate_png_with_ffmpeg(
         self,
@@ -258,3 +287,16 @@ class MockImageProvider(ImageProvider):
 """
         target.write_text(svg, encoding="utf-8")
         return str(target)
+
+
+IMAGE_PROVIDER_REGISTRY: dict[str, type[ImageProvider]] = {
+    "mock": MockImageProvider,
+}
+
+
+def get_image_provider(provider_name: str = "mock") -> ImageProvider:
+    key = (provider_name or "mock").strip().lower()
+    cls = IMAGE_PROVIDER_REGISTRY.get(key)
+    if cls is None:
+        raise ValueError(f"Unknown image provider: {provider_name}")
+    return cls()

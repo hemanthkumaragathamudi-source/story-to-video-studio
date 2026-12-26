@@ -76,6 +76,7 @@ class _ShotsSectionState extends State<ShotsSection> {
     String movement = 'zoom_in';
     String transition = 'cut';
     String angle = 'medium shot';
+    final selectedVfx = <String>{};
 
     final created = await showDialog<bool>(
       context: context,
@@ -84,10 +85,11 @@ class _ShotsSectionState extends State<ShotsSection> {
           backgroundColor: widget.surfaceColor,
           title: Text('Add Shot to Scene ${widget.sceneNumber}'),
           content: SizedBox(
-            width: 420,
+            width: 460,
             child: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
                   TextField(
                     controller: descCtrl,
@@ -149,6 +151,49 @@ class _ShotsSectionState extends State<ShotsSection> {
                       }
                     },
                   ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'OPTIONAL ANIME / MANHWA VFX',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.9,
+                      color: widget.secondaryColor,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      for (final fx in kVfxKeys)
+                        FilterChip(
+                          label: Text(
+                            fx,
+                            style: const TextStyle(fontSize: 10),
+                          ),
+                          selected: selectedVfx.contains(fx),
+                          onSelected: (on) {
+                            setDialog(() {
+                              if (on) {
+                                selectedVfx.add(fx);
+                              } else {
+                                selectedVfx.remove(fx);
+                              }
+                            });
+                          },
+                          selectedColor: widget.inkColor,
+                          labelStyle: TextStyle(
+                            color: selectedVfx.contains(fx)
+                                ? widget.surfaceColor
+                                : widget.inkColor,
+                          ),
+                          backgroundColor: widget.subtleColor,
+                          side: BorderSide(color: widget.borderColor),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
@@ -169,6 +214,9 @@ class _ShotsSectionState extends State<ShotsSection> {
 
     if (created == true && mounted) {
       try {
+        final effects = <String, bool>{
+          for (final fx in selectedVfx) fx: true,
+        };
         await widget.api.createShot(
           projectId: widget.projectId,
           sceneNumber: widget.sceneNumber,
@@ -180,6 +228,7 @@ class _ShotsSectionState extends State<ShotsSection> {
           cameraMovement: movement,
           durationSeconds: double.tryParse(durCtrl.text.trim()) ?? 3.0,
           transition: transition,
+          effects: effects.isEmpty ? null : effects,
         );
         await _load();
         widget.onChanged();
@@ -324,6 +373,35 @@ class _ShotsSectionState extends State<ShotsSection> {
                             style: TextStyle(
                               fontSize: 10,
                               color: widget.secondaryColor,
+                            ),
+                          ),
+                        if (shot.keyframeSourceLabel.isNotEmpty)
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 4,
+                              vertical: 1,
+                            ),
+                            decoration: BoxDecoration(
+                              border: Border.all(color: widget.borderColor),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                            child: Text(
+                              shot.keyframeSourceLabel,
+                              style: TextStyle(
+                                fontSize: 9,
+                                fontFamily: 'monospace',
+                                fontWeight: FontWeight.w700,
+                                color: widget.secondaryColor,
+                              ),
+                            ),
+                          ),
+                        if (shot.effects.isNotEmpty)
+                          Text(
+                            'VFX: ${shot.effects.keys.join(', ')}',
+                            style: TextStyle(
+                              fontSize: 10,
+                              fontFamily: 'monospace',
+                              color: widget.inkColor,
                             ),
                           ),
                         Text(

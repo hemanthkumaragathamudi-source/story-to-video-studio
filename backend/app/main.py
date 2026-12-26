@@ -22,29 +22,35 @@ from app.models.database import (
     DuplicateJobError,
     add_character,
     add_character_reference,
+    add_image_asset,
     add_shot,
     append_scene,
     apply_scene_reorder,
     delete_character,
     delete_character_reference,
+    delete_image_asset,
     delete_scene,
     delete_shot,
     get_character,
     get_document_page,
+    get_image_asset,
     get_job,
     get_latest_story_analysis,
     get_project,
+    get_provider_usage_summary,
     get_scene,
     get_shot,
     init_db,
     list_character_references,
     list_characters,
     list_document_pages,
+    list_image_assets,
     list_jobs,
     list_project_shots,
     list_projects,
     list_scenes,
     list_shots,
+    log_provider_usage,
     merge_adjacent_scenes,
     reorder_shots,
     replace_document_pages,
@@ -57,6 +63,7 @@ from app.models.database import (
     update_document_page,
     update_project_final_video,
     update_project_music,
+    update_project_settings,
     update_scene,
     update_scene_audio,
     update_scene_clip,
@@ -78,7 +85,11 @@ from app.providers.audio_provider import (
     resolve_voice_for_speaker,
     synthesize_voice_preview,
 )
-from app.providers.image_provider import MockImageProvider
+from app.providers.base import (
+    FFmpegLocalVideoProvider,
+    list_registered_video_providers,
+)
+from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
     ManualFallbackProvider,
@@ -97,13 +108,17 @@ from app.services.scene_splitter import split_story_with_ai
 from app.services.story_analyzer import analyze_story
 from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
+    ASPECT_RATIO_DIMENSIONS,
     SUPPORTED_CAMERA_MOVEMENTS,
     SUPPORTED_TRANSITIONS,
+    SUPPORTED_VFX_KEYS,
     assemble_final_video,
     check_ffmpeg_available,
+    probe_image_dimensions,
     probe_media_duration,
     render_scene_clip,
     render_shots_to_scene_clip,
+    validate_vfx_effects,
 )
 
 load_dotenv()
@@ -854,10 +869,18 @@ async def generate_scene_keyframe(
     )
 
     relative_keyframe_path = actual_file.relative_to(REPO_ROOT).as_posix()
+    _archive_image_asset(
+        project_id=project_id,
+        src_file=actual_file,
+        source_type="mock_placeholder",
+        original_filename=actual_file.name,
+        label=f"Mock Scene {scene_number}",
+    )
     updated = update_scene_keyframe(
         project_id=project_id,
         scene_number=scene_number,
         keyframe_path=relative_keyframe_path,
+        keyframe_source="mock_placeholder",
     )
     if updated is None:
         raise HTTPException(
@@ -897,7 +920,8 @@ async def render_project_scene_clip(
     project_id: str,
     scene_number: int,
     x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
-) -> dict[str, Any]:
+    x_confirm_paid: str | None = Header(default=None, alias="X-Confirm-Paid"),
+) -> Any:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
 
@@ -926,6 +950,9 @@ async def render_project_scene_clip(
     if clips_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid clip output path.")
 
+    production_mode = str(project.get("production_mode") or "free_local").lower()
+    aspect_ratio = str(project.get("aspect_ratio") or "16:9")
+
     scene_shots = list_shots(int(scene["id"])) if scene.get("id") is not None else []
     if scene_shots:
         resolved_shots: list[dict[str, Any]] = []
@@ -941,6 +968,7 @@ async def render_project_scene_clip(
             render_shots_to_scene_clip,
             shots=resolved_shots,
             output_path=str(output_file),
+            aspect_ratio=aspect_ratio,
         )
         probed_audio_duration = None
     else:
@@ -974,22 +1002,61 @@ async def render_project_scene_clip(
         effective_duration = max(1.0, min(60.0, effective_duration))
 
         clean_runway_key = (x_runway_key or "").strip()
-        if clean_runway_key and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+        wants_paid = (
+            production_mode == "premium"
+            and bool(clean_runway_key)
+            and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
+        )
+        if wants_paid:
             runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
+            estimate = runway_provider.estimate_cost(effective_duration, aspect_ratio)
+            confirmed = (x_confirm_paid or "").strip().lower() == "true"
+            if not confirmed:
+                return JSONResponse(
+                    status_code=402,
+                    content={
+                        "code": "approval_required",
+                        "detail": (
+                            f"Premium render via Runway requires explicit approval "
+                            f"(estimated ${estimate['estimated_usd']:.2f} USD). "
+                            "Send X-Confirm-Paid: true to proceed."
+                        ),
+                        "estimate": estimate,
+                    },
+                )
             render_result = await asyncio.to_thread(
                 runway_provider.generate_clip,
                 keyframe_path=str(keyframe_file),
                 prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
                 output_path=str(output_file),
                 duration=int(math.ceil(effective_duration)),
+                aspect_ratio=aspect_ratio,
             )
+            log_provider_usage(
+                project_id=project_id,
+                provider="runway",
+                model=runway_provider.model,
+                scene_number=scene_number,
+                duration_seconds=float(estimate["duration_seconds"]),
+                estimated_cost_usd=float(estimate["estimated_usd"]),
+                status=str(render_result.get("status") or "attempted"),
+            )
+            render_result["estimated_cost_usd"] = estimate["estimated_usd"]
         else:
             render_result = await asyncio.to_thread(
                 render_scene_clip,
                 keyframe_path=str(keyframe_file),
                 output_path=str(output_file),
                 duration_seconds=effective_duration,
+                effects=scene.get("effects") if isinstance(scene.get("effects"), dict) else None,
+                aspect_ratio=aspect_ratio,
             )
+            render_result["provider"] = "ffmpeg"
+            render_result["estimated_cost_usd"] = 0.0
+            if production_mode != "premium" and clean_runway_key:
+                render_result["mode_note"] = (
+                    f"Blocked paid Runway API because project is in '{production_mode}' mode."
+                )
 
     if probed_audio_duration is not None:
         render_result["effective_audio_duration"] = probed_audio_duration
@@ -1124,10 +1191,18 @@ async def upload_scene_keyframe(
     )
 
     relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+    _archive_image_asset(
+        project_id=project_id,
+        src_file=output_file,
+        source_type="imported",
+        original_filename=safe_upload_name,
+        label=f"Imported Scene {scene_number}",
+    )
     updated = update_scene_keyframe(
         project_id=project_id,
         scene_number=scene_number,
         keyframe_path=relative_keyframe_path,
+        keyframe_source="imported",
     )
     if updated is None:
         raise HTTPException(
@@ -1500,6 +1575,13 @@ async def analyze_project_panel(
 
         output_file.write_bytes(image_bytes)
         relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+        _archive_image_asset(
+            project_id=project_id,
+            src_file=output_file,
+            source_type="panel",
+            original_filename=safe_upload_name,
+            label=f"Panel Scene {next_scene_number}",
+        )
 
         dialogue_lines = [
             f"{entry['speaker']}: {entry['line']}"
@@ -1522,6 +1604,7 @@ async def analyze_project_panel(
                 "camera_angle": analysis["camera_angle"],
                 "duration_seconds": analysis["duration_seconds"],
                 "keyframe_path": relative_keyframe_path,
+                "keyframe_source": "panel",
             },
         )
 
@@ -1649,6 +1732,7 @@ class SceneUpdateRequest(BaseModel):
     camera_angle: str | None = None
     duration_seconds: int | None = Field(default=None, ge=1, le=60)
     character_ids: list[int] | None = None
+    effects: dict[str, Any] | None = None
 
 
 class SceneReorderRequest(BaseModel):
@@ -1663,6 +1747,7 @@ class ShotCreateRequest(BaseModel):
     duration_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
     dialogue_text: str | None = None
     transition: str = "cut"
+    effects: dict[str, Any] | None = None
 
 
 class ShotUpdateRequest(BaseModel):
@@ -1672,6 +1757,7 @@ class ShotUpdateRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=0.5, le=60.0)
     dialogue_text: str | None = None
     transition: str | None = None
+    effects: dict[str, Any] | None = None
 
 
 class ShotReorderRequest(BaseModel):
@@ -2079,6 +2165,10 @@ async def edit_project_scene(
         if updates["title"] is None or not str(updates["title"]).strip():
             raise HTTPException(status_code=400, detail="Scene title must not be empty.")
         updates["title"] = str(updates["title"]).strip()
+    if "effects" in updates and updates["effects"] is not None:
+        ok, reason = validate_vfx_effects(updates["effects"])
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
     updated = update_scene(project_id, scene_number, **updates)
     if updated is None:
         raise HTTPException(
@@ -2205,6 +2295,10 @@ async def create_scene_shot(
             status_code=400,
             detail=f"Unsupported transition. Allowed: {', '.join(SUPPORTED_TRANSITIONS)}.",
         )
+    if payload.effects:
+        ok, reason = validate_vfx_effects(payload.effects)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
     return add_shot(
         project_id=project_id,
         scene_id=int(scene["id"]),
@@ -2214,6 +2308,7 @@ async def create_scene_shot(
         duration_seconds=payload.duration_seconds,
         dialogue_text=_clean_optional_text(payload.dialogue_text),
         transition=transition,
+        effects=payload.effects,
     )
 
 
@@ -2241,6 +2336,10 @@ async def edit_shot(
                 detail=f"Unsupported transition. Allowed: {', '.join(SUPPORTED_TRANSITIONS)}.",
             )
         updates["transition"] = tr
+    if "effects" in updates and updates["effects"] is not None:
+        ok, reason = validate_vfx_effects(updates["effects"])
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
     updated = update_shot(project_id, shot_id, **updates)
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
@@ -2313,7 +2412,14 @@ async def generate_shot_keyframe(project_id: str, shot_id: int) -> dict[str, Any
     actual_file = Path(actual_path_str).resolve()
     _remove_superseded_files(shots_dir, f"shot_{shot_id}", actual_file, (".png", ".jpg", ".jpeg", ".svg"))
     rel = actual_file.relative_to(REPO_ROOT).as_posix()
-    updated = update_shot_keyframe(project_id, shot_id, rel)
+    _archive_image_asset(
+        project_id=project_id,
+        src_file=actual_file,
+        source_type="mock_placeholder",
+        original_filename=actual_file.name,
+        label=f"Mock Shot {shot.get('shot_number') or shot_id}",
+    )
+    updated = update_shot_keyframe(project_id, shot_id, rel, keyframe_source="mock_placeholder")
     return updated or shot
 
 
@@ -2345,7 +2451,14 @@ async def upload_shot_keyframe(
             raise HTTPException(status_code=409, detail="Shot keyframe file is locked.") from exc
         _remove_superseded_files(shots_dir, f"shot_{shot_id}", output_file, (".png", ".jpg", ".jpeg", ".svg"))
         rel = output_file.relative_to(REPO_ROOT).as_posix()
-        return update_shot_keyframe(project_id, shot_id, rel)  # type: ignore[return-value]
+        _archive_image_asset(
+            project_id=project_id,
+            src_file=output_file,
+            source_type="imported",
+            original_filename=Path(file.filename).name,
+            label=f"Shot {shot_id} Keyframe",
+        )
+        return update_shot_keyframe(project_id, shot_id, rel, keyframe_source="imported")  # type: ignore[return-value]
     finally:
         await file.close()
 
@@ -2405,6 +2518,7 @@ async def render_single_shot(project_id: str, shot_id: int) -> dict[str, Any]:
     shots_dir = (project_dir / "shots").resolve()
     shots_dir.mkdir(parents=True, exist_ok=True)
     output_file = (shots_dir / f"shot_{shot_id}.mp4").resolve()
+    project = get_project(project_id) or {}
     render_result = await asyncio.to_thread(
         render_scene_clip,
         keyframe_path=str(kf_file),
@@ -2413,6 +2527,8 @@ async def render_single_shot(project_id: str, shot_id: int) -> dict[str, Any]:
         camera_movement=str(shot.get("camera_movement") or "zoom_in"),
         sfx_path=sfx_file,
         transition=str(shot.get("transition") or "cut"),
+        effects=shot.get("effects"),
+        aspect_ratio=str(project.get("aspect_ratio") or "16:9"),
     )
     updated_shot = shot
     if render_result.get("rendered"):
@@ -2463,7 +2579,14 @@ def _worker_generate_keyframe(project_id: str, scene: dict[str, Any]) -> dict[st
     actual_file = Path(actual_str).resolve()
     _remove_superseded_files(kf_dir, f"scene_{sn}", actual_file, (".png", ".jpg", ".jpeg", ".svg"))
     rel = actual_file.relative_to(REPO_ROOT).as_posix()
-    return update_scene_keyframe(project_id, sn, rel) or scene
+    _archive_image_asset(
+        project_id=project_id,
+        src_file=actual_file,
+        source_type="mock_placeholder",
+        original_filename=actual_file.name,
+        label=f"Mock Scene {sn}",
+    )
+    return update_scene_keyframe(project_id, sn, rel, keyframe_source="mock_placeholder") or scene
 
 
 def _worker_generate_audio(
@@ -2594,18 +2717,36 @@ def _worker_render_scene(
                 a_dur = probe_media_duration(a_cand)
         eff = max(planned, (a_dur + 0.15) if a_dur else 0.0)
         eff = max(1.0, min(60.0, eff))
-        if (runway_key or "").strip() and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
-            render_res = RunwayVideoProvider(api_key=runway_key.strip()).generate_clip(  # type: ignore[union-attr]
-                str(kf_file),
-                scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
-                str(out_file),
+        project = get_project(project_id) or {}
+        mode = str(project.get("production_mode") or "free_local").lower()
+        aspect_ratio = str(project.get("aspect_ratio") or "16:9")
+        # Background batch jobs never silently invoke billed APIs unless mode is premium.
+        if mode == "premium" and (runway_key or "").strip() and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+            rw = RunwayVideoProvider(api_key=runway_key.strip())  # type: ignore[union-attr]
+            est = rw.estimate_cost(eff, aspect_ratio)
+            render_res = rw.generate_clip(
+                keyframe_path=str(kf_file),
+                prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
+                output_path=str(out_file),
                 duration=int(math.ceil(eff)),
+                aspect_ratio=aspect_ratio,
+            )
+            log_provider_usage(
+                project_id=project_id,
+                provider="runway",
+                model=rw.model,
+                scene_number=sn,
+                duration_seconds=float(est["duration_seconds"]),
+                estimated_cost_usd=float(est["estimated_usd"]),
+                status=str(render_res.get("status") or "attempted"),
             )
         else:
             render_res = render_scene_clip(
                 str(kf_file),
                 str(out_file),
                 duration_seconds=eff,
+                effects=scene.get("effects") if isinstance(scene.get("effects"), dict) else None,
+                aspect_ratio=aspect_ratio,
                 on_process=on_process,
             )
 
@@ -3466,3 +3607,283 @@ async def review_shot(
     if updated is None:
         raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
     return updated
+
+
+# ===========================================================================
+# Milestone D — Image Assets, Providers, Production Modes & Cost Guard
+# ===========================================================================
+
+VALID_PRODUCTION_MODES = {"free_local", "free_experimental", "premium"}
+VALID_ASPECT_RATIOS = set(ASPECT_RATIO_DIMENSIONS.keys())
+
+
+class ProjectSettingsRequest(BaseModel):
+    production_mode: str | None = None
+    aspect_ratio: str | None = None
+
+
+class AssetAssignRequest(BaseModel):
+    target: str = Field(..., min_length=1)  # "scene" | "shot"
+    scene_number: int | None = None
+    shot_id: int | None = None
+
+
+def _archive_image_asset(
+    project_id: str,
+    src_file: Path,
+    *,
+    source_type: str = "imported",
+    original_filename: str | None = None,
+    label: str | None = None,
+    character_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Archive a copy of an image into storage/projects/{project_id}/assets/ for reuse/history."""
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        assets_dir = (project_dir / "assets").resolve()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        ext = src_file.suffix.lower() or ".png"
+        dest = (assets_dir / f"asset_{uuid.uuid4().hex[:12]}{ext}").resolve()
+        if assets_dir not in dest.parents or not src_file.is_file():
+            return None
+        shutil.copy2(src_file, dest)
+        w, h = probe_image_dimensions(dest) if ext in KEYFRAME_IMAGE_EXTENSIONS else (None, None)
+        mime = "image/svg+xml" if ext == ".svg" else (mimetypes.guess_type(str(dest))[0] or "image/png")
+        rel = dest.relative_to(REPO_ROOT).as_posix()
+        return add_image_asset(
+            project_id=project_id,
+            file_path=rel,
+            original_filename=original_filename or src_file.name,
+            source_type=source_type,
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=dest.stat().st_size,
+            label=label,
+            character_id=character_id,
+        )
+    except Exception as exc:
+        logger.warning("Failed archiving image asset for %s: %s", project_id, exc)
+        return None
+
+
+@app.get("/system/providers")
+async def get_system_providers() -> dict[str, Any]:
+    return {
+        "video_providers": list_registered_video_providers(),
+        "image_providers": [
+            {
+                "provider_id": "mock",
+                "label": "Mock Placeholder Card",
+                "source_type": "mock_placeholder",
+                "is_ai_generated": False,
+                "is_paid": False,
+            }
+        ],
+        "camera_movements": list(SUPPORTED_CAMERA_MOVEMENTS),
+        "transitions": list(SUPPORTED_TRANSITIONS),
+        "vfx_keys": list(SUPPORTED_VFX_KEYS),
+        "production_modes": sorted(VALID_PRODUCTION_MODES),
+        "aspect_ratios": sorted(VALID_ASPECT_RATIOS),
+    }
+
+
+@app.patch("/projects/{project_id}/settings")
+async def patch_project_settings(
+    project_id: str,
+    payload: ProjectSettingsRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    mode = payload.production_mode.strip().lower() if payload.production_mode is not None else None
+    if mode is not None and mode not in VALID_PRODUCTION_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported production_mode. Allowed: {', '.join(sorted(VALID_PRODUCTION_MODES))}.",
+        )
+    ratio = payload.aspect_ratio.strip() if payload.aspect_ratio is not None else None
+    if ratio is not None and ratio not in VALID_ASPECT_RATIOS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported aspect_ratio. Allowed: {', '.join(sorted(VALID_ASPECT_RATIOS))}.",
+        )
+    updated = update_project_settings(project_id, production_mode=mode, aspect_ratio=ratio)
+    return updated  # type: ignore[return-value]
+
+
+@app.get("/projects/{project_id}/render/estimate")
+async def estimate_project_render(
+    project_id: str,
+    scene_number: int | None = None,
+    provider: str = "ffmpeg",
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    mode = str(project.get("production_mode") or "free_local").lower()
+    ratio = str(project.get("aspect_ratio") or "16:9")
+    scenes = (
+        [s for s in list_scenes(project_id) if int(s["scene_number"]) == scene_number]
+        if scene_number is not None
+        else list_scenes(project_id)
+    )
+    total_dur = sum(float(s.get("duration_seconds") or 5) for s in scenes)
+    if provider.strip().lower() == "runway" and mode == "premium":
+        rw_est = sum((10 if float(s.get("duration_seconds") or 5) >= 8 else 5) * 0.05 for s in scenes)
+        return {
+            "project_id": project_id,
+            "production_mode": mode,
+            "provider": "runway",
+            "is_paid": True,
+            "approval_required": True,
+            "scenes_count": len(scenes),
+            "total_duration_seconds": total_dur,
+            "estimated_usd": round(rw_est, 2),
+            "notes": "Estimated (verify with provider dashboard).",
+        }
+    return FFmpegLocalVideoProvider().estimate_cost(total_dur, ratio) | {
+        "project_id": project_id,
+        "production_mode": mode,
+        "approval_required": False,
+        "scenes_count": len(scenes),
+    }
+
+
+@app.get("/projects/{project_id}/usage")
+async def fetch_project_usage(project_id: str) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return get_provider_usage_summary(project_id)
+
+
+@app.get("/projects/{project_id}/assets")
+async def get_project_assets(
+    project_id: str,
+    source_type: str | None = None,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_image_assets(project_id, source_type=source_type)
+
+
+@app.post("/projects/{project_id}/assets/upload", status_code=201)
+async def upload_project_asset(
+    project_id: str,
+    file: UploadFile = File(...),
+    label: str | None = Form(default=None),
+    character_id: int | None = Form(default=None),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded asset must have a filename.")
+        safe_name = Path(file.filename).name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
+        data = await file.read()
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        assets_dir = (project_dir / "assets").resolve()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        dest = (assets_dir / f"asset_{uuid.uuid4().hex[:12]}{ext}").resolve()
+        _atomic_write_bytes(dest, data, prefix=".asset_")
+        w, h = await asyncio.to_thread(probe_image_dimensions, dest)
+        mime = mimetypes.guess_type(str(dest))[0] or "image/png"
+        rel = dest.relative_to(REPO_ROOT).as_posix()
+        return add_image_asset(
+            project_id=project_id,
+            file_path=rel,
+            original_filename=safe_name,
+            source_type="imported",
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=dest.stat().st_size,
+            label=_clean_optional_text(label),
+            character_id=character_id,
+        )
+    finally:
+        await file.close()
+
+
+@app.get("/projects/{project_id}/assets/media/{filename}")
+async def get_asset_media(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_name = _validate_filename(filename)
+    assets_dir = (project_dir / "assets").resolve()
+    target = (assets_dir / safe_name).resolve()
+    if assets_dir not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset image not found.")
+    media_type = "image/svg+xml" if target.suffix.lower() == ".svg" else (
+        mimetypes.guess_type(str(target))[0] or "image/png"
+    )
+    return FileResponse(target, media_type=media_type)
+
+
+@app.post("/projects/{project_id}/assets/{asset_id}/assign")
+async def assign_asset_to_target(
+    project_id: str,
+    asset_id: int,
+    payload: AssetAssignRequest,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    asset = get_image_asset(project_id, asset_id)
+    if asset is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found.")
+    src = (REPO_ROOT.resolve() / str(asset["file_path"])).resolve()
+    if project_dir not in src.parents or not src.is_file():
+        raise HTTPException(status_code=404, detail="Asset file missing on disk.")
+
+    target_kind = payload.target.strip().lower()
+    if target_kind == "scene":
+        if payload.scene_number is None or payload.scene_number < 1:
+            raise HTTPException(status_code=400, detail="scene_number required.")
+        if get_scene(project_id, payload.scene_number) is None:
+            raise HTTPException(status_code=404, detail=f"Scene {payload.scene_number} not found.")
+        kf_dir = (project_dir / "keyframes").resolve()
+        kf_dir.mkdir(parents=True, exist_ok=True)
+        dst = (kf_dir / f"scene_{payload.scene_number}{src.suffix}").resolve()
+        shutil.copy2(src, dst)
+        _remove_superseded_files(kf_dir, f"scene_{payload.scene_number}", dst, (".png", ".jpg", ".jpeg", ".svg"))
+        rel = dst.relative_to(REPO_ROOT).as_posix()
+        updated = update_scene_keyframe(project_id, payload.scene_number, rel, keyframe_source=asset["source_type"])
+        return {"assigned_to": "scene", "scene": updated}
+    if target_kind == "shot":
+        if payload.shot_id is None:
+            raise HTTPException(status_code=400, detail="shot_id required.")
+        if get_shot(project_id, payload.shot_id) is None:
+            raise HTTPException(status_code=404, detail=f"Shot {payload.shot_id} not found.")
+        shots_dir = (project_dir / "shots").resolve()
+        shots_dir.mkdir(parents=True, exist_ok=True)
+        dst = (shots_dir / f"shot_{payload.shot_id}{src.suffix}").resolve()
+        shutil.copy2(src, dst)
+        _remove_superseded_files(shots_dir, f"shot_{payload.shot_id}", dst, (".png", ".jpg", ".jpeg", ".svg"))
+        rel = dst.relative_to(REPO_ROOT).as_posix()
+        updated = update_shot_keyframe(project_id, payload.shot_id, rel, keyframe_source=asset["source_type"])
+        return {"assigned_to": "shot", "shot": updated}
+    raise HTTPException(status_code=400, detail="target must be 'scene' or 'shot'.")
+
+
+@app.delete("/projects/{project_id}/assets/{asset_id}")
+async def remove_project_asset(project_id: str, asset_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    deleted = delete_image_asset(project_id, asset_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Asset {asset_id} not found.")
+    raw = deleted.get("file_path")
+    if raw:
+        cand = (REPO_ROOT.resolve() / str(raw)).resolve()
+        if project_dir in cand.parents and cand.is_file():
+            try:
+                cand.unlink()
+            except OSError as exc:
+                logger.warning("Failed removing asset file %s: %s", raw, exc)
+    return {"deleted": True, "asset_id": asset_id}

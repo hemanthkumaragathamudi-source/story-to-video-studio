@@ -10,8 +10,10 @@ import 'api_client.dart';
 import 'models.dart';
 import 'services/api_key_storage.dart';
 import 'settings_page.dart';
+import 'widgets/assets_panel.dart';
 import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
+import 'widgets/production_mode_bar.dart';
 import 'widgets/readiness_card.dart';
 import 'widgets/shots_section.dart';
 import 'widgets/story_analysis_card.dart';
@@ -504,7 +506,11 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
-  Future<void> _renderSceneClip(StudioProject project, Scene scene) async {
+  Future<void> _renderSceneClip(
+    StudioProject project,
+    Scene scene, {
+    bool confirmPaid = false,
+  }) async {
     final key = _sceneKey(project.id, scene.sceneNumber);
     if (_renderingClipKeys.contains(key)) {
       return;
@@ -521,6 +527,7 @@ class _DashboardPageState extends State<DashboardPage> {
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
         runwayKey: _apiKeys[ApiKeyProvider.runway],
+        confirmPaid: confirmPaid,
       );
       if (!mounted) {
         return;
@@ -549,6 +556,56 @@ class _DashboardPageState extends State<DashboardPage> {
       });
     } on ApiException catch (e) {
       if (!mounted) {
+        return;
+      }
+      if (e.isApprovalRequired && !confirmPaid) {
+        setState(() => _renderingClipKeys.remove(key));
+        final estUsd = (e.estimate?['estimated_usd'] as num?)?.toDouble() ?? 0.0;
+        final provider = (e.estimate?['provider'] ?? 'runway').toString();
+        final dur = (e.estimate?['duration_seconds'] ?? scene.durationSeconds).toString();
+        final approved = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: _Palette.surface,
+            title: const Text('Confirm Paid Video Render'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'Scene ${scene.sceneNumber} (${dur}s) will call paid provider "$provider".',
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Estimated cost: \$${estUsd.toStringAsFixed(2)} USD',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Estimated only — verify actual billing in your provider dashboard. '
+                  'Switch to Free Local mode for \$0.00 FFmpeg rendering.',
+                  style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+                ),
+              ],
+            ),
+            actions: <Widget>[
+              OutlinedButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Approve & Render'),
+              ),
+            ],
+          ),
+        );
+        if (approved == true && mounted) {
+          await _renderSceneClip(project, scene, confirmPaid: true);
+        }
         return;
       }
       setState(() {
@@ -3010,6 +3067,35 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildCharacterSheetCard(project),
           const SizedBox(height: 20),
+          ProductionModeBar(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.productionMode = updated.productionMode;
+                project.aspectRatio = updated.aspectRatio;
+              });
+            },
+          ),
+          AssetsPanel(
+            api: _api,
+            projectId: project.id,
+            scenes: project.scenes,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onAssigned: () => _fetchProjectScenes(project.id),
+          ),
+          const SizedBox(height: 8),
           _buildStoryboardCard(project),
           const SizedBox(height: 20),
           JobsPanel(
@@ -4693,14 +4779,41 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           if (keyframeFilename != null) ...<Widget>[
             const SizedBox(height: 6),
-            Text(
-              'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11,
-                fontFamily: 'monospace',
-                color: _Palette.inkMuted,
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                if (scene.keyframeSourceLabel.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: _Palette.ink),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    child: Text(
+                      scene.keyframeSourceLabel,
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'monospace',
+                        color: _Palette.ink,
+                      ),
+                    ),
+                  ),
+                Text(
+                  'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: _Palette.inkMuted,
+                  ),
+                ),
+              ],
             ),
           ],
           if (audioFilename != null) ...<Widget>[

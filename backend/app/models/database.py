@@ -64,7 +64,9 @@ _PROJECT_SELECT = """
         export_updated_at,
         updated_at,
         music_path,
-        music_volume
+        music_volume,
+        production_mode,
+        aspect_ratio
     FROM projects
 """
 
@@ -87,7 +89,9 @@ _SCENE_SELECT = """
         updated_at,
         character_ids,
         review_status,
-        emotion
+        emotion,
+        keyframe_source,
+        effects_json
     FROM scenes
 """
 
@@ -108,7 +112,9 @@ _SHOT_SELECT = """
         sfx_path,
         transition,
         updated_at,
-        review_status
+        review_status,
+        keyframe_source,
+        effects_json
     FROM shots
 """
 
@@ -168,10 +174,23 @@ def _normalize_project(row: sqlite3.Row) -> dict[str, Any]:
     return data
 
 
+def _parse_effects(raw: Any) -> dict[str, Any]:
+    if raw is None or raw == "":
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def _normalize_scene(row: sqlite3.Row) -> dict[str, Any]:
     data = dict(row)
     data["clip_stale"] = bool(data.get("clip_stale"))
     data["character_ids"] = _parse_character_ids(data.get("character_ids"))
+    data["effects"] = _parse_effects(data.get("effects_json"))
     return data
 
 
@@ -180,6 +199,7 @@ def _normalize_shot(row: sqlite3.Row) -> dict[str, Any]:
     data["clip_stale"] = bool(data.get("clip_stale"))
     dur = data.get("duration_seconds")
     data["duration_seconds"] = float(dur) if dur is not None else 3.0
+    data["effects"] = _parse_effects(data.get("effects_json"))
     return data
 
 
@@ -239,6 +259,8 @@ def init_db() -> None:
         _ensure_column(conn, "projects", "updated_at", "TEXT")
         _ensure_column(conn, "projects", "music_path", "TEXT")
         _ensure_column(conn, "projects", "music_volume", "REAL NOT NULL DEFAULT 0.15")
+        _ensure_column(conn, "projects", "production_mode", "TEXT NOT NULL DEFAULT 'free_local'")
+        _ensure_column(conn, "projects", "aspect_ratio", "TEXT NOT NULL DEFAULT '16:9'")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS scenes (
@@ -272,6 +294,8 @@ def init_db() -> None:
         _ensure_column(conn, "scenes", "character_ids", "TEXT")
         _ensure_column(conn, "scenes", "review_status", "TEXT NOT NULL DEFAULT 'draft'")
         _ensure_column(conn, "scenes", "emotion", "TEXT")
+        _ensure_column(conn, "scenes", "keyframe_source", "TEXT")
+        _ensure_column(conn, "scenes", "effects_json", "TEXT NOT NULL DEFAULT '{}'")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_scenes_project_num
@@ -328,6 +352,57 @@ def init_db() -> None:
             """
         )
         _ensure_column(conn, "shots", "review_status", "TEXT NOT NULL DEFAULT 'draft'")
+        _ensure_column(conn, "shots", "keyframe_source", "TEXT")
+        _ensure_column(conn, "shots", "effects_json", "TEXT NOT NULL DEFAULT '{}'")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS image_assets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                original_filename TEXT,
+                source_type TEXT NOT NULL DEFAULT 'imported',
+                mime_type TEXT,
+                width INTEGER,
+                height INTEGER,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                label TEXT,
+                character_id INTEGER,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id),
+                FOREIGN KEY(character_id) REFERENCES characters(id) ON DELETE SET NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_image_assets_project
+            ON image_assets(project_id, source_type)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS provider_usage (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                scene_number INTEGER,
+                shot_id INTEGER,
+                provider TEXT NOT NULL,
+                model TEXT,
+                duration_seconds REAL NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_provider_usage_project
+            ON provider_usage(project_id)
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS document_pages (
@@ -581,6 +656,8 @@ def append_scene(
                 camera_angle,
                 duration_seconds,
                 keyframe_path,
+                keyframe_source,
+                effects_json,
                 clip_path,
                 audio_path,
                 clip_stale,
@@ -588,7 +665,7 @@ def append_scene(
                 clip_duration_seconds,
                 updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -599,6 +676,8 @@ def append_scene(
                 str(scene["camera_angle"]),
                 int(scene["duration_seconds"]),
                 scene.get("keyframe_path"),
+                scene.get("keyframe_source"),
+                json.dumps(scene.get("effects") or {}) if not scene.get("effects_json") else str(scene.get("effects_json")),
                 scene.get("clip_path"),
                 scene.get("audio_path"),
                 1 if scene.get("clip_stale") else 0,
@@ -646,20 +725,34 @@ def update_scene_keyframe(
     project_id: str,
     scene_number: int,
     keyframe_path: str,
+    keyframe_source: str | None = None,
 ) -> dict[str, Any] | None:
-    """Update a scene's keyframe_path, mark clip/export stale, and return the row."""
+    """Update a scene's keyframe_path/source, mark clip/export stale, and return the row."""
     now = _now_iso()
     with get_connection() as conn:
-        cursor = conn.execute(
-            """
-            UPDATE scenes
-            SET keyframe_path = ?,
-                clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
-                updated_at = ?
-            WHERE project_id = ? AND scene_number = ?
-            """,
-            (keyframe_path, now, project_id, scene_number),
-        )
+        if keyframe_source is not None:
+            cursor = conn.execute(
+                """
+                UPDATE scenes
+                SET keyframe_path = ?,
+                    keyframe_source = ?,
+                    clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                    updated_at = ?
+                WHERE project_id = ? AND scene_number = ?
+                """,
+                (keyframe_path, keyframe_source, now, project_id, scene_number),
+            )
+        else:
+            cursor = conn.execute(
+                """
+                UPDATE scenes
+                SET keyframe_path = ?,
+                    clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                    updated_at = ?
+                WHERE project_id = ? AND scene_number = ?
+                """,
+                (keyframe_path, now, project_id, scene_number),
+            )
         if cursor.rowcount == 0:
             return None
         _mark_project_export_stale(conn, project_id)
@@ -972,6 +1065,9 @@ _SCENE_UPDATABLE_FIELDS = {
     "character_ids",
     "review_status",
     "emotion",
+    "effects",
+    "effects_json",
+    "keyframe_source",
 }
 
 
@@ -1007,7 +1103,10 @@ def update_scene(
                 if dur != int(existing["duration_seconds"] or 0):
                     invalidates_clip = True
                 db_updates[key] = dur
-            elif key in {"narration", "visual_prompt", "camera_angle"}:
+            elif key == "effects":
+                db_updates["effects_json"] = json.dumps(value or {})
+                invalidates_clip = True
+            elif key in {"narration", "visual_prompt", "camera_angle", "effects_json"}:
                 text_val = str(value)
                 if text_val != str(existing[key] or ""):
                     invalidates_clip = True
@@ -1093,6 +1192,9 @@ _SHOT_UPDATABLE_FIELDS = {
     "transition",
     "sfx_path",
     "review_status",
+    "effects",
+    "effects_json",
+    "keyframe_source",
 }
 
 
@@ -1119,6 +1221,8 @@ def add_shot(
     dialogue_text: str | None = None,
     transition: str = "cut",
     keyframe_path: str | None = None,
+    keyframe_source: str | None = None,
+    effects: dict[str, Any] | None = None,
     sfx_path: str | None = None,
 ) -> dict[str, Any]:
     now = _now_iso()
@@ -1132,10 +1236,11 @@ def add_shot(
             """
             INSERT INTO shots (
                 project_id, scene_id, shot_number, description, camera_angle,
-                camera_movement, duration_seconds, keyframe_path, clip_path,
-                clip_stale, dialogue_text, sfx_path, transition, updated_at
+                camera_movement, duration_seconds, keyframe_path, keyframe_source,
+                effects_json, clip_path, clip_stale, dialogue_text, sfx_path,
+                transition, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -1146,6 +1251,8 @@ def add_shot(
                 camera_movement,
                 max(0.5, min(60.0, float(duration_seconds))),
                 keyframe_path,
+                keyframe_source,
+                json.dumps(effects or {}),
                 dialogue_text,
                 sfx_path,
                 transition,
@@ -1202,6 +1309,8 @@ def update_shot(project_id: str, shot_id: int, **fields: Any) -> dict[str, Any] 
         for key, value in updates.items():
             if key == "duration_seconds":
                 db_updates[key] = max(0.5, min(60.0, float(value)))
+            elif key == "effects":
+                db_updates["effects_json"] = json.dumps(value or {})
             else:
                 db_updates[key] = value
         if (existing["clip_path"] or "").strip():
@@ -1226,6 +1335,7 @@ def update_shot_keyframe(
     project_id: str,
     shot_id: int,
     keyframe_path: str,
+    keyframe_source: str | None = None,
 ) -> dict[str, Any] | None:
     now = _now_iso()
     with get_connection() as conn:
@@ -1235,16 +1345,29 @@ def update_shot_keyframe(
         ).fetchone()
         if existing is None:
             return None
-        conn.execute(
-            """
-            UPDATE shots
-            SET keyframe_path = ?,
-                clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
-                updated_at = ?
-            WHERE project_id = ? AND id = ?
-            """,
-            (keyframe_path, now, project_id, shot_id),
-        )
+        if keyframe_source is not None:
+            conn.execute(
+                """
+                UPDATE shots
+                SET keyframe_path = ?,
+                    keyframe_source = ?,
+                    clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                    updated_at = ?
+                WHERE project_id = ? AND id = ?
+                """,
+                (keyframe_path, keyframe_source, now, project_id, shot_id),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE shots
+                SET keyframe_path = ?,
+                    clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                    updated_at = ?
+                WHERE project_id = ? AND id = ?
+                """,
+                (keyframe_path, now, project_id, shot_id),
+            )
         _mark_parent_scene_stale_for_shot(conn, int(existing["scene_id"]), project_id)
         row = conn.execute(
             f"{_SHOT_SELECT} WHERE project_id = ? AND id = ?",
@@ -2173,3 +2296,184 @@ def split_scene_row(
             (project_id,),
         ).fetchall()
     return [_normalize_scene(r) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Milestone D Helpers — Production Settings, Image Assets & Provider Usage
+# ---------------------------------------------------------------------------
+
+
+def update_project_settings(
+    project_id: str,
+    *,
+    production_mode: str | None = None,
+    aspect_ratio: str | None = None,
+) -> dict[str, Any] | None:
+    now = _now_iso()
+    with get_connection() as conn:
+        existing = conn.execute(
+            f"{_PROJECT_SELECT} WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if existing is None:
+            return None
+        new_mode = existing["production_mode"] if production_mode is None else production_mode
+        new_ratio = existing["aspect_ratio"] if aspect_ratio is None else aspect_ratio
+        conn.execute(
+            """
+            UPDATE projects
+            SET production_mode = ?,
+                aspect_ratio = ?,
+                updated_at = ?
+            WHERE project_id = ?
+            """,
+            (new_mode, new_ratio, now, project_id),
+        )
+        row = conn.execute(
+            f"{_PROJECT_SELECT} WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return _normalize_project(row) if row is not None else None
+
+
+def add_image_asset(
+    project_id: str,
+    file_path: str,
+    *,
+    original_filename: str | None = None,
+    source_type: str = "imported",
+    mime_type: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    size_bytes: int = 0,
+    label: str | None = None,
+    character_id: int | None = None,
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO image_assets (
+                project_id, file_path, original_filename, source_type,
+                mime_type, width, height, size_bytes, label, character_id, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                file_path,
+                original_filename,
+                source_type,
+                mime_type,
+                width,
+                height,
+                int(size_bytes),
+                label,
+                character_id,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM image_assets WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def list_image_assets(
+    project_id: str,
+    source_type: str | None = None,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        if source_type:
+            rows = conn.execute(
+                "SELECT * FROM image_assets WHERE project_id = ? AND source_type = ? ORDER BY id DESC",
+                (project_id, source_type),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM image_assets WHERE project_id = ? ORDER BY id DESC",
+                (project_id,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_image_asset(project_id: str, asset_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM image_assets WHERE project_id = ? AND id = ?",
+            (project_id, asset_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_image_asset(project_id: str, asset_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM image_assets WHERE project_id = ? AND id = ?",
+            (project_id, asset_id),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM image_assets WHERE project_id = ? AND id = ?",
+            (project_id, asset_id),
+        )
+    return dict(row)
+
+
+def log_provider_usage(
+    project_id: str,
+    provider: str,
+    *,
+    model: str | None = None,
+    scene_number: int | None = None,
+    shot_id: int | None = None,
+    duration_seconds: float = 0.0,
+    estimated_cost_usd: float = 0.0,
+    status: str = "attempted",
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO provider_usage (
+                project_id, scene_number, shot_id, provider, model,
+                duration_seconds, estimated_cost_usd, status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                scene_number,
+                shot_id,
+                provider,
+                model,
+                float(duration_seconds),
+                round(float(estimated_cost_usd), 4),
+                status,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM provider_usage WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def get_provider_usage_summary(project_id: str) -> dict[str, Any]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM provider_usage WHERE project_id = ? ORDER BY id DESC LIMIT 100",
+            (project_id,),
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    total_usd = round(sum(float(i.get("estimated_cost_usd") or 0.0) for i in items), 4)
+    return {
+        "project_id": project_id,
+        "count": len(items),
+        "total_estimated_usd": total_usd,
+        "entries": items,
+        "notes": "Estimated (verify with provider dashboard).",
+    }

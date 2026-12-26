@@ -7,9 +7,138 @@ from pathlib import Path
 from typing import Any, Callable
 
 TAIL_PAD_SECONDS = 0.15
-SUPPORTED_CAMERA_MOVEMENTS = ("static", "zoom_in", "zoom_out", "pan_left", "pan_right")
-SUPPORTED_TRANSITIONS = ("cut", "fade")
+SUPPORTED_CAMERA_MOVEMENTS = (
+    "static",
+    "zoom_in",
+    "zoom_out",
+    "pan_left",
+    "pan_right",
+    "pan_up",
+    "pan_down",
+    "focus_zoom_top",
+    "focus_zoom_bottom",
+    "focus_zoom_left",
+    "focus_zoom_right",
+    "subtle_tilt",
+    "dramatic_shake",
+    "impact_zoom",
+)
+SUPPORTED_TRANSITIONS = ("cut", "fade", "crossfade", "flash_white")
+SUPPORTED_VFX_KEYS = (
+    "vignette",
+    "dramatic_lighting",
+    "glow",
+    "impact_flash",
+    "screen_shake",
+    "speed_lines",
+    "rain",
+    "fog",
+    "dust_particles",
+    "film_grain",
+)
+ASPECT_RATIO_DIMENSIONS = {
+    "16:9": (1280, 720),
+    "9:16": (720, 1280),
+    "1:1": (960, 960),
+}
 ProcessCallback = Callable[[subprocess.Popen[str] | None], None]
+
+
+def validate_vfx_effects(effects: dict[str, Any] | None) -> tuple[bool, str]:
+    if not effects:
+        return True, ""
+    if not isinstance(effects, dict):
+        return False, "effects must be a JSON object."
+    unknown = [k for k in effects.keys() if k not in SUPPORTED_VFX_KEYS]
+    if unknown:
+        return (
+            False,
+            f"Unsupported VFX key(s): {', '.join(unknown)}. Allowed: {', '.join(SUPPORTED_VFX_KEYS)}.",
+        )
+    return True, ""
+
+
+def probe_image_dimensions(path: str | Path) -> tuple[int | None, int | None]:
+    ffprobe_bin = shutil.which("ffprobe")
+    target = Path(path)
+    if ffprobe_bin is None or not target.is_file() or target.stat().st_size == 0:
+        return None, None
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height",
+        "-of",
+        "csv=s=x:p=0",
+        str(target),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=10)
+        if res.returncode == 0 and "x" in (res.stdout or ""):
+            w_str, h_str = res.stdout.strip().splitlines()[0].split("x", 1)
+            return int(w_str), int(h_str)
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        pass
+    return None, None
+
+
+def _build_vfx_filters(
+    effects: dict[str, Any] | None,
+    duration: float,
+    width: int = 1280,
+    height: int = 720,
+) -> list[str]:
+    """Build lightweight built-in FFmpeg 9.0.2 VFX filters applied AFTER zoompan."""
+    if not effects:
+        return []
+    filters: list[str] = []
+    dur = max(0.5, float(duration))
+
+    if effects.get("dramatic_lighting"):
+        filters.append("eq=contrast=1.18:brightness=-0.04:saturation=1.08")
+        filters.append("vignette=PI/4")
+    elif effects.get("vignette"):
+        filters.append("vignette=PI/4")
+
+    if effects.get("glow"):
+        filters.append("unsharp=5:5:0.9:5:5:0.0")
+        filters.append("eq=brightness=0.03:contrast=1.04")
+
+    if effects.get("fog"):
+        fog_h = max(40, int(height * 0.28))
+        filters.append(f"drawbox=x=0:y={height - fog_h}:w={width}:h={fog_h}:color=white@0.12:t=fill")
+
+    if effects.get("speed_lines"):
+        # Subtle monochrome kinetic border bars representing anime speed lines.
+        filters.append(f"drawbox=x=0:y=0:w=22:h={height}:color=white@0.16:t=fill")
+        filters.append(f"drawbox=x={width - 22}:y=0:w=22:h={height}:color=white@0.16:t=fill")
+        filters.append(f"drawbox=x=0:y=0:w={width}:h=12:color=white@0.10:t=fill")
+        filters.append(f"drawbox=x=0:y={height - 12}:w={width}:h=12:color=white@0.10:t=fill")
+
+    if effects.get("rain"):
+        filters.append("noise=alls=14:allf=t")
+        filters.append("eq=saturation=0.82:contrast=1.06")
+
+    if effects.get("dust_particles"):
+        filters.append("noise=alls=6:allf=t+u")
+
+    if effects.get("film_grain"):
+        filters.append("noise=alls=9:allf=t+u")
+
+    if effects.get("screen_shake"):
+        filters.append(
+            f"crop=w={width - 16}:h={height - 10}:"
+            "x='8+6*sin(n*1.9)':y='5+4*cos(n*2.3)',"
+            f"scale={width}:{height}"
+        )
+
+    if effects.get("impact_flash") and dur >= 0.3:
+        filters.append("fade=t=in:st=0:d=0.14:color=white")
+
+    return filters
 
 
 def _run_ffmpeg(
@@ -49,43 +178,107 @@ def _build_zoompan_filter(
     movement: str,
     duration: float,
     fps: int = 24,
+    out_width: int = 1280,
+    out_height: int = 720,
 ) -> str:
-    """Build a jitter-free 3840x2160-prescaled zoompan filter for a camera movement."""
+    """Build a jitter-free 3x-prescaled zoompan filter for cinematic camera movements."""
     move = (movement or "zoom_in").strip().lower()
     total_frames = max(fps, int(math.ceil(max(0.5, duration) * fps)))
     denom = max(1, total_frames - 1)
+    pre_w = out_width * 3
+    pre_h = out_height * 3
+    size_str = f"{out_width}x{out_height}"
+    extra_after = ""
 
     if move == "static":
-        zp = f"zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s=1280x720:fps={fps}"
+        zp = f"zoompan=z='1.0':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={total_frames}:s={size_str}:fps={fps}"
     elif move == "zoom_out":
         zp = (
-            f"zoompan=z='max(1.10-0.10*on/{denom},1.0)':"
+            f"zoompan=z='max(1.12-0.12*on/{denom},1.0)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={total_frames}:s=1280x720:fps={fps}"
+            f"d={total_frames}:s={size_str}:fps={fps}"
         )
     elif move == "pan_left":
         zp = (
             f"zoompan=z='1.08':"
             f"x='(iw-iw/zoom)*(1-on/{denom})':y='ih/2-(ih/zoom/2)':"
-            f"d={total_frames}:s=1280x720:fps={fps}"
+            f"d={total_frames}:s={size_str}:fps={fps}"
         )
     elif move == "pan_right":
         zp = (
             f"zoompan=z='1.08':"
             f"x='(iw-iw/zoom)*(on/{denom})':y='ih/2-(ih/zoom/2)':"
-            f"d={total_frames}:s=1280x720:fps={fps}"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "pan_up":
+        zp = (
+            f"zoompan=z='1.12':"
+            f"x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(1-on/{denom})':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "pan_down":
+        zp = (
+            f"zoompan=z='1.12':"
+            f"x='iw/2-(iw/zoom/2)':y='(ih-ih/zoom)*(on/{denom})':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "focus_zoom_top":
+        zp = (
+            f"zoompan=z='min(1.0+0.16*on/{denom},1.16)':"
+            f"x='iw/2-(iw/zoom/2)':y='0':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "focus_zoom_bottom":
+        zp = (
+            f"zoompan=z='min(1.0+0.16*on/{denom},1.16)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih-ih/zoom':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "focus_zoom_left":
+        zp = (
+            f"zoompan=z='min(1.0+0.16*on/{denom},1.16)':"
+            f"x='0':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "focus_zoom_right":
+        zp = (
+            f"zoompan=z='min(1.0+0.16*on/{denom},1.16)':"
+            f"x='iw-iw/zoom':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "subtle_tilt":
+        zp = (
+            f"zoompan=z='1.08':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+        extra_after = (
+            f",rotate='0.025*sin(2*PI*t/{max(1.0, duration):.2f})':ow={out_width}:oh={out_height}:fillcolor=black"
+        )
+    elif move == "dramatic_shake":
+        zp = (
+            f"zoompan=z='1.08':"
+            f"x='iw/2-(iw/zoom/2)+18*sin(on*1.7)':y='ih/2-(ih/zoom/2)+10*cos(on*2.3)':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
+        )
+    elif move == "impact_zoom":
+        zp = (
+            f"zoompan=z='1.0+0.20*min(on/{max(1, fps // 2)},1)':"
+            f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+            f"d={total_frames}:s={size_str}:fps={fps}"
         )
     else:
         zp = (
             f"zoompan=z='min(zoom+0.0008,1.10)':"
             f"x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-            f"d={total_frames}:s=1280x720:fps={fps}"
+            f"d={total_frames}:s={size_str}:fps={fps}"
         )
 
     return (
-        "scale=3840:2160:force_original_aspect_ratio=increase:flags=lanczos,"
-        "crop=3840:2160,"
-        f"{zp},"
+        f"scale={pre_w}:{pre_h}:force_original_aspect_ratio=increase:flags=lanczos,"
+        f"crop={pre_w}:{pre_h},"
+        f"{zp}"
+        f"{extra_after},"
         "setsar=1,"
         "format=yuv420p"
     )
@@ -165,6 +358,8 @@ def render_scene_clip(
     camera_movement: str = "zoom_in",
     sfx_path: str | None = None,
     transition: str = "cut",
+    effects: dict[str, Any] | None = None,
+    aspect_ratio: str = "16:9",
     on_process: ProcessCallback | None = None,
 ) -> dict[str, Any]:
     """Render a 1280x720 24fps H.264 MP4 with smooth camera movement and optional SFX.
@@ -213,8 +408,20 @@ def render_scene_clip(
     tmp_dir = Path(tempfile.mkdtemp(prefix=".render_", dir=str(target.parent)))
     tmp_target = tmp_dir / target.name
 
-    video_filter = _build_zoompan_filter(camera_movement, duration, fps=fps)
-    if (transition or "cut").strip().lower() == "fade" and duration >= 0.8:
+    out_w, out_h = ASPECT_RATIO_DIMENSIONS.get(aspect_ratio, (1280, 720))
+    video_filter = _build_zoompan_filter(
+        camera_movement,
+        duration,
+        fps=fps,
+        out_width=out_w,
+        out_height=out_h,
+    )
+    # Apply optional anime/manhwa VFX AFTER zoompan at output resolution for CPU efficiency.
+    vfx_list = _build_vfx_filters(effects, duration, width=out_w, height=out_h)
+    if vfx_list:
+        video_filter = f"{video_filter},{','.join(vfx_list)}"
+    trans = (transition or "cut").strip().lower()
+    if trans == "fade" and duration >= 0.8:
         fade_len = min(0.35, duration / 4.0)
         fade_out_start = max(0.0, duration - fade_len)
         video_filter = (
@@ -222,6 +429,8 @@ def render_scene_clip(
             f"fade=t=in:st=0:d={fade_len:.3f},"
             f"fade=t=out:st={fade_out_start:.3f}:d={fade_len:.3f}"
         )
+    elif trans == "flash_white" and duration >= 0.4:
+        video_filter = f"{video_filter},fade=t=in:st=0:d=0.14:color=white"
 
     sfx_file: Path | None = None
     if sfx_path:
@@ -346,6 +555,7 @@ def render_scene_clip(
 def render_shots_to_scene_clip(
     shots: list[dict[str, Any]],
     output_path: str,
+    aspect_ratio: str = "16:9",
     on_process: ProcessCallback | None = None,
 ) -> dict[str, Any]:
     """Render 1+ ordered shots into a single normalized scene MP4 clip."""
@@ -396,6 +606,8 @@ def render_shots_to_scene_clip(
                 camera_movement=str(shot.get("camera_movement") or "zoom_in"),
                 sfx_path=shot.get("sfx_path"),
                 transition=str(shot.get("transition") or "cut"),
+                effects=shot.get("effects") if isinstance(shot.get("effects"), dict) else None,
+                aspect_ratio=aspect_ratio,
                 on_process=on_process,
             )
             if not res.get("rendered"):
@@ -431,15 +643,70 @@ def render_shots_to_scene_clip(
                 }
             shot_clips.append(norm_out)
 
-        concat_list = tmp_dir / "shots_concat.txt"
-        concat_list.write_text(
-            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in shot_clips),
-            encoding="utf-8",
+        # Real FFmpeg xfade crossfade when any shot after the first requests 'crossfade'.
+        use_xfade = len(shot_clips) >= 2 and any(
+            str(s.get("transition") or "cut").strip().lower() == "crossfade"
+            for s in ordered_shots[1:]
         )
-        concat_cmd = [
-            ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
-            "-c", "copy", "-movflags", "+faststart", str(tmp_final),
-        ]
+        if use_xfade:
+            durations = [probe_media_duration(p) or 2.0 for p in shot_clips]
+            fade_dur = min(0.35, min(durations) / 3.0)
+            inputs: list[str] = []
+            for p in shot_clips:
+                inputs.extend(["-i", str(p)])
+            v_chains: list[str] = []
+            a_chains: list[str] = []
+            prev_v = "[0:v]"
+            prev_a = "[0:a]"
+            running_dur = durations[0]
+            for i in range(1, len(shot_clips)):
+                offset = max(0.05, running_dur - fade_dur)
+                next_v = f"[v{i}]"
+                next_a = f"[a{i}]"
+                v_chains.append(
+                    f"{prev_v}[{i}:v]xfade=transition=fade:duration={fade_dur:.3f}:offset={offset:.3f}{next_v}"
+                )
+                a_chains.append(f"{prev_a}[{i}:a]acrossfade=d={fade_dur:.3f}{next_a}")
+                prev_v = next_v
+                prev_a = next_a
+                running_dur = offset + durations[i]
+            fc = ";".join(v_chains + a_chains)
+            concat_cmd = [
+                ffmpeg_bin,
+                "-y",
+                *inputs,
+                "-filter_complex",
+                fc,
+                "-map",
+                prev_v,
+                "-map",
+                prev_a,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(tmp_final),
+            ]
+        else:
+            concat_list = tmp_dir / "shots_concat.txt"
+            concat_list.write_text(
+                "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in shot_clips),
+                encoding="utf-8",
+            )
+            concat_cmd = [
+                ffmpeg_bin, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                "-c", "copy", "-movflags", "+faststart", str(tmp_final),
+            ]
         concat_res = _run_ffmpeg(concat_cmd, timeout=120, on_process=on_process)
         if concat_res.returncode != 0 or not tmp_final.is_file() or tmp_final.stat().st_size == 0:
             return {

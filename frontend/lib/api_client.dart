@@ -7,10 +7,20 @@ import 'package:http/http.dart' as http;
 import 'models.dart';
 
 class ApiException implements Exception {
-  const ApiException(this.message, {this.statusCode});
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.estimate,
+  });
 
   final String message;
   final int? statusCode;
+  final String? code;
+  final Map<String, dynamic>? estimate;
+
+  bool get isApprovalRequired =>
+      statusCode == 402 && code == 'approval_required';
 
   @override
   String toString() => message;
@@ -929,11 +939,15 @@ class StudioApiClient {
     required String projectId,
     required int sceneNumber,
     String? runwayKey,
+    bool confirmPaid = false,
   }) async {
     final headers = <String, String>{};
     final cleanKey = runwayKey?.trim();
     if (cleanKey != null && cleanKey.isNotEmpty) {
       headers['X-Runway-Key'] = cleanKey;
+    }
+    if (confirmPaid) {
+      headers['X-Confirm-Paid'] = 'true';
     }
 
     try {
@@ -945,6 +959,28 @@ class StudioApiClient {
             headers: headers.isEmpty ? null : headers,
           )
           .timeout(const Duration(seconds: 240));
+
+      if (response.statusCode == 402) {
+        String detail = 'Paid render requires explicit approval.';
+        String? code;
+        Map<String, dynamic>? estimate;
+        try {
+          final parsed = jsonDecode(response.body);
+          if (parsed is Map<String, dynamic>) {
+            detail = (parsed['detail'] ?? detail).toString();
+            code = parsed['code']?.toString();
+            if (parsed['estimate'] is Map<String, dynamic>) {
+              estimate = parsed['estimate'] as Map<String, dynamic>;
+            }
+          }
+        } catch (_) {}
+        throw ApiException(
+          detail,
+          statusCode: 402,
+          code: code,
+          estimate: estimate,
+        );
+      }
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(
@@ -1272,6 +1308,7 @@ class StudioApiClient {
     double durationSeconds = 3.0,
     String? dialogueText,
     String transition = 'cut',
+    Map<String, bool>? effects,
   }) async {
     final response = await _client
         .post(
@@ -1286,6 +1323,7 @@ class StudioApiClient {
             'duration_seconds': durationSeconds,
             'dialogue_text': dialogueText,
             'transition': transition,
+            'effects': ?effects,
           }),
         )
         .timeout(const Duration(seconds: 15));
@@ -1907,5 +1945,202 @@ class StudioApiClient {
       );
     }
     return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  // =========================================================================
+  // Milestone D API Methods — Assets, Providers, Modes, Estimates & Usage
+  // =========================================================================
+
+  String assetMediaUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/assets/media/${Uri.encodeComponent(filename)}';
+    return version == null ? base : '$base?v=$version';
+  }
+
+  Future<Map<String, dynamic>> getSystemProviders() async {
+    final response = await _client
+        .get(_endpoint('/system/providers'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load providers.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<StudioProject> updateProjectSettings({
+    required String projectId,
+    String? productionMode,
+    String? aspectRatio,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint('/projects/${Uri.encodeComponent(projectId)}/settings'),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'production_mode': ?productionMode,
+            'aspect_ratio': ?aspectRatio,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update project settings.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioProject.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<RenderEstimate> estimateRender({
+    required String projectId,
+    int? sceneNumber,
+    String provider = 'ffmpeg',
+  }) async {
+    final qp = <String, String>{
+      'provider': provider,
+      if (sceneNumber != null) 'scene_number': sceneNumber.toString(),
+    };
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/render/estimate',
+    ).replace(queryParameters: qp);
+    final response =
+        await _client.get(uri).timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to estimate render cost.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return RenderEstimate.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<UsageSummary> getProjectUsage(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/usage'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load usage summary.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return UsageSummary.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<List<ImageAsset>> listAssets({
+    required String projectId,
+    String? sourceType,
+  }) async {
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/assets',
+    ).replace(
+      queryParameters: (sourceType != null && sourceType.isNotEmpty)
+          ? <String, String>{'source_type': sourceType}
+          : null,
+    );
+    final response =
+        await _client.get(uri).timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load image assets.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /assets.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(ImageAsset.fromJson)
+        .toList();
+  }
+
+  Future<ImageAsset> uploadAsset({
+    required String projectId,
+    required String filePath,
+    String? label,
+    int? characterId,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint('/projects/${Uri.encodeComponent(projectId)}/assets/upload'),
+    );
+    if (label != null && label.trim().isNotEmpty) {
+      request.fields['label'] = label.trim();
+    }
+    if (characterId != null) {
+      request.fields['character_id'] = characterId.toString();
+    }
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload asset.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return ImageAsset.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<Map<String, dynamic>> assignAsset({
+    required String projectId,
+    required int assetId,
+    required String target,
+    int? sceneNumber,
+    int? shotId,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/assets/$assetId/assign',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'target': target,
+            'scene_number': ?sceneNumber,
+            'shot_id': ?shotId,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to assign asset.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<void> deleteAsset({
+    required String projectId,
+    required int assetId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/assets/$assetId',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete asset.'),
+        statusCode: response.statusCode,
+      );
+    }
   }
 }

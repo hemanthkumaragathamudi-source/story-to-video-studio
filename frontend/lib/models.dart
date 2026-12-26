@@ -204,6 +204,8 @@ class Scene {
     this.characterIds,
     this.reviewStatus = 'draft',
     this.emotion,
+    this.keyframeSource,
+    this.effects = const <String, bool>{},
   });
 
   final int? id;
@@ -224,6 +226,21 @@ class Scene {
   final List<int>? characterIds;
   final String reviewStatus;
   final String? emotion;
+  final String? keyframeSource;
+  final Map<String, bool> effects;
+
+  String get keyframeSourceLabel {
+    switch (keyframeSource) {
+      case 'mock_placeholder':
+        return 'MOCK';
+      case 'imported':
+        return 'IMPORTED';
+      case 'panel':
+        return 'PANEL';
+      default:
+        return keyframePath == null ? '' : 'LOCAL';
+    }
+  }
 
   double get effectiveDurationSeconds {
     var value = durationSeconds.toDouble();
@@ -310,6 +327,10 @@ class Scene {
       emotion: (json['emotion']?.toString().trim().isNotEmpty ?? false)
           ? json['emotion'].toString().trim()
           : null,
+      keyframeSource: (json['keyframe_source']?.toString().trim().isNotEmpty ?? false)
+          ? json['keyframe_source'].toString().trim()
+          : null,
+      effects: parseEffectsMap(json['effects']),
     );
   }
 }
@@ -738,6 +759,8 @@ class StudioProject {
     this.updatedAt,
     this.musicPath,
     this.musicVolume = 0.15,
+    this.productionMode = 'free_local',
+    this.aspectRatio = '16:9',
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -756,6 +779,8 @@ class StudioProject {
   DateTime? updatedAt;
   String? musicPath;
   double musicVolume;
+  String productionMode;
+  String aspectRatio;
 
   String? get musicFilename {
     final raw = musicPath?.trim();
@@ -822,6 +847,12 @@ class StudioProject {
       musicVolume: json['music_volume'] is num
           ? (json['music_volume'] as num).toDouble()
           : double.tryParse(json['music_volume']?.toString() ?? '') ?? 0.15,
+      productionMode: (json['production_mode']?.toString().trim().isNotEmpty ?? false)
+          ? json['production_mode'].toString().trim()
+          : 'free_local',
+      aspectRatio: (json['aspect_ratio']?.toString().trim().isNotEmpty ?? false)
+          ? json['aspect_ratio'].toString().trim()
+          : '16:9',
     );
   }
 }
@@ -999,9 +1030,75 @@ const List<String> kCameraMovements = <String>[
   'zoom_out',
   'pan_left',
   'pan_right',
+  'pan_up',
+  'pan_down',
+  'focus_zoom_top',
+  'focus_zoom_bottom',
+  'focus_zoom_left',
+  'focus_zoom_right',
+  'subtle_tilt',
+  'dramatic_shake',
+  'impact_zoom',
 ];
 
-const List<String> kShotTransitions = <String>['cut', 'fade'];
+const List<String> kShotTransitions = <String>[
+  'cut',
+  'fade',
+  'crossfade',
+  'flash_white',
+];
+
+const List<String> kVfxKeys = <String>[
+  'vignette',
+  'dramatic_lighting',
+  'glow',
+  'impact_flash',
+  'screen_shake',
+  'speed_lines',
+  'rain',
+  'fog',
+  'dust_particles',
+  'film_grain',
+];
+
+const List<String> kProductionModes = <String>[
+  'free_local',
+  'free_experimental',
+  'premium',
+];
+
+const List<String> kAspectRatios = <String>[
+  '16:9',
+  '9:16',
+  '1:1',
+];
+
+String formatProductionModeLabel(String mode) {
+  switch (mode) {
+    case 'free_local':
+      return 'Free Local';
+    case 'free_experimental':
+      return 'Free Experimental';
+    case 'premium':
+      return 'Premium (Paid)';
+    default:
+      return mode;
+  }
+}
+
+Map<String, bool> parseEffectsMap(dynamic raw) {
+  if (raw is! Map) {
+    return const <String, bool>{};
+  }
+  final out = <String, bool>{};
+  raw.forEach((key, value) {
+    final k = key.toString().trim();
+    if (k.isNotEmpty && value == true) {
+      out[k] = true;
+    }
+  });
+  return out;
+}
 
 @immutable
 class Shot {
@@ -1022,6 +1119,8 @@ class Shot {
     this.transition = 'cut',
     this.updatedAt,
     this.reviewStatus = 'draft',
+    this.keyframeSource,
+    this.effects = const <String, bool>{},
   });
 
   final int id;
@@ -1040,6 +1139,21 @@ class Shot {
   final String transition;
   final String? updatedAt;
   final String reviewStatus;
+  final String? keyframeSource;
+  final Map<String, bool> effects;
+
+  String get keyframeSourceLabel {
+    switch (keyframeSource) {
+      case 'mock_placeholder':
+        return 'MOCK';
+      case 'imported':
+        return 'IMPORTED';
+      case 'panel':
+        return 'PANEL';
+      default:
+        return keyframePath == null ? '' : 'LOCAL';
+    }
+  }
 
   String? _basename(String? raw) {
     final t = raw?.trim();
@@ -1085,6 +1199,8 @@ class Shot {
       transition: (json['transition'] ?? 'cut').toString(),
       updatedAt: optStr(json['updated_at']),
       reviewStatus: (json['review_status'] ?? 'draft').toString(),
+      keyframeSource: optStr(json['keyframe_source']),
+      effects: parseEffectsMap(json['effects']),
     );
   }
 }
@@ -1441,6 +1557,213 @@ class CharacterReferenceItem {
           json['character_id'] is num ? (json['character_id'] as num).toInt() : 0,
       imagePath: (json['image_path'] ?? '').toString(),
       label: json['label']?.toString(),
+    );
+  }
+}
+
+// ===========================================================================
+// Milestone D Models — Image Assets, Video Providers, Cost Estimates & Usage
+// ===========================================================================
+
+@immutable
+class ImageAsset {
+  const ImageAsset({
+    required this.id,
+    required this.projectId,
+    required this.filePath,
+    required this.originalFilename,
+    required this.sourceType,
+    this.mimeType = 'image/png',
+    this.width,
+    this.height,
+    this.sizeBytes = 0,
+    this.label,
+    this.characterId,
+    this.createdAt,
+  });
+
+  final int id;
+  final String projectId;
+  final String filePath;
+  final String originalFilename;
+  final String sourceType;
+  final String mimeType;
+  final int? width;
+  final int? height;
+  final int sizeBytes;
+  final String? label;
+  final int? characterId;
+  final DateTime? createdAt;
+
+  String get filename {
+    final parts = filePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return parts.isEmpty ? originalFilename : parts.last;
+  }
+
+  String get sourceBadge {
+    switch (sourceType) {
+      case 'mock_placeholder':
+        return 'MOCK';
+      case 'panel':
+        return 'PANEL';
+      case 'imported':
+      default:
+        return 'IMPORTED';
+    }
+  }
+
+  String get dimensionsLabel {
+    if (width != null && height != null) {
+      return '${width}x$height';
+    }
+    return '';
+  }
+
+  factory ImageAsset.fromJson(Map<String, dynamic> json) {
+    int? optInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '');
+    final rawLabel = json['label']?.toString().trim();
+    final rawCreated = json['created_at']?.toString();
+    return ImageAsset(
+      id: optInt(json['id']) ?? 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      filePath: (json['file_path'] ?? '').toString(),
+      originalFilename: (json['original_filename'] ?? '').toString(),
+      sourceType: (json['source_type'] ?? 'imported').toString(),
+      mimeType: (json['mime_type'] ?? 'image/png').toString(),
+      width: optInt(json['width']),
+      height: optInt(json['height']),
+      sizeBytes: optInt(json['size_bytes']) ?? 0,
+      label: (rawLabel == null || rawLabel.isEmpty) ? null : rawLabel,
+      characterId: optInt(json['character_id']),
+      createdAt: rawCreated != null
+          ? DateTime.tryParse(rawCreated)?.toLocal()
+          : null,
+    );
+  }
+}
+
+@immutable
+class VideoProviderInfo {
+  const VideoProviderInfo({
+    required this.providerId,
+    required this.label,
+    this.isPaid = false,
+    this.isMock = false,
+    this.supportedDurations = const <int>[],
+    this.supportedAspectRatios = const <String>[],
+  });
+
+  final String providerId;
+  final String label;
+  final bool isPaid;
+  final bool isMock;
+  final List<int> supportedDurations;
+  final List<String> supportedAspectRatios;
+
+  factory VideoProviderInfo.fromJson(Map<String, dynamic> json) {
+    final rawDurs = json['supported_durations'];
+    final rawRatios = json['supported_aspect_ratios'];
+    return VideoProviderInfo(
+      providerId: (json['provider_id'] ?? '').toString(),
+      label: (json['label'] ?? json['provider_id'] ?? '').toString(),
+      isPaid: json['is_paid'] == true,
+      isMock: json['is_mock'] == true,
+      supportedDurations: rawDurs is List
+          ? rawDurs
+              .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+              .whereType<int>()
+              .toList()
+          : const <int>[],
+      supportedAspectRatios: rawRatios is List
+          ? rawRatios.map((e) => e.toString()).toList()
+          : const <String>[],
+    );
+  }
+}
+
+@immutable
+class RenderEstimate {
+  const RenderEstimate({
+    required this.provider,
+    required this.isPaid,
+    required this.approvalRequired,
+    required this.estimatedUsd,
+    this.productionMode = 'free_local',
+    this.scenesCount = 0,
+    this.totalDurationSeconds = 0.0,
+    this.notes = '',
+  });
+
+  final String provider;
+  final bool isPaid;
+  final bool approvalRequired;
+  final double estimatedUsd;
+  final String productionMode;
+  final int scenesCount;
+  final double totalDurationSeconds;
+  final String notes;
+
+  factory RenderEstimate.fromJson(Map<String, dynamic> json) {
+    double toDouble(dynamic v) => v is num
+        ? v.toDouble()
+        : double.tryParse(v?.toString() ?? '') ?? 0.0;
+    int toInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? 0;
+    return RenderEstimate(
+      provider: (json['provider'] ?? 'ffmpeg').toString(),
+      isPaid: json['is_paid'] == true,
+      approvalRequired: json['approval_required'] == true,
+      estimatedUsd: toDouble(json['estimated_usd']),
+      productionMode: (json['production_mode'] ?? 'free_local').toString(),
+      scenesCount: toInt(json['scenes_count']),
+      totalDurationSeconds: toDouble(
+        json['total_duration_seconds'] ?? json['duration_seconds'],
+      ),
+      notes: (json['notes'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
+class UsageSummary {
+  const UsageSummary({
+    required this.projectId,
+    this.totalRequests = 0,
+    this.totalEstimatedCostUsd = 0.0,
+    this.byProvider = const <Map<String, dynamic>>[],
+  });
+
+  final String projectId;
+  final int totalRequests;
+  final double totalEstimatedCostUsd;
+  final List<Map<String, dynamic>> byProvider;
+
+  factory UsageSummary.fromJson(Map<String, dynamic> json) {
+    int toInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? 0;
+    double toDouble(dynamic v) => v is num
+        ? v.toDouble()
+        : double.tryParse(v?.toString() ?? '') ?? 0.0;
+    final rawBy = json['by_provider'] ?? json['entries'];
+    return UsageSummary(
+      projectId: (json['project_id'] ?? '').toString(),
+      totalRequests: toInt(json['total_requests'] ?? json['count']),
+      totalEstimatedCostUsd: toDouble(
+        json['total_estimated_cost_usd'] ?? json['total_estimated_usd'],
+      ),
+      byProvider: rawBy is List
+          ? rawBy.whereType<Map<String, dynamic>>().toList()
+          : const <Map<String, dynamic>>[],
     );
   }
 }

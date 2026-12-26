@@ -9,9 +9,21 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from app.providers.base import (
+    VideoGenerationRequest,
+    VideoGenerationResult,
+    VideoProvider,
+)
+
 RUNWAY_BASE_URL = "https://api.dev.runwayml.com/v1"
 DEFAULT_RUNWAY_MODEL = "gen4.5"
 DEFAULT_RUNWAY_VERSION = "2024-11-06"
+RUNWAY_RATIO_MAP = {
+    "16:9": "1280:720",
+    "9:16": "720:1280",
+    "1:1": "960:960",
+}
+RUNWAY_EST_USD_PER_SEC = 0.05
 
 
 def _redact(message: str, secret: str) -> str:
@@ -20,8 +32,43 @@ def _redact(message: str, secret: str) -> str:
     return message.replace(secret, "[REDACTED]")
 
 
-class RunwayVideoProvider:
+class RunwayVideoProvider(VideoProvider):
     """BYOK Runway image-to-video provider (never logs or echoes the API key)."""
+
+    @property
+    def provider_id(self) -> str:
+        return "runway"
+
+    @property
+    def is_paid(self) -> bool:
+        return True
+
+    @property
+    def supported_durations(self) -> list[int]:
+        return [5, 10]
+
+    @property
+    def supported_aspect_ratios(self) -> list[str]:
+        return ["16:9", "9:16", "1:1"]
+
+    def estimate_cost(
+        self,
+        duration_seconds: float,
+        aspect_ratio: str = "16:9",
+    ) -> dict[str, Any]:
+        billable_dur = 10 if int(duration_seconds) >= 8 else 5
+        est = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+        return {
+            "provider": self.provider_id,
+            "model": self.model,
+            "is_paid": True,
+            "estimated_usd": est,
+            "duration_seconds": billable_dur,
+            "aspect_ratio": aspect_ratio,
+            "ratio": RUNWAY_RATIO_MAP.get(aspect_ratio, "1280:720"),
+            "unit": "per_second_estimate",
+            "notes": "Estimated (verify with provider dashboard).",
+        }
 
     def __init__(
         self,
@@ -57,10 +104,55 @@ class RunwayVideoProvider:
 
     def generate_clip(
         self,
+        request: VideoGenerationRequest | None = None,
+        *,
+        keyframe_path: str | None = None,
+        prompt_text: str | None = None,
+        output_path: str | None = None,
+        duration: int = 5,
+        aspect_ratio: str = "16:9",
+    ) -> Any:
+        is_req_obj = request is not None
+        kf_str = request.keyframe_path if is_req_obj else str(keyframe_path or "")
+        prompt_str = request.prompt_text if is_req_obj else str(prompt_text or "")
+        out_str = request.output_path if is_req_obj else str(output_path or "")
+        raw_dur = request.duration_seconds if is_req_obj else duration
+        ratio_key = request.aspect_ratio if is_req_obj else aspect_ratio
+        ratio = RUNWAY_RATIO_MAP.get(ratio_key, "1280:720")
+
+        result = self._generate_clip_dict(
+            keyframe_path=kf_str,
+            prompt_text=prompt_str,
+            output_path=out_str,
+            duration=int(raw_dur),
+            ratio=ratio,
+            aspect_ratio=ratio_key,
+        )
+        if is_req_obj:
+            return VideoGenerationResult(
+                status=str(result.get("status") or "runway_error"),
+                rendered=bool(result.get("rendered")),
+                provider="runway",
+                output_path=result.get("output_path"),
+                duration_seconds=result.get("duration_seconds"),
+                aspect_ratio=ratio_key,
+                is_paid=True,
+                is_mock=False,
+                task_id=result.get("task_id"),
+                estimated_cost_usd=float(result.get("estimated_cost_usd") or 0.0),
+                error_message=None if result.get("rendered") else str(result.get("message") or ""),
+                message=str(result.get("message") or ""),
+            )
+        return result
+
+    def _generate_clip_dict(
+        self,
         keyframe_path: str,
         prompt_text: str,
         output_path: str,
         duration: int = 5,
+        ratio: str = "1280:720",
+        aspect_ratio: str = "16:9",
     ) -> dict[str, Any]:
         source = Path(keyframe_path)
         target = Path(output_path)
@@ -81,7 +173,7 @@ class RunwayVideoProvider:
             "promptImage": self._to_data_uri(source),
             "promptText": (prompt_text or "").strip()[:1000] or "Subtle cinematic motion",
             "duration": runway_duration,
-            "ratio": "1280:720",
+            "ratio": ratio,
         }
 
         create_req = urllib.request.Request(
@@ -226,6 +318,7 @@ class RunwayVideoProvider:
                             "Close any video player using this clip and retry."
                         ),
                     }
+                est = self.estimate_cost(runway_duration, aspect_ratio)
                 return {
                     "status": "rendered",
                     "rendered": True,
@@ -233,6 +326,7 @@ class RunwayVideoProvider:
                     "output_path": str(target),
                     "task_id": task_id,
                     "duration_seconds": runway_duration,
+                    "estimated_cost_usd": float(est["estimated_usd"]),
                     "message": "Rendered video clip via Runway API.",
                 }
 
