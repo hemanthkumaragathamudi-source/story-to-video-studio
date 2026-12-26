@@ -1,11 +1,16 @@
 import base64
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
 
 GEMINI_MODEL = "gemini-helium"
+GEMINI_FALLBACK_MODELS = (GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash")
+RETRYABLE_STATUS_CODES = {429, 503}
+MAX_ATTEMPTS_PER_MODEL = 2
+RETRY_BACKOFF_SECONDS = 2.0
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
@@ -123,57 +128,82 @@ def analyze_manhwa_panel(
     encoded_image = base64.b64encode(image_bytes).decode("ascii")
     prompt = _build_panel_prompt(scene_number=scene_number, known_characters=known_characters)
 
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
-    )
-    body = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {
-                        "inline_data": {
-                            "mime_type": normalized_mime,
-                            "data": encoded_image,
-                        }
-                    },
-                ],
-            }
-        ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.2,
-        },
-    }
+    body_bytes = json.dumps(
+        {
+            "contents": [
+                {
+                    "parts": [
+                        {"text": prompt},
+                        {
+                            "inline_data": {
+                                "mime_type": normalized_mime,
+                                "data": encoded_image,
+                            }
+                        },
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.2,
+            },
+        }
+    ).encode("utf-8")
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": clean_key,
-        },
-        method="POST",
-    )
+    last_error: str | None = None
+    payload: dict[str, Any] | None = None
 
-    try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="ignore")
-        raise ValueError(
-            _redact(
-                f"Gemini Vision API error (HTTP {exc.code}): {err_body[:240]}",
-                clean_key,
+    for model_index, model in enumerate(GEMINI_FALLBACK_MODELS):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        for attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
+            req = urllib.request.Request(
+                url,
+                data=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": clean_key,
+                },
+                method="POST",
             )
-        ) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
+
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore")
+                redacted = _redact(
+                    f"Gemini Vision API error ({model}, HTTP {exc.code}): {err_body[:240]}",
+                    clean_key,
+                )
+                if exc.code in RETRYABLE_STATUS_CODES:
+                    last_error = redacted
+                    if attempt < MAX_ATTEMPTS_PER_MODEL:
+                        time.sleep(RETRY_BACKOFF_SECONDS)
+                        continue
+                    # Exhausted retries for this model; try next fallback model.
+                    break
+                if exc.code == 404 and model_index > 0:
+                    last_error = redacted
+                    break
+                raise ValueError(redacted) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                raise ValueError(
+                    _redact(f"Gemini Vision API request failed ({model}): {exc}", clean_key)
+                ) from exc
+            except json.JSONDecodeError as exc:
+                raise ValueError("Gemini Vision API returned malformed JSON.") from exc
+
+        if payload is not None:
+            break
+
+    if payload is None:
         raise ValueError(
-            _redact(f"Gemini Vision API request failed: {exc}", clean_key)
-        ) from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError("Gemini Vision API returned malformed JSON.") from exc
+            last_error or "Gemini Vision API is temporarily unavailable across all models."
+        )
 
     try:
         parts = payload["candidates"][0]["content"]["parts"]
