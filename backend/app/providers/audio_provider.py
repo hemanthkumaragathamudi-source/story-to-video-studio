@@ -1,3 +1,4 @@
+import asyncio
 import json
 import math
 import re
@@ -12,6 +13,60 @@ from typing import Any
 DEFAULT_ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
 ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
 VOICE_ID_RE = re.compile(r"^[A-Za-z0-9]{15,30}$")
+
+DEFAULT_EDGE_TTS_VOICE = "en-US-AndrewNeural"
+EDGE_TTS_VOICE_RE = re.compile(r"^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$")
+
+DEFAULT_TTS_VOICES: list[dict[str, str]] = [
+    {
+        "id": "en-US-AndrewNeural",
+        "label": "Andrew — Male, US",
+        "gender": "male",
+        "locale": "en-US",
+    },
+    {
+        "id": "en-US-AvaNeural",
+        "label": "Ava — Female, US",
+        "gender": "female",
+        "locale": "en-US",
+    },
+    {
+        "id": "en-US-BrianNeural",
+        "label": "Brian — Male, US",
+        "gender": "male",
+        "locale": "en-US",
+    },
+    {
+        "id": "en-US-EmmaNeural",
+        "label": "Emma — Female, US",
+        "gender": "female",
+        "locale": "en-US",
+    },
+    {
+        "id": "en-GB-RyanNeural",
+        "label": "Ryan — Male, UK",
+        "gender": "male",
+        "locale": "en-GB",
+    },
+    {
+        "id": "en-GB-SoniaNeural",
+        "label": "Sonia — Female, UK",
+        "gender": "female",
+        "locale": "en-GB",
+    },
+    {
+        "id": "en-IN-PrabhatNeural",
+        "label": "Prabhat — Male, IN",
+        "gender": "male",
+        "locale": "en-IN",
+    },
+    {
+        "id": "en-IN-NeerjaNeural",
+        "label": "Neerja — Female, IN",
+        "gender": "female",
+        "locale": "en-IN",
+    },
+]
 
 
 def _redact(message: str, secret: str) -> str:
@@ -169,3 +224,69 @@ class ElevenLabsAudioProvider(AudioProvider):
             "size_bytes": size_bytes,
             "message": "Generated narration audio via ElevenLabs TTS.",
         }
+
+
+class EdgeTTSAudioProvider(AudioProvider):
+    """Free neural TTS provider backed by edge-tts (no API key required)."""
+
+    def _resolve_voice(self, voice_preset: str | None) -> str:
+        candidate = (voice_preset or "").strip()
+        if EDGE_TTS_VOICE_RE.match(candidate):
+            return candidate
+        return DEFAULT_EDGE_TTS_VOICE
+
+    async def generate_narration_async(
+        self,
+        text: str,
+        output_path: str,
+        voice_preset: str | None = None,
+    ) -> dict[str, Any]:
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise RuntimeError("Narration text must not be empty.")
+
+        try:
+            import edge_tts  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError("edge-tts package is not installed.") from exc
+
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        voice = self._resolve_voice(voice_preset)
+
+        try:
+            communicator = edge_tts.Communicate(clean_text, voice)
+            await asyncio.wait_for(communicator.save(str(target)), timeout=45.0)
+        except Exception as exc:
+            if target.exists() and target.stat().st_size == 0:
+                target.unlink()
+            raise RuntimeError(f"edge-tts synthesis failed: {exc}") from exc
+
+        if not target.is_file() or target.stat().st_size == 0:
+            if target.exists():
+                target.unlink()
+            raise RuntimeError("edge-tts returned empty audio output.")
+
+        size_bytes = target.stat().st_size
+        return {
+            "status": "generated",
+            "provider": "edge_tts",
+            "output_path": str(target),
+            "voice_preset": voice,
+            "size_bytes": size_bytes,
+            "message": f"Generated neural narration audio via edge-tts ({voice}).",
+        }
+
+    def generate_narration(
+        self,
+        text: str,
+        output_path: str,
+        voice_preset: str | None = None,
+    ) -> dict[str, Any]:
+        return asyncio.run(
+            self.generate_narration_async(
+                text=text,
+                output_path=output_path,
+                voice_preset=voice_preset,
+            )
+        )

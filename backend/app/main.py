@@ -28,7 +28,12 @@ from app.models.database import (
     update_scene_keyframe,
     upsert_project,
 )
-from app.providers.audio_provider import ElevenLabsAudioProvider, MockAudioProvider
+from app.providers.audio_provider import (
+    DEFAULT_TTS_VOICES,
+    EdgeTTSAudioProvider,
+    ElevenLabsAudioProvider,
+    MockAudioProvider,
+)
 from app.providers.image_provider import MockImageProvider
 from app.providers.runway_provider import RunwayVideoProvider
 from app.services.scene_splitter import split_story_with_ai
@@ -118,6 +123,13 @@ async def health_check() -> dict[str, str]:
 async def ffmpeg_status() -> dict[str, bool]:
     return {
         "ffmpeg_available": check_ffmpeg_available(),
+    }
+
+
+@app.get("/audio/voices")
+async def list_tts_voices() -> dict[str, list[dict[str, str]]]:
+    return {
+        "voices": DEFAULT_TTS_VOICES,
     }
 
 
@@ -640,15 +652,32 @@ async def generate_scene_audio(
         except ValueError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
     else:
-        output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
-        if audio_dir not in output_file.parents:
+        mp3_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
+        if audio_dir not in mp3_file.parents:
             raise HTTPException(status_code=400, detail="Invalid audio output path.")
-        provider = MockAudioProvider()
-        audio_info = provider.generate_narration(
-            text=narration_text,
-            output_path=str(output_file),
-            voice_preset=voice_preset,
-        )
+        try:
+            edge_provider = EdgeTTSAudioProvider()
+            audio_info = await edge_provider.generate_narration_async(
+                text=narration_text,
+                output_path=str(mp3_file),
+                voice_preset=voice_preset,
+            )
+            output_file = mp3_file
+        except Exception as exc:
+            fallback_reason = str(exc)
+            output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
+            if audio_dir not in output_file.parents:
+                raise HTTPException(status_code=400, detail="Invalid audio output path.")
+            mock_provider = MockAudioProvider()
+            audio_info = mock_provider.generate_narration(
+                text=narration_text,
+                output_path=str(output_file),
+                voice_preset=voice_preset,
+            )
+            audio_info["fallback_reason"] = fallback_reason
+            audio_info["message"] = (
+                f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
+            )
 
     relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(
