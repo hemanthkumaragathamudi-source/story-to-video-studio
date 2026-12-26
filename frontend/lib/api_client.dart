@@ -1073,4 +1073,491 @@ class StudioApiClient {
   void dispose() {
     _client.close();
   }
+
+  // =========================================================================
+  // Milestone B API Methods — Workflow, Scene Mgmt, Shots, Jobs & Preview
+  // =========================================================================
+
+  Future<List<UploadResult>> listUploads(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/uploads'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load uploads.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /uploads.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(UploadResult.fromJson)
+        .toList();
+  }
+
+  Future<StudioProject> uploadProjectMusic({
+    required String projectId,
+    required String filePath,
+    double volume = 0.15,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint('/projects/${Uri.encodeComponent(projectId)}/music/upload'),
+    );
+    request.fields['volume'] = volume.toString();
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload music.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    return StudioProject.fromJson(decoded['project'] as Map<String, dynamic>);
+  }
+
+  Future<StudioProject> removeProjectMusic(String projectId) async {
+    final response = await _client
+        .delete(_endpoint('/projects/${Uri.encodeComponent(projectId)}/music'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to remove music.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    return StudioProject.fromJson(decoded['project'] as Map<String, dynamic>);
+  }
+
+  Future<Scene> createScene({
+    required String projectId,
+    required String title,
+    String narration = '',
+    String visualPrompt = '',
+    String cameraAngle = 'medium shot',
+    int durationSeconds = 5,
+    List<int>? characterIds,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint('/projects/${Uri.encodeComponent(projectId)}/scenes'),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'title': title,
+            'narration': narration,
+            'visual_prompt': visualPrompt,
+            'camera_angle': cameraAngle,
+            'duration_seconds': durationSeconds,
+            'character_ids': ?characterIds,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to create scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Scene.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Scene> updateScene({
+    required String projectId,
+    required int sceneNumber,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Scene.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Scene> duplicateScene({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/duplicate',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to duplicate scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Scene.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<List<Scene>> reorderScenes({
+    required String projectId,
+    required List<int> sceneNumbers,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint('/projects/${Uri.encodeComponent(projectId)}/scenes/reorder'),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{'scene_numbers': sceneNumbers}),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to reorder scenes.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(Scene.fromJson)
+        .toList();
+  }
+
+  Future<List<Shot>> listShots({
+    required String projectId,
+    required int sceneNumber,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/shots',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load shots.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(Shot.fromJson)
+        .toList();
+  }
+
+  Future<Shot> createShot({
+    required String projectId,
+    required int sceneNumber,
+    String description = '',
+    String cameraAngle = 'medium shot',
+    String cameraMovement = 'zoom_in',
+    double durationSeconds = 3.0,
+    String? dialogueText,
+    String transition = 'cut',
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/shots',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'description': description,
+            'camera_angle': cameraAngle,
+            'camera_movement': cameraMovement,
+            'duration_seconds': durationSeconds,
+            'dialogue_text': dialogueText,
+            'transition': transition,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to create shot.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Shot> updateShot({
+    required String projectId,
+    required int shotId,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update shot.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<void> deleteShot({
+    required String projectId,
+    required int shotId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete shot.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<Shot> generateShotKeyframe({
+    required String projectId,
+    required int shotId,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId/keyframe',
+          ),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to generate shot keyframe.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Shot> uploadShotKeyframe({
+    required String projectId,
+    required int shotId,
+    required String filePath,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint(
+        '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId/keyframe/upload',
+      ),
+    );
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload shot keyframe.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Shot> uploadShotSfx({
+    required String projectId,
+    required int shotId,
+    required String filePath,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint(
+        '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId/sfx/upload',
+      ),
+    );
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload shot SFX.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Shot> renderShot({
+    required String projectId,
+    required int shotId,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId/render',
+          ),
+        )
+        .timeout(const Duration(seconds: 180));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to render shot.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final render = decoded['render'] as Map<String, dynamic>?;
+    if (render != null && render['rendered'] != true) {
+      throw ApiException(
+        (render['message'] ?? 'Shot render failed.').toString(),
+      );
+    }
+    return Shot.fromJson(decoded['shot'] as Map<String, dynamic>);
+  }
+
+  Future<StudioJob> enqueueJob({
+    required String projectId,
+    required String jobType,
+    int? sceneNumber,
+    List<int>? sceneNumbers,
+    bool replaceSvg = false,
+    String? elevenLabsKey,
+    String? runwayKey,
+  }) async {
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    if (elevenLabsKey != null && elevenLabsKey.trim().isNotEmpty) {
+      headers['X-ElevenLabs-Key'] = elevenLabsKey.trim();
+    }
+    if (runwayKey != null && runwayKey.trim().isNotEmpty) {
+      headers['X-Runway-Key'] = runwayKey.trim();
+    }
+    final response = await _client
+        .post(
+          _endpoint('/projects/${Uri.encodeComponent(projectId)}/jobs'),
+          headers: headers,
+          body: jsonEncode(<String, dynamic>{
+            'job_type': jobType,
+            'scene_number': ?sceneNumber,
+            'scene_numbers': ?sceneNumbers,
+            'replace_svg': replaceSvg,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 202 && response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to enqueue job.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioJob.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<List<StudioJob>> listJobs(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/jobs'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load jobs.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(StudioJob.fromJson)
+        .toList();
+  }
+
+  Future<StudioJob> cancelJob(String jobId) async {
+    final response = await _client
+        .post(_endpoint('/jobs/${Uri.encodeComponent(jobId)}/cancel'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to cancel job.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioJob.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<StudioJob> retryJob(
+    String jobId, {
+    String? elevenLabsKey,
+    String? runwayKey,
+  }) async {
+    final headers = <String, String>{};
+    if (elevenLabsKey != null && elevenLabsKey.trim().isNotEmpty) {
+      headers['X-ElevenLabs-Key'] = elevenLabsKey.trim();
+    }
+    if (runwayKey != null && runwayKey.trim().isNotEmpty) {
+      headers['X-Runway-Key'] = runwayKey.trim();
+    }
+    final response = await _client
+        .post(
+          _endpoint('/jobs/${Uri.encodeComponent(jobId)}/retry'),
+          headers: headers.isEmpty ? null : headers,
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to retry job.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioJob.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<ProjectReadiness> getReadiness(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/readiness'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load project readiness.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return ProjectReadiness.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> openPreview({
+    required String projectId,
+    required String relativePath,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/preview/open',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, String>{'relative_path': relativePath}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to open preview.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
 }

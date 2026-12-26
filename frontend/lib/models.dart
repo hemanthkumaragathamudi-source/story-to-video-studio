@@ -190,6 +190,7 @@ class Scene {
     this.audioDurationSeconds,
     this.clipDurationSeconds,
     this.updatedAt,
+    this.characterIds,
   });
 
   final int? id;
@@ -207,6 +208,7 @@ class Scene {
   final double? audioDurationSeconds;
   final double? clipDurationSeconds;
   final String? updatedAt;
+  final List<int>? characterIds;
 
   double get effectiveDurationSeconds {
     var value = durationSeconds.toDouble();
@@ -283,6 +285,12 @@ class Scene {
       audioDurationSeconds: parseDouble(json['audio_duration_seconds']),
       clipDurationSeconds: parseDouble(json['clip_duration_seconds']),
       updatedAt: (rawUpdated == null || rawUpdated.isEmpty) ? null : rawUpdated,
+      characterIds: json['character_ids'] is List
+          ? (json['character_ids'] as List)
+              .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
+              .whereType<int>()
+              .toList()
+          : null,
     );
   }
 }
@@ -709,6 +717,8 @@ class StudioProject {
     this.exportStale = false,
     this.exportUpdatedAt,
     this.updatedAt,
+    this.musicPath,
+    this.musicVolume = 0.15,
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -725,6 +735,17 @@ class StudioProject {
   bool exportStale;
   DateTime? exportUpdatedAt;
   DateTime? updatedAt;
+  String? musicPath;
+  double musicVolume;
+
+  String? get musicFilename {
+    final raw = musicPath?.trim();
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    final segments = raw.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? null : segments.last;
+  }
 
   double get totalEffectiveDurationSeconds {
     return scenes.fold<double>(
@@ -776,6 +797,12 @@ class StudioProject {
           : null,
       updatedAt:
           rawUpdatedAt != null ? DateTime.tryParse(rawUpdatedAt)?.toLocal() : null,
+      musicPath: (json['music_path']?.toString().trim().isNotEmpty ?? false)
+          ? json['music_path'].toString().trim()
+          : null,
+      musicVolume: json['music_volume'] is num
+          ? (json['music_volume'] as num).toDouble()
+          : double.tryParse(json['music_volume']?.toString() ?? '') ?? 0.15,
     );
   }
 }
@@ -941,4 +968,289 @@ String formatClockTime(DateTime time) {
   final m = time.minute.toString().padLeft(2, '0');
   final s = time.second.toString().padLeft(2, '0');
   return '$h:$m:$s';
+}
+
+// ===========================================================================
+// Milestone B Models — Shots, Jobs, Readiness & Persisted Uploads
+// ===========================================================================
+
+const List<String> kCameraMovements = <String>[
+  'static',
+  'zoom_in',
+  'zoom_out',
+  'pan_left',
+  'pan_right',
+];
+
+const List<String> kShotTransitions = <String>['cut', 'fade'];
+
+@immutable
+class Shot {
+  const Shot({
+    required this.id,
+    required this.projectId,
+    required this.sceneId,
+    required this.shotNumber,
+    required this.description,
+    this.cameraAngle = 'medium shot',
+    this.cameraMovement = 'zoom_in',
+    this.durationSeconds = 3.0,
+    this.keyframePath,
+    this.clipPath,
+    this.clipStale = false,
+    this.dialogueText,
+    this.sfxPath,
+    this.transition = 'cut',
+    this.updatedAt,
+  });
+
+  final int id;
+  final String projectId;
+  final int sceneId;
+  final int shotNumber;
+  final String description;
+  final String cameraAngle;
+  final String cameraMovement;
+  final double durationSeconds;
+  final String? keyframePath;
+  final String? clipPath;
+  final bool clipStale;
+  final String? dialogueText;
+  final String? sfxPath;
+  final String transition;
+  final String? updatedAt;
+
+  String? _basename(String? raw) {
+    final t = raw?.trim();
+    if (t == null || t.isEmpty) {
+      return null;
+    }
+    final parts = t.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return parts.isEmpty ? null : parts.last;
+  }
+
+  String? get keyframeFilename => _basename(keyframePath);
+  String? get clipFilename => _basename(clipPath);
+  String? get sfxFilename => _basename(sfxPath);
+
+  factory Shot.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    double parseDouble(dynamic v, {double fallback = 3.0}) => v is num
+        ? v.toDouble()
+        : double.tryParse(v?.toString() ?? '') ?? fallback;
+    String? optStr(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    return Shot(
+      id: parseInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      sceneId: parseInt(json['scene_id']),
+      shotNumber: parseInt(json['shot_number'], fallback: 1),
+      description: (json['description'] ?? '').toString(),
+      cameraAngle: (json['camera_angle'] ?? 'medium shot').toString(),
+      cameraMovement: (json['camera_movement'] ?? 'zoom_in').toString(),
+      durationSeconds: parseDouble(json['duration_seconds'], fallback: 3.0),
+      keyframePath: optStr(json['keyframe_path']),
+      clipPath: optStr(json['clip_path']),
+      clipStale: json['clip_stale'] == true || json['clip_stale'] == 1,
+      dialogueText: optStr(json['dialogue_text']),
+      sfxPath: optStr(json['sfx_path']),
+      transition: (json['transition'] ?? 'cut').toString(),
+      updatedAt: optStr(json['updated_at']),
+    );
+  }
+}
+
+@immutable
+class StudioJob {
+  const StudioJob({
+    required this.jobId,
+    required this.projectId,
+    required this.jobType,
+    required this.status,
+    this.targetKey = '',
+    this.progressCurrent = 0,
+    this.progressTotal = 1,
+    this.progressPercent = 0,
+    this.currentStep = '',
+    this.errorMessage,
+    this.retryCount = 0,
+    this.cancelRequested = false,
+    this.createdAt,
+    this.startedAt,
+    this.finishedAt,
+  });
+
+  final String jobId;
+  final String projectId;
+  final String jobType;
+  final String status;
+  final String targetKey;
+  final int progressCurrent;
+  final int progressTotal;
+  final int progressPercent;
+  final String currentStep;
+  final String? errorMessage;
+  final int retryCount;
+  final bool cancelRequested;
+  final DateTime? createdAt;
+  final DateTime? startedAt;
+  final DateTime? finishedAt;
+
+  bool get isActive => status == 'queued' || status == 'running';
+  bool get canRetry =>
+      status == 'failed' || status == 'cancelled' || status == 'interrupted';
+
+  factory StudioJob.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    DateTime? parseDt(dynamic v) {
+      final t = v?.toString();
+      return t == null ? null : DateTime.tryParse(t)?.toLocal();
+    }
+    final err = json['error_message']?.toString().trim();
+
+    return StudioJob(
+      jobId: (json['job_id'] ?? '').toString(),
+      projectId: (json['project_id'] ?? '').toString(),
+      jobType: (json['job_type'] ?? '').toString(),
+      status: (json['status'] ?? 'unknown').toString(),
+      targetKey: (json['target_key'] ?? '').toString(),
+      progressCurrent: parseInt(json['progress_current']),
+      progressTotal: parseInt(json['progress_total'], fallback: 1),
+      progressPercent: parseInt(json['progress_percent']),
+      currentStep: (json['current_step'] ?? '').toString(),
+      errorMessage: (err == null || err.isEmpty) ? null : err,
+      retryCount: parseInt(json['retry_count']),
+      cancelRequested:
+          json['cancel_requested'] == true || json['cancel_requested'] == 1,
+      createdAt: parseDt(json['created_at']),
+      startedAt: parseDt(json['started_at']),
+      finishedAt: parseDt(json['finished_at']),
+    );
+  }
+}
+
+@immutable
+class SceneReadiness {
+  const SceneReadiness({
+    required this.sceneNumber,
+    required this.title,
+    this.hasKeyframe = false,
+    this.isSvgKeyframe = false,
+    this.hasAudio = false,
+    this.hasClip = false,
+    this.clipStale = false,
+    this.audioLongerThanClip = false,
+    this.shotCount = 0,
+    this.missingDiskFiles = const <String>[],
+  });
+
+  final int sceneNumber;
+  final String title;
+  final bool hasKeyframe;
+  final bool isSvgKeyframe;
+  final bool hasAudio;
+  final bool hasClip;
+  final bool clipStale;
+  final bool audioLongerThanClip;
+  final int shotCount;
+  final List<String> missingDiskFiles;
+
+  factory SceneReadiness.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    final rawMissing = json['missing_disk_files'];
+    return SceneReadiness(
+      sceneNumber: parseInt(json['scene_number'], fallback: 1),
+      title: (json['title'] ?? '').toString(),
+      hasKeyframe: json['has_keyframe'] == true,
+      isSvgKeyframe: json['is_svg_keyframe'] == true,
+      hasAudio: json['has_audio'] == true,
+      hasClip: json['has_clip'] == true,
+      clipStale: json['clip_stale'] == true,
+      audioLongerThanClip: json['audio_longer_than_clip'] == true,
+      shotCount: parseInt(json['shot_count']),
+      missingDiskFiles: rawMissing is List
+          ? rawMissing.map((e) => e.toString()).toList()
+          : const <String>[],
+    );
+  }
+}
+
+@immutable
+class ProjectReadiness {
+  const ProjectReadiness({
+    required this.projectId,
+    this.totalScenes = 0,
+    this.readyClips = 0,
+    this.staleClips = 0,
+    this.missingAssetsCount = 0,
+    this.failedJobsCount = 0,
+    this.activeJobsCount = 0,
+    this.exportStale = false,
+    this.hasFinalVideo = false,
+    this.canExport = false,
+    this.blockers = const <String>[],
+    this.warnings = const <String>[],
+    this.scenes = const <SceneReadiness>[],
+  });
+
+  final String projectId;
+  final int totalScenes;
+  final int readyClips;
+  final int staleClips;
+  final int missingAssetsCount;
+  final int failedJobsCount;
+  final int activeJobsCount;
+  final bool exportStale;
+  final bool hasFinalVideo;
+  final bool canExport;
+  final List<String> blockers;
+  final List<String> warnings;
+  final List<SceneReadiness> scenes;
+
+  factory ProjectReadiness.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? 0;
+    List<String> strList(dynamic raw) => raw is List
+        ? raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    final rawScenes = json['scenes'];
+    return ProjectReadiness(
+      projectId: (json['project_id'] ?? '').toString(),
+      totalScenes: parseInt(json['total_scenes']),
+      readyClips: parseInt(json['ready_clips']),
+      staleClips: parseInt(json['stale_clips']),
+      missingAssetsCount: parseInt(json['missing_assets_count']),
+      failedJobsCount: parseInt(json['failed_jobs_count']),
+      activeJobsCount: parseInt(json['active_jobs_count']),
+      exportStale: json['export_stale'] == true,
+      hasFinalVideo: json['has_final_video'] == true,
+      canExport: json['can_export'] == true,
+      blockers: strList(json['blockers']),
+      warnings: strList(json['warnings']),
+      scenes: rawScenes is List
+          ? rawScenes
+              .whereType<Map<String, dynamic>>()
+              .map(SceneReadiness.fromJson)
+              .toList()
+          : const <SceneReadiness>[],
+    );
+  }
 }

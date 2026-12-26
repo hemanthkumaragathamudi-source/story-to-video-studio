@@ -6,34 +6,52 @@ import os
 import re
 import shutil
 import tempfile
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Body, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Body, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.models.database import (
+    DuplicateJobError,
     add_character,
+    add_shot,
     append_scene,
+    apply_scene_reorder,
     delete_character,
     delete_scene,
+    delete_shot,
     get_character,
+    get_job,
     get_project,
     get_scene,
+    get_shot,
     init_db,
     list_characters,
+    list_jobs,
+    list_project_shots,
     list_projects,
     list_scenes,
+    list_shots,
+    reorder_shots,
     replace_scenes,
     update_character,
     update_project_final_video,
+    update_project_music,
+    update_scene,
     update_scene_audio,
     update_scene_clip,
     update_scene_keyframe,
+    update_shot,
+    update_shot_clip,
+    update_shot_keyframe,
+    update_shot_sfx,
     upsert_project,
 )
 from app.providers.audio_provider import (
@@ -49,13 +67,17 @@ from app.providers.audio_provider import (
 )
 from app.providers.image_provider import MockImageProvider
 from app.providers.runway_provider import RunwayVideoProvider
+from app.services.job_manager import SUPPORTED_JOB_TYPES, job_manager
 from app.services.scene_splitter import split_story_with_ai
 from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
+    SUPPORTED_CAMERA_MOVEMENTS,
+    SUPPORTED_TRANSITIONS,
     assemble_final_video,
     check_ffmpeg_available,
     probe_media_duration,
     render_scene_clip,
+    render_shots_to_scene_clip,
 )
 
 load_dotenv()
@@ -67,7 +89,9 @@ PROJECTS_DIR = REPO_ROOT / "storage" / "projects"
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 STORY_EXTENSIONS = {".txt", ".md"}
 KEYFRAME_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+AUDIO_UPLOAD_EXTENSIONS = {".mp3", ".wav"}
 ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".png", ".jpg", ".jpeg", ".pdf"}
+PREVIEW_EXTENSIONS = {".mp4", ".mp3", ".wav", ".png", ".jpg", ".jpeg", ".svg"}
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 JPEG_MAGIC = b"\xff\xd8\xff"
 
@@ -110,7 +134,12 @@ def _remove_superseded_files(
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
-    yield
+    job_manager.set_executor(_execute_background_job)
+    job_manager.start()
+    try:
+        yield
+    finally:
+        job_manager.stop()
 
 
 app = FastAPI(title="Story to Video Studio API", lifespan=lifespan)
@@ -754,12 +783,7 @@ async def generate_scene_keyframe(
             detail=f"Scene {scene_number} not found in project '{project_id}'.",
         )
 
-    characters = list_characters(project_id)
-    character_descriptions = [
-        summary
-        for c in characters
-        if (summary := _format_character_summary(c))
-    ]
+    character_descriptions = _scene_character_summaries(project_id, scene)
 
     keyframes_dir = (project_dir / "keyframes").resolve()
     if project_dir not in keyframes_dir.parents:
@@ -853,21 +877,8 @@ async def render_project_scene_clip(
             detail=f"Scene {scene_number} not found in project '{project_id}'.",
         )
 
-    raw_keyframe = scene.get("keyframe_path")
-    if not raw_keyframe:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Scene {scene_number} does not have a keyframe yet. Generate a keyframe first.",
-        )
-
     repo_root = REPO_ROOT.resolve()
-    keyframe_file = (repo_root / raw_keyframe).resolve()
-    if repo_root not in keyframe_file.parents or not keyframe_file.is_file():
-        raise HTTPException(
-            status_code=404,
-            detail=f"Keyframe file for scene {scene_number} was not found on disk.",
-        )
-
+    raw_keyframe = scene.get("keyframe_path")
     clips_dir = (project_dir / "clips").resolve()
     if project_dir not in clips_dir.parents:
         raise HTTPException(status_code=400, detail="Invalid clips path.")
@@ -876,39 +887,70 @@ async def render_project_scene_clip(
     if clips_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid clip output path.")
 
-    planned_duration = float(scene.get("duration_seconds") or 5)
-    probed_audio_duration: float | None = None
-    raw_audio = scene.get("audio_path")
-    if raw_audio:
-        audio_candidate = (repo_root / str(raw_audio)).resolve()
-        if repo_root in audio_candidate.parents and audio_candidate.is_file():
-            probed_audio_duration = await asyncio.to_thread(
-                probe_media_duration,
-                audio_candidate,
+    scene_shots = list_shots(int(scene["id"])) if scene.get("id") is not None else []
+    if scene_shots:
+        resolved_shots: list[dict[str, Any]] = []
+        for s in scene_shots:
+            s_copy = dict(s)
+            for field in ("keyframe_path", "sfx_path"):
+                raw_p = s_copy.get(field)
+                if raw_p:
+                    cand = (repo_root / str(raw_p)).resolve()
+                    s_copy[field] = str(cand) if repo_root in cand.parents else None
+            resolved_shots.append(s_copy)
+        render_result = await asyncio.to_thread(
+            render_shots_to_scene_clip,
+            shots=resolved_shots,
+            output_path=str(output_file),
+        )
+        probed_audio_duration = None
+    else:
+        if not raw_keyframe:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Scene {scene_number} does not have a keyframe yet. Generate a keyframe first.",
             )
 
-    effective_duration = planned_duration
-    if probed_audio_duration is not None and probed_audio_duration + 0.15 > effective_duration:
-        effective_duration = probed_audio_duration + 0.15
-    effective_duration = max(1.0, min(60.0, effective_duration))
+        keyframe_file = (repo_root / raw_keyframe).resolve()
+        if repo_root not in keyframe_file.parents or not keyframe_file.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail=f"Keyframe file for scene {scene_number} was not found on disk.",
+            )
 
-    clean_runway_key = (x_runway_key or "").strip()
-    if clean_runway_key and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
-        runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
-        render_result = await asyncio.to_thread(
-            runway_provider.generate_clip,
-            keyframe_path=str(keyframe_file),
-            prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
-            output_path=str(output_file),
-            duration=int(math.ceil(effective_duration)),
-        )
-    else:
-        render_result = await asyncio.to_thread(
-            render_scene_clip,
-            keyframe_path=str(keyframe_file),
-            output_path=str(output_file),
-            duration_seconds=effective_duration,
-        )
+        planned_duration = float(scene.get("duration_seconds") or 5)
+        probed_audio_duration = None
+        raw_audio = scene.get("audio_path")
+        if raw_audio:
+            audio_candidate = (repo_root / str(raw_audio)).resolve()
+            if repo_root in audio_candidate.parents and audio_candidate.is_file():
+                probed_audio_duration = await asyncio.to_thread(
+                    probe_media_duration,
+                    audio_candidate,
+                )
+
+        effective_duration = planned_duration
+        if probed_audio_duration is not None and probed_audio_duration + 0.15 > effective_duration:
+            effective_duration = probed_audio_duration + 0.15
+        effective_duration = max(1.0, min(60.0, effective_duration))
+
+        clean_runway_key = (x_runway_key or "").strip()
+        if clean_runway_key and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+            runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
+            render_result = await asyncio.to_thread(
+                runway_provider.generate_clip,
+                keyframe_path=str(keyframe_file),
+                prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
+                output_path=str(output_file),
+                duration=int(math.ceil(effective_duration)),
+            )
+        else:
+            render_result = await asyncio.to_thread(
+                render_scene_clip,
+                keyframe_path=str(keyframe_file),
+                output_path=str(output_file),
+                duration_seconds=effective_duration,
+            )
 
     if probed_audio_duration is not None:
         render_result["effective_audio_duration"] = probed_audio_duration
@@ -1490,10 +1532,19 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
     if exports_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid export output path.")
 
+    resolved_music_path: str | None = None
+    raw_music = project.get("music_path")
+    if raw_music:
+        music_candidate = (repo_root / str(raw_music)).resolve()
+        if repo_root in music_candidate.parents and music_candidate.is_file():
+            resolved_music_path = str(music_candidate)
+
     export_result = await asyncio.to_thread(
         assemble_final_video,
         scenes=resolved_scenes,
         output_path=str(output_file),
+        music_path=resolved_music_path,
+        music_volume=float(project.get("music_volume") or 0.15),
     )
 
     updated_project = project
@@ -1536,3 +1587,1303 @@ async def get_project_export(project_id: str, filename: str) -> FileResponse:
         media_type = guessed or "application/octet-stream"
 
     return FileResponse(target_file, media_type=media_type)
+
+
+# ===========================================================================
+# Milestone B — Workflow, Scene Management, Shots, Batch Jobs & Readiness
+# ===========================================================================
+
+
+class SceneCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1)
+    narration: str = ""
+    visual_prompt: str = ""
+    camera_angle: str = "medium shot"
+    duration_seconds: int = Field(default=5, ge=1, le=60)
+    character_ids: list[int] | None = None
+
+
+class SceneUpdateRequest(BaseModel):
+    title: str | None = None
+    narration: str | None = None
+    visual_prompt: str | None = None
+    camera_angle: str | None = None
+    duration_seconds: int | None = Field(default=None, ge=1, le=60)
+    character_ids: list[int] | None = None
+
+
+class SceneReorderRequest(BaseModel):
+    scene_numbers: list[int] | None = None
+    scene_ids: list[int] | None = None
+
+
+class ShotCreateRequest(BaseModel):
+    description: str = ""
+    camera_angle: str = "medium shot"
+    camera_movement: str = "zoom_in"
+    duration_seconds: float = Field(default=3.0, ge=0.5, le=60.0)
+    dialogue_text: str | None = None
+    transition: str = "cut"
+
+
+class ShotUpdateRequest(BaseModel):
+    description: str | None = None
+    camera_angle: str | None = None
+    camera_movement: str | None = None
+    duration_seconds: float | None = Field(default=None, ge=0.5, le=60.0)
+    dialogue_text: str | None = None
+    transition: str | None = None
+
+
+class ShotReorderRequest(BaseModel):
+    shot_ids: list[int] = Field(..., min_length=1)
+
+
+class JobCreateRequest(BaseModel):
+    job_type: str = Field(..., min_length=1)
+    scene_number: int | None = None
+    scene_numbers: list[int] | None = None
+    replace_svg: bool = False
+
+
+class PreviewOpenRequest(BaseModel):
+    relative_path: str = Field(..., min_length=1)
+
+
+def _validate_audio_upload_bytes(data: bytes, ext: str) -> tuple[bool, str]:
+    if not data:
+        return False, "Uploaded audio file is empty (0 bytes)."
+    if ext.lower() == ".wav":
+        if not (len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"):
+            return False, "Uploaded file is not a valid WAV audio file."
+        return True, ""
+    if ext.lower() == ".mp3":
+        if not (data[:3] == b"ID3" or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0)):
+            return False, "Uploaded file is not a valid MP3 audio file."
+        return True, ""
+    return False, f"Unsupported audio extension: {ext}"
+
+
+def _atomic_write_bytes(target: Path, data: bytes, prefix: str = ".tmp_") -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix=prefix,
+        suffix=target.suffix,
+        dir=str(target.parent),
+        delete=False,
+    ) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+        tmp_file.write(data)
+    try:
+        os.replace(tmp_path, target)
+    except PermissionError:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _validate_preview_path(project_id: str, relative_path: str) -> Path:
+    """Strictly confine a previewable relative path inside storage/projects/{project_id}/."""
+    project_dir = _resolve_project_dir(project_id)
+    cleaned = (relative_path or "").strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="relative_path must not be empty.")
+    repo_root = REPO_ROOT.resolve()
+    candidate = (repo_root / cleaned).resolve()
+    if project_dir not in candidate.parents:
+        raise HTTPException(
+            status_code=400,
+            detail="Preview path must stay inside the project folder.",
+        )
+    if candidate.suffix.lower() not in PREVIEW_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Preview not allowed for file type '{candidate.suffix}'.",
+        )
+    if not candidate.is_file():
+        raise HTTPException(status_code=404, detail="Preview file not found on disk.")
+    return candidate
+
+
+def _scene_character_summaries(project_id: str, scene: dict[str, Any]) -> list[str]:
+    characters = list_characters(project_id)
+    assigned = scene.get("character_ids")
+    if isinstance(assigned, list) and assigned:
+        allowed = {int(cid) for cid in assigned}
+        characters = [c for c in characters if int(c["id"]) in allowed]
+    return [summary for c in characters if (summary := _format_character_summary(c))]
+
+
+def _compute_project_readiness(project_id: str) -> dict[str, Any]:
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+
+    repo_root = REPO_ROOT.resolve()
+    scenes = list_scenes(project_id)
+    all_shots = list_project_shots(project_id)
+    shots_by_scene: dict[int, list[dict[str, Any]]] = {}
+    for shot in all_shots:
+        shots_by_scene.setdefault(int(shot["scene_id"]), []).append(shot)
+
+    jobs = list_jobs(project_id)
+    failed_jobs = [j for j in jobs if j["status"] in {"failed", "interrupted"}]
+    active_jobs = [j for j in jobs if j["status"] in {"queued", "running"}]
+
+    scene_reports: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    blockers: list[str] = []
+    ready_clips = 0
+    stale_clips = 0
+    missing_assets_count = 0
+
+    for scene in scenes:
+        sn = int(scene["scene_number"])
+        sid = int(scene["id"])
+        scene_shots = shots_by_scene.get(sid, [])
+        missing_disk_files: list[str] = []
+
+        kf_raw = scene.get("keyframe_path")
+        kf_exists = False
+        is_svg = False
+        if kf_raw:
+            kf_path = (repo_root / str(kf_raw)).resolve()
+            if repo_root in kf_path.parents and kf_path.is_file() and kf_path.stat().st_size > 0:
+                kf_exists = True
+                is_svg = kf_path.suffix.lower() == ".svg"
+            else:
+                missing_disk_files.append(str(kf_raw))
+
+        audio_raw = scene.get("audio_path")
+        audio_exists = False
+        if audio_raw:
+            audio_path = (repo_root / str(audio_raw)).resolve()
+            if repo_root in audio_path.parents and audio_path.is_file() and audio_path.stat().st_size > 0:
+                audio_exists = True
+            else:
+                missing_disk_files.append(str(audio_raw))
+
+        clip_raw = scene.get("clip_path")
+        clip_exists = False
+        if clip_raw:
+            clip_path = (repo_root / str(clip_raw)).resolve()
+            if repo_root in clip_path.parents and clip_path.is_file() and clip_path.stat().st_size > 0:
+                clip_exists = True
+            else:
+                missing_disk_files.append(str(clip_raw))
+
+        clip_stale = bool(scene.get("clip_stale"))
+        if clip_exists and not clip_stale:
+            ready_clips += 1
+        if clip_exists and clip_stale:
+            stale_clips += 1
+            warnings.append(f"Scene {sn} clip is outdated and should be re-rendered.")
+
+        if not kf_exists and not scene_shots:
+            missing_assets_count += 1
+            warnings.append(f"Scene {sn} is missing a keyframe image.")
+        if is_svg:
+            warnings.append(f"Scene {sn} uses a legacy SVG keyframe (regenerate PNG to render).")
+        if not audio_exists:
+            missing_assets_count += 1
+            warnings.append(f"Scene {sn} has no generated narration audio.")
+        if missing_disk_files:
+            missing_assets_count += len(missing_disk_files)
+            warnings.append(f"Scene {sn} references missing/empty file(s) on disk.")
+
+        a_dur = scene.get("audio_duration_seconds")
+        c_dur = scene.get("clip_duration_seconds")
+        baseline = float(c_dur) if c_dur is not None else float(scene.get("duration_seconds") or 0)
+        audio_longer = bool(a_dur is not None and float(a_dur) > baseline + 0.05)
+        if audio_longer:
+            warnings.append(
+                f"Scene {sn} audio ({float(a_dur):.1f}s) exceeds clip ({baseline:.1f}s); export will hold last frame."
+            )
+
+        scene_reports.append(
+            {
+                "scene_number": sn,
+                "title": scene.get("title") or f"Scene {sn}",
+                "has_keyframe": kf_exists,
+                "is_svg_keyframe": is_svg,
+                "has_audio": audio_exists,
+                "has_clip": clip_exists,
+                "clip_stale": clip_stale,
+                "audio_longer_than_clip": audio_longer,
+                "shot_count": len(scene_shots),
+                "missing_disk_files": missing_disk_files,
+            }
+        )
+
+    if not scenes:
+        blockers.append("Project has no scenes yet.")
+    if ready_clips + stale_clips == 0:
+        blockers.append("No rendered scene clips exist yet.")
+    if active_jobs:
+        warnings.append(f"{len(active_jobs)} background job(s) currently queued or running.")
+    if failed_jobs:
+        warnings.append(f"{len(failed_jobs)} job(s) failed or were interrupted.")
+    if project.get("export_stale") and project.get("final_video_path"):
+        warnings.append("Final export is outdated since the last project change.")
+
+    return {
+        "project_id": project_id,
+        "total_scenes": len(scenes),
+        "ready_clips": ready_clips,
+        "stale_clips": stale_clips,
+        "missing_assets_count": missing_assets_count,
+        "failed_jobs_count": len(failed_jobs),
+        "active_jobs_count": len(active_jobs),
+        "export_stale": bool(project.get("export_stale")),
+        "has_final_video": bool(project.get("final_video_path")),
+        "can_export": len(blockers) == 0,
+        "blockers": blockers,
+        "warnings": warnings,
+        "scenes": scene_reports,
+    }
+
+
+def _reorder_scene_files_two_phase(
+    project_id: str,
+    scenes: list[dict[str, Any]],
+    new_order: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Two-phase temp rename so swapping scene numbers never overwrites files on Windows."""
+    repo_root = REPO_ROOT.resolve()
+    project_dir = _resolve_project_dir(project_id)
+    token = uuid.uuid4().hex[:8]
+    staged_moves: list[tuple[Path, Path]] = []
+    final_moves: list[tuple[Path, Path]] = []
+    updates: list[dict[str, Any]] = []
+
+    try:
+        for new_num, scene in enumerate(new_order, start=1):
+            old_num = int(scene["scene_number"])
+            new_paths = {
+                "keyframe_path": scene.get("keyframe_path"),
+                "clip_path": scene.get("clip_path"),
+                "audio_path": scene.get("audio_path"),
+            }
+            if old_num != new_num:
+                for field in ("keyframe_path", "clip_path", "audio_path"):
+                    raw_path = scene.get(field)
+                    if not raw_path:
+                        continue
+                    src = (repo_root / str(raw_path)).resolve()
+                    if project_dir not in src.parents or not src.is_file():
+                        continue
+                    tmp = (src.parent / f".reorder_{token}_{new_num}{src.suffix}").resolve()
+                    dst = (src.parent / f"scene_{new_num}{src.suffix}").resolve()
+                    if project_dir not in dst.parents:
+                        continue
+                    os.replace(src, tmp)
+                    staged_moves.append((src, tmp))
+                    final_moves.append((tmp, dst))
+                    new_paths[field] = dst.relative_to(REPO_ROOT).as_posix()
+
+            updates.append(
+                {
+                    "id": int(scene["id"]),
+                    "new_scene_number": new_num,
+                    **new_paths,
+                }
+            )
+
+        for tmp, dst in final_moves:
+            os.replace(tmp, dst)
+        return updates
+    except PermissionError as exc:
+        for src, tmp in reversed(staged_moves):
+            try:
+                if tmp.exists():
+                    os.replace(tmp, src)
+            except OSError:
+                pass
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot reorder scenes because a media file is open in another app: {exc}",
+        ) from exc
+
+
+# --- Task B1: Uploads & Project Music ---
+
+
+@app.get("/projects/{project_id}/uploads")
+async def list_project_uploads(project_id: str) -> list[dict[str, Any]]:
+    project_dir = _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if not project_dir.exists():
+        return []
+
+    uploads: list[dict[str, Any]] = []
+    for entry in sorted(project_dir.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not entry.is_file() or entry.name.startswith("."):
+            continue
+        stat = entry.stat()
+        uploads.append(
+            {
+                "project_id": project_id,
+                "filename": entry.name,
+                "path": entry.relative_to(REPO_ROOT).as_posix(),
+                "size_bytes": stat.st_size,
+                "extension": entry.suffix.lower().lstrip("."),
+                "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            }
+        )
+    return uploads
+
+
+@app.post("/projects/{project_id}/music/upload")
+async def upload_project_music(
+    project_id: str,
+    file: UploadFile = File(...),
+    volume: float = Form(default=0.15),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded music file must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in AUDIO_UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .mp3 and .wav music files are allowed.")
+        data = await file.read()
+        ok, reason = _validate_audio_upload_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+
+        music_dir = (project_dir / "music").resolve()
+        if project_dir not in music_dir.parents:
+            raise HTTPException(status_code=400, detail="Invalid music path.")
+        output_file = (music_dir / f"background{ext}").resolve()
+        try:
+            _atomic_write_bytes(output_file, data, prefix=".music_")
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot overwrite background music because it is open in another app.",
+            ) from exc
+
+        _remove_superseded_files(music_dir, "background", output_file, (".mp3", ".wav"))
+        rel_path = output_file.relative_to(REPO_ROOT).as_posix()
+        updated = update_project_music(project_id, rel_path, music_volume=volume)
+        return {"project": updated, "music_path": rel_path}
+    finally:
+        await file.close()
+
+
+@app.delete("/projects/{project_id}/music")
+async def remove_project_music(project_id: str) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    raw_music = project.get("music_path")
+    if raw_music:
+        candidate = (REPO_ROOT.resolve() / str(raw_music)).resolve()
+        if project_dir in candidate.parents and candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError as exc:
+                logger.warning("Failed removing background music %s: %s", raw_music, exc)
+    updated = update_project_music(project_id, None)
+    return {"project": updated, "removed": True}
+
+
+# --- Task B2: Scene Management ---
+
+
+@app.post("/projects/{project_id}/scenes", status_code=201)
+async def create_manual_scene(
+    project_id: str,
+    payload: SceneCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    existing = list_scenes(project_id)
+    next_num = max((int(s.get("scene_number") or 0) for s in existing), default=0) + 1
+    title = payload.title.strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="Scene title must not be empty.")
+    return append_scene(
+        project_id,
+        {
+            "scene_number": next_num,
+            "title": title,
+            "narration": payload.narration.strip(),
+            "visual_prompt": payload.visual_prompt.strip() or title,
+            "camera_angle": payload.camera_angle.strip() or "medium shot",
+            "duration_seconds": payload.duration_seconds,
+            "character_ids": payload.character_ids,
+        },
+    )
+
+
+@app.patch("/projects/{project_id}/scenes/{scene_number}")
+async def edit_project_scene(
+    project_id: str,
+    scene_number: int,
+    payload: SceneUpdateRequest,
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    if "title" in updates:
+        if updates["title"] is None or not str(updates["title"]).strip():
+            raise HTTPException(status_code=400, detail="Scene title must not be empty.")
+        updates["title"] = str(updates["title"]).strip()
+    updated = update_scene(project_id, scene_number, **updates)
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    return updated
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/duplicate", status_code=201)
+async def duplicate_project_scene(
+    project_id: str,
+    scene_number: int,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    source = get_scene(project_id, scene_number)
+    if source is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    existing = list_scenes(project_id)
+    next_num = max((int(s.get("scene_number") or 0) for s in existing), default=0) + 1
+
+    copied_kf_rel: str | None = None
+    raw_kf = source.get("keyframe_path")
+    if raw_kf:
+        src_kf = (REPO_ROOT.resolve() / str(raw_kf)).resolve()
+        if project_dir in src_kf.parents and src_kf.is_file():
+            kf_dir = (project_dir / "keyframes").resolve()
+            kf_dir.mkdir(parents=True, exist_ok=True)
+            dst_kf = (kf_dir / f"scene_{next_num}{src_kf.suffix}").resolve()
+            shutil.copy2(src_kf, dst_kf)
+            copied_kf_rel = dst_kf.relative_to(REPO_ROOT).as_posix()
+
+    return append_scene(
+        project_id,
+        {
+            "scene_number": next_num,
+            "title": f"{source['title']} (Copy)",
+            "narration": source["narration"],
+            "visual_prompt": source["visual_prompt"],
+            "camera_angle": source["camera_angle"],
+            "duration_seconds": source["duration_seconds"],
+            "keyframe_path": copied_kf_rel,
+            "clip_path": None,
+            "audio_path": None,
+            "character_ids": source.get("character_ids"),
+        },
+    )
+
+
+@app.post("/projects/{project_id}/scenes/reorder")
+async def reorder_project_scenes(
+    project_id: str,
+    payload: SceneReorderRequest,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scenes = list_scenes(project_id)
+    if not scenes:
+        return []
+
+    if payload.scene_ids:
+        by_id = {int(s["id"]): s for s in scenes}
+        if sorted(payload.scene_ids) != sorted(by_id.keys()):
+            raise HTTPException(
+                status_code=400,
+                detail="scene_ids must be an exact permutation of the project's scenes.",
+            )
+        new_order = [by_id[int(sid)] for sid in payload.scene_ids]
+    elif payload.scene_numbers:
+        by_num = {int(s["scene_number"]): s for s in scenes}
+        if sorted(payload.scene_numbers) != sorted(by_num.keys()):
+            raise HTTPException(
+                status_code=400,
+                detail="scene_numbers must be an exact permutation of the project's scenes.",
+            )
+        new_order = [by_num[int(sn)] for sn in payload.scene_numbers]
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide scene_numbers or scene_ids to reorder scenes.",
+        )
+
+    updates = _reorder_scene_files_two_phase(project_id, scenes, new_order)
+    return apply_scene_reorder(project_id, updates)
+
+
+# --- Task B3: Shot Management ---
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/shots")
+async def get_scene_shots(project_id: str, scene_number: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    scene = get_scene(project_id, scene_number)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    return list_shots(int(scene["id"]))
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/shots", status_code=201)
+async def create_scene_shot(
+    project_id: str,
+    scene_number: int,
+    payload: ShotCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    scene = get_scene(project_id, scene_number)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    movement = payload.camera_movement.strip().lower()
+    if movement not in SUPPORTED_CAMERA_MOVEMENTS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported camera_movement. Allowed: {', '.join(SUPPORTED_CAMERA_MOVEMENTS)}.",
+        )
+    transition = payload.transition.strip().lower()
+    if transition not in SUPPORTED_TRANSITIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported transition. Allowed: {', '.join(SUPPORTED_TRANSITIONS)}.",
+        )
+    return add_shot(
+        project_id=project_id,
+        scene_id=int(scene["id"]),
+        description=payload.description.strip(),
+        camera_angle=payload.camera_angle.strip() or "medium shot",
+        camera_movement=movement,
+        duration_seconds=payload.duration_seconds,
+        dialogue_text=_clean_optional_text(payload.dialogue_text),
+        transition=transition,
+    )
+
+
+@app.patch("/projects/{project_id}/shots/{shot_id}")
+async def edit_shot(
+    project_id: str,
+    shot_id: int,
+    payload: ShotUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    updates = payload.model_dump(exclude_unset=True)
+    if "camera_movement" in updates and updates["camera_movement"] is not None:
+        mv = str(updates["camera_movement"]).strip().lower()
+        if mv not in SUPPORTED_CAMERA_MOVEMENTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported camera_movement. Allowed: {', '.join(SUPPORTED_CAMERA_MOVEMENTS)}.",
+            )
+        updates["camera_movement"] = mv
+    if "transition" in updates and updates["transition"] is not None:
+        tr = str(updates["transition"]).strip().lower()
+        if tr not in SUPPORTED_TRANSITIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported transition. Allowed: {', '.join(SUPPORTED_TRANSITIONS)}.",
+            )
+        updates["transition"] = tr
+    updated = update_shot(project_id, shot_id, **updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/shots/{shot_id}")
+async def remove_shot(project_id: str, shot_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    deleted = delete_shot(project_id, shot_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+    repo_root = REPO_ROOT.resolve()
+    for field in ("keyframe_path", "clip_path", "sfx_path"):
+        raw = deleted.get(field)
+        if not raw:
+            continue
+        try:
+            cand = (repo_root / str(raw)).resolve()
+            if project_dir in cand.parents and cand.is_file():
+                cand.unlink()
+        except OSError as exc:
+            logger.warning("Failed removing shot file '%s': %s", raw, exc)
+    return {"deleted": True, "shot_id": shot_id}
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/shots/reorder")
+async def reorder_scene_shots(
+    project_id: str,
+    scene_number: int,
+    payload: ShotReorderRequest,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    scene = get_scene(project_id, scene_number)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    existing = list_shots(int(scene["id"]))
+    existing_ids = {int(s["id"]) for s in existing}
+    if sorted(payload.shot_ids) != sorted(existing_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="shot_ids must be an exact permutation of the scene's shots.",
+        )
+    return reorder_shots(project_id, int(scene["id"]), payload.shot_ids)
+
+
+@app.post("/projects/{project_id}/shots/{shot_id}/keyframe")
+async def generate_shot_keyframe(project_id: str, shot_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    shot = get_shot(project_id, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+
+    shots_dir = (project_dir / "shots").resolve()
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    preferred_ext = ".png" if check_ffmpeg_available() else ".svg"
+    output_file = (shots_dir / f"shot_{shot_id}{preferred_ext}").resolve()
+
+    provider = MockImageProvider()
+    actual_path_str = await asyncio.to_thread(
+        provider.generate_keyframe,
+        prompt=shot.get("description") or f"Shot {shot.get('shot_number')}",
+        output_path=str(output_file),
+        character_descriptions=[c["name"] for c in list_characters(project_id) if c.get("name")],
+        style_label=str(project.get("style") or "ANIME"),
+    )
+    actual_file = Path(actual_path_str).resolve()
+    _remove_superseded_files(shots_dir, f"shot_{shot_id}", actual_file, (".png", ".jpg", ".jpeg", ".svg"))
+    rel = actual_file.relative_to(REPO_ROOT).as_posix()
+    updated = update_shot_keyframe(project_id, shot_id, rel)
+    return updated or shot
+
+
+@app.post("/projects/{project_id}/shots/{shot_id}/keyframe/upload")
+async def upload_shot_keyframe(
+    project_id: str,
+    shot_id: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_shot(project_id, shot_id) is None:
+            raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
+        data = await file.read()
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+
+        shots_dir = (project_dir / "shots").resolve()
+        output_file = (shots_dir / f"shot_{shot_id}{ext}").resolve()
+        try:
+            _atomic_write_bytes(output_file, data, prefix=".shot_kf_")
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail="Shot keyframe file is locked.") from exc
+        _remove_superseded_files(shots_dir, f"shot_{shot_id}", output_file, (".png", ".jpg", ".jpeg", ".svg"))
+        rel = output_file.relative_to(REPO_ROOT).as_posix()
+        return update_shot_keyframe(project_id, shot_id, rel)  # type: ignore[return-value]
+    finally:
+        await file.close()
+
+
+@app.post("/projects/{project_id}/shots/{shot_id}/sfx/upload")
+async def upload_shot_sfx(
+    project_id: str,
+    shot_id: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_shot(project_id, shot_id) is None:
+            raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded SFX file must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in AUDIO_UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .mp3 and .wav SFX files are allowed.")
+        data = await file.read()
+        ok, reason = _validate_audio_upload_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+
+        shots_dir = (project_dir / "shots").resolve()
+        output_file = (shots_dir / f"shot_{shot_id}_sfx{ext}").resolve()
+        try:
+            _atomic_write_bytes(output_file, data, prefix=".shot_sfx_")
+        except PermissionError as exc:
+            raise HTTPException(status_code=409, detail="Shot SFX file is locked.") from exc
+        _remove_superseded_files(shots_dir, f"shot_{shot_id}_sfx", output_file, (".mp3", ".wav"))
+        rel = output_file.relative_to(REPO_ROOT).as_posix()
+        return update_shot_sfx(project_id, shot_id, rel)  # type: ignore[return-value]
+    finally:
+        await file.close()
+
+
+@app.post("/projects/{project_id}/shots/{shot_id}/render")
+async def render_single_shot(project_id: str, shot_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    shot = get_shot(project_id, shot_id)
+    if shot is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+    raw_kf = shot.get("keyframe_path")
+    if not raw_kf:
+        raise HTTPException(status_code=400, detail="Shot has no keyframe yet.")
+    repo_root = REPO_ROOT.resolve()
+    kf_file = (repo_root / str(raw_kf)).resolve()
+    if repo_root not in kf_file.parents or not kf_file.is_file():
+        raise HTTPException(status_code=404, detail="Shot keyframe file not found on disk.")
+    sfx_file: str | None = None
+    if shot.get("sfx_path"):
+        cand = (repo_root / str(shot["sfx_path"])).resolve()
+        if repo_root in cand.parents and cand.is_file():
+            sfx_file = str(cand)
+
+    shots_dir = (project_dir / "shots").resolve()
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    output_file = (shots_dir / f"shot_{shot_id}.mp4").resolve()
+    render_result = await asyncio.to_thread(
+        render_scene_clip,
+        keyframe_path=str(kf_file),
+        output_path=str(output_file),
+        duration_seconds=float(shot.get("duration_seconds") or 3.0),
+        camera_movement=str(shot.get("camera_movement") or "zoom_in"),
+        sfx_path=sfx_file,
+        transition=str(shot.get("transition") or "cut"),
+    )
+    updated_shot = shot
+    if render_result.get("rendered"):
+        rel = output_file.relative_to(REPO_ROOT).as_posix()
+        saved = update_shot_clip(project_id, shot_id, rel)
+        if saved is not None:
+            updated_shot = saved
+        render_result["output_path"] = rel
+    return {"render": render_result, "shot": updated_shot}
+
+
+@app.get("/projects/{project_id}/shots/media/{filename}")
+async def get_shot_media(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+    shots_dir = (project_dir / "shots").resolve()
+    target_file = (shots_dir / safe_filename).resolve()
+    if shots_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(status_code=404, detail=f"Shot media '{safe_filename}' not found.")
+    suffix = target_file.suffix.lower()
+    media_type = {
+        ".svg": "image/svg+xml",
+        ".mp4": "video/mp4",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+    }.get(suffix) or (mimetypes.guess_type(str(target_file))[0] or "application/octet-stream")
+    return FileResponse(target_file, media_type=media_type)
+
+
+# --- Task B4 & B5: Batch Processing & Persistent Job Queue ---
+
+
+def _worker_generate_keyframe(project_id: str, scene: dict[str, Any]) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id) or {}
+    sn = int(scene["scene_number"])
+    kf_dir = (project_dir / "keyframes").resolve()
+    kf_dir.mkdir(parents=True, exist_ok=True)
+    preferred_ext = ".png" if check_ffmpeg_available() else ".svg"
+    output_file = (kf_dir / f"scene_{sn}{preferred_ext}").resolve()
+    provider = MockImageProvider()
+    actual_str = provider.generate_keyframe(
+        prompt=scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
+        output_path=str(output_file),
+        character_descriptions=_scene_character_summaries(project_id, scene),
+        style_label=str(project.get("style") or "ANIME"),
+    )
+    actual_file = Path(actual_str).resolve()
+    _remove_superseded_files(kf_dir, f"scene_{sn}", actual_file, (".png", ".jpg", ".jpeg", ".svg"))
+    rel = actual_file.relative_to(REPO_ROOT).as_posix()
+    return update_scene_keyframe(project_id, sn, rel) or scene
+
+
+def _worker_generate_audio(
+    project_id: str,
+    scene: dict[str, Any],
+    elevenlabs_key: str | None = None,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    sn = int(scene["scene_number"])
+    audio_dir = (project_dir / "audio").resolve()
+    audio_dir.mkdir(parents=True, exist_ok=True)
+    characters = list_characters(project_id)
+    narration = scene.get("narration") or scene.get("title") or f"Scene {sn}"
+    voice_preset = next((str(c["voice_preset"]) for c in characters if c.get("voice_preset")), None)
+    clean_el = (elevenlabs_key or "").strip()
+
+    dialogue_lines = parse_dialogue_lines(narration)
+    speaker_lines = [e for e in dialogue_lines if e.get("speaker")]
+    use_multi = len(speaker_lines) >= 2 or len({str(e["speaker"]).lower() for e in speaker_lines}) >= 2
+    output_file: Path | None = None
+    audio_info: dict[str, Any] | None = None
+
+    if use_multi:
+        tmp_dir = Path(tempfile.mkdtemp(prefix=".tts_job_", dir=str(audio_dir)))
+        seg_paths: list[str] = []
+        try:
+            for idx, entry in enumerate(dialogue_lines, start=1):
+                line_text = str(entry.get("line") or "").strip()
+                if not line_text:
+                    continue
+                voice = resolve_voice_for_speaker(entry.get("speaker"), characters)
+                if clean_el:
+                    seg_file = tmp_dir / f"line_{idx:03d}.mp3"
+                    ElevenLabsAudioProvider(api_key=clean_el).generate_narration(
+                        line_text, str(seg_file), voice_preset=voice
+                    )
+                    seg_paths.append(str(seg_file))
+                else:
+                    try:
+                        seg_file = tmp_dir / f"line_{idx:03d}.mp3"
+                        EdgeTTSAudioProvider().generate_narration(
+                            line_text, str(seg_file), voice_preset=voice
+                        )
+                        seg_paths.append(str(seg_file))
+                    except Exception:
+                        seg_file = tmp_dir / f"line_{idx:03d}.wav"
+                        MockAudioProvider().generate_narration(
+                            line_text, str(seg_file), voice_preset=voice
+                        )
+                        seg_paths.append(str(seg_file))
+            mp3_out = (audio_dir / f"scene_{sn}.mp3").resolve()
+            if seg_paths and concat_audio_segments(seg_paths, str(mp3_out)):
+                output_file = mp3_out
+                audio_info = {
+                    "provider": "elevenlabs" if clean_el else "edge_tts",
+                    "duration_seconds": probe_media_duration(mp3_out),
+                }
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if output_file is None or audio_info is None:
+        single_line = dialogue_lines[0] if len(dialogue_lines) == 1 and dialogue_lines[0].get("speaker") else None
+        text = str(single_line["line"]).strip() if single_line else narration
+        voice = resolve_voice_for_speaker(single_line["speaker"], characters) if single_line else voice_preset
+        if clean_el:
+            output_file = (audio_dir / f"scene_{sn}.mp3").resolve()
+            audio_info = ElevenLabsAudioProvider(api_key=clean_el).generate_narration(
+                text, str(output_file), voice_preset=voice
+            )
+        else:
+            mp3_out = (audio_dir / f"scene_{sn}.mp3").resolve()
+            try:
+                audio_info = EdgeTTSAudioProvider().generate_narration(
+                    text, str(mp3_out), voice_preset=voice
+                )
+                output_file = mp3_out
+            except Exception:
+                output_file = (audio_dir / f"scene_{sn}.wav").resolve()
+                audio_info = MockAudioProvider().generate_narration(
+                    text, str(output_file), voice_preset=voice
+                )
+
+    dur = audio_info.get("duration_seconds")
+    if dur is None:
+        dur = probe_media_duration(output_file)
+    _remove_superseded_files(audio_dir, f"scene_{sn}", output_file, (".mp3", ".wav"))
+    rel = output_file.relative_to(REPO_ROOT).as_posix()
+    updated = update_scene_audio(project_id, sn, rel, audio_duration_seconds=dur)
+    return {"audio": audio_info, "scene": updated}
+
+
+def _worker_render_scene(
+    project_id: str,
+    scene: dict[str, Any],
+    runway_key: str | None = None,
+    on_process: Any = None,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    repo_root = REPO_ROOT.resolve()
+    sn = int(scene["scene_number"])
+    clips_dir = (project_dir / "clips").resolve()
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    out_file = (clips_dir / f"scene_{sn}.mp4").resolve()
+
+    scene_shots = list_shots(int(scene["id"])) if scene.get("id") is not None else []
+    if scene_shots:
+        resolved_shots: list[dict[str, Any]] = []
+        for s in scene_shots:
+            sc = dict(s)
+            for field in ("keyframe_path", "sfx_path"):
+                if sc.get(field):
+                    cand = (repo_root / str(sc[field])).resolve()
+                    sc[field] = str(cand) if repo_root in cand.parents else None
+            resolved_shots.append(sc)
+        render_res = render_shots_to_scene_clip(resolved_shots, str(out_file), on_process=on_process)
+    else:
+        raw_kf = scene.get("keyframe_path")
+        if not raw_kf:
+            return {"status": "missing_keyframe", "rendered": False, "message": f"Scene {sn} has no keyframe."}
+        kf_file = (repo_root / str(raw_kf)).resolve()
+        if repo_root not in kf_file.parents or not kf_file.is_file():
+            return {"status": "missing_keyframe", "rendered": False, "message": f"Scene {sn} keyframe missing."}
+        planned = float(scene.get("duration_seconds") or 5)
+        a_dur = None
+        if scene.get("audio_path"):
+            a_cand = (repo_root / str(scene["audio_path"])).resolve()
+            if repo_root in a_cand.parents and a_cand.is_file():
+                a_dur = probe_media_duration(a_cand)
+        eff = max(planned, (a_dur + 0.15) if a_dur else 0.0)
+        eff = max(1.0, min(60.0, eff))
+        if (runway_key or "").strip() and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+            render_res = RunwayVideoProvider(api_key=runway_key.strip()).generate_clip(  # type: ignore[union-attr]
+                str(kf_file),
+                scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
+                str(out_file),
+                duration=int(math.ceil(eff)),
+            )
+        else:
+            render_res = render_scene_clip(
+                str(kf_file),
+                str(out_file),
+                duration_seconds=eff,
+                on_process=on_process,
+            )
+
+    if render_res.get("rendered"):
+        rel = out_file.relative_to(REPO_ROOT).as_posix()
+        dur = render_res.get("duration_seconds") or probe_media_duration(out_file)
+        update_scene_clip(project_id, sn, rel, clip_duration_seconds=dur)
+        render_res["output_path"] = rel
+    return render_res
+
+
+def _worker_export_project(project_id: str, on_process: Any = None) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id) or {}
+    repo_root = REPO_ROOT.resolve()
+    resolved_scenes: list[dict[str, Any]] = []
+    for scene in list_scenes(project_id):
+        entry = dict(scene)
+        for field in ("clip_path", "audio_path"):
+            raw = entry.get(field)
+            if raw:
+                cand = (repo_root / str(raw)).resolve()
+                entry[field] = str(cand) if repo_root in cand.parents else None
+        resolved_scenes.append(entry)
+    music_file: str | None = None
+    if project.get("music_path"):
+        cand = (repo_root / str(project["music_path"])).resolve()
+        if repo_root in cand.parents and cand.is_file():
+            music_file = str(cand)
+    out_file = (project_dir / "exports" / "final.mp4").resolve()
+    res = assemble_final_video(
+        resolved_scenes,
+        str(out_file),
+        music_path=music_file,
+        music_volume=float(project.get("music_volume") or 0.15),
+        on_process=on_process,
+    )
+    if res.get("assembled"):
+        rel = out_file.relative_to(REPO_ROOT).as_posix()
+        update_project_final_video(project_id, rel)
+        res["output_path"] = rel
+    return res
+
+
+def _execute_background_job(
+    job: dict[str, Any],
+    keys: dict[str, str],
+    progress_cb: Any,
+    is_cancelled_cb: Any,
+    set_process_cb: Any,
+) -> dict[str, Any]:
+    project_id = str(job["project_id"])
+    job_type = str(job["job_type"])
+    payload = job.get("payload") or {}
+    scene_filter = payload.get("scene_numbers")
+    all_scenes = list_scenes(project_id)
+    target_scenes = (
+        [s for s in all_scenes if int(s["scene_number"]) in set(scene_filter)]
+        if isinstance(scene_filter, list) and scene_filter
+        else all_scenes
+    )
+
+    if job_type == "generate_keyframes_batch":
+        replace_svg = bool(payload.get("replace_svg", False))
+        todo = [
+            s
+            for s in target_scenes
+            if not s.get("keyframe_path")
+            or (replace_svg and str(s.get("keyframe_path")).lower().endswith(".svg"))
+        ]
+        total = max(1, len(todo))
+        done = 0
+        for scene in todo:
+            if is_cancelled_cb():
+                return {"generated": done, "cancelled": True}
+            progress_cb(done, total, f"Generating keyframe for Scene {scene['scene_number']}")
+            _worker_generate_keyframe(project_id, scene)
+            done += 1
+            progress_cb(done, total, f"Generated keyframe for Scene {scene['scene_number']}")
+        return {"generated": done}
+
+    if job_type == "generate_audio_batch":
+        todo = [s for s in target_scenes if not s.get("audio_path")]
+        total = max(1, len(todo))
+        done = 0
+        for scene in todo:
+            if is_cancelled_cb():
+                return {"generated": done, "cancelled": True}
+            progress_cb(done, total, f"Generating audio for Scene {scene['scene_number']}")
+            _worker_generate_audio(project_id, scene, elevenlabs_key=keys.get("elevenlabs"))
+            done += 1
+            progress_cb(done, total, f"Generated audio for Scene {scene['scene_number']}")
+        return {"generated": done}
+
+    if job_type == "render_scene":
+        sn = payload.get("scene_number")
+        scene = get_scene(project_id, int(sn)) if sn is not None else None
+        if scene is None:
+            raise ValueError(f"Scene {sn} not found.")
+        progress_cb(0, 1, f"Rendering Scene {scene['scene_number']}")
+        res = _worker_render_scene(
+            project_id,
+            scene,
+            runway_key=keys.get("runway"),
+            on_process=set_process_cb,
+        )
+        if not res.get("rendered"):
+            raise RuntimeError(str(res.get("message") or "Render failed."))
+        progress_cb(1, 1, f"Rendered Scene {scene['scene_number']}")
+        return res
+
+    if job_type == "render_scenes_batch":
+        todo = list(target_scenes)
+        total = max(1, len(todo))
+        rendered = 0
+        errors: list[str] = []
+        for idx, scene in enumerate(todo):
+            if is_cancelled_cb():
+                return {"rendered": rendered, "errors": errors, "cancelled": True}
+            progress_cb(idx, total, f"Rendering Scene {scene['scene_number']}")
+            res = _worker_render_scene(
+                project_id,
+                scene,
+                runway_key=keys.get("runway"),
+                on_process=set_process_cb,
+            )
+            if res.get("rendered"):
+                rendered += 1
+            else:
+                errors.append(f"Scene {scene['scene_number']}: {res.get('message')}")
+            progress_cb(idx + 1, total, f"Processed Scene {scene['scene_number']}")
+        if errors and rendered == 0:
+            raise RuntimeError("; ".join(errors[:3]))
+        return {"rendered": rendered, "errors": errors}
+
+    if job_type == "export_video":
+        progress_cb(0, 1, "Exporting final episode video")
+        res = _worker_export_project(project_id, on_process=set_process_cb)
+        if not res.get("assembled"):
+            raise RuntimeError(str(res.get("message") or "Export failed."))
+        progress_cb(1, 1, "Export completed")
+        return res
+
+    if job_type == "render_episode":
+        total_steps = max(1, len(all_scenes) * 3 + 1)
+        step = 0
+        for scene in all_scenes:
+            if is_cancelled_cb():
+                return {"cancelled": True, "step": step}
+            sn = int(scene["scene_number"])
+            if not scene.get("keyframe_path") or str(scene.get("keyframe_path")).lower().endswith(".svg"):
+                progress_cb(step, total_steps, f"Keyframe for Scene {sn}")
+                _worker_generate_keyframe(project_id, scene)
+            step += 1
+        for scene in list_scenes(project_id):
+            if is_cancelled_cb():
+                return {"cancelled": True, "step": step}
+            sn = int(scene["scene_number"])
+            if not scene.get("audio_path"):
+                progress_cb(step, total_steps, f"Audio for Scene {sn}")
+                _worker_generate_audio(project_id, scene, elevenlabs_key=keys.get("elevenlabs"))
+            step += 1
+        for scene in list_scenes(project_id):
+            if is_cancelled_cb():
+                return {"cancelled": True, "step": step}
+            sn = int(scene["scene_number"])
+            if not scene.get("clip_path") or scene.get("clip_stale"):
+                progress_cb(step, total_steps, f"Rendering Scene {sn}")
+                r = _worker_render_scene(
+                    project_id,
+                    scene,
+                    runway_key=keys.get("runway"),
+                    on_process=set_process_cb,
+                )
+                if not r.get("rendered"):
+                    raise RuntimeError(f"Scene {sn} render failed: {r.get('message')}")
+            step += 1
+        if is_cancelled_cb():
+            return {"cancelled": True, "step": step}
+        progress_cb(step, total_steps, "Assembling final episode MP4")
+        export_res = _worker_export_project(project_id, on_process=set_process_cb)
+        if not export_res.get("assembled"):
+            raise RuntimeError(str(export_res.get("message") or "Episode export failed."))
+        progress_cb(total_steps, total_steps, "Episode build completed")
+        return export_res
+
+    raise ValueError(f"Unhandled job_type: {job_type}")
+
+
+@app.post("/projects/{project_id}/jobs", status_code=202)
+async def enqueue_project_job(
+    project_id: str,
+    payload: JobCreateRequest,
+    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+    x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
+) -> Any:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if payload.job_type not in SUPPORTED_JOB_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported job_type. Allowed: {', '.join(SUPPORTED_JOB_TYPES)}.",
+        )
+
+    target_key = ""
+    if payload.job_type == "render_scene":
+        if payload.scene_number is None or payload.scene_number < 1:
+            raise HTTPException(status_code=400, detail="scene_number >= 1 required for render_scene.")
+        target_key = f"scene_{payload.scene_number}"
+    elif payload.scene_numbers:
+        target_key = "scenes_" + "_".join(str(n) for n in sorted(set(payload.scene_numbers)))
+
+    job_payload = {
+        "scene_number": payload.scene_number,
+        "scene_numbers": payload.scene_numbers,
+        "replace_svg": payload.replace_svg,
+    }
+    ephemeral_keys: dict[str, str] = {}
+    if (x_elevenlabs_key or "").strip():
+        ephemeral_keys["elevenlabs"] = x_elevenlabs_key.strip()  # type: ignore[union-attr]
+    if (x_runway_key or "").strip():
+        ephemeral_keys["runway"] = x_runway_key.strip()  # type: ignore[union-attr]
+
+    try:
+        job = job_manager.enqueue(
+            project_id=project_id,
+            job_type=payload.job_type,
+            target_key=target_key,
+            payload=job_payload,
+            ephemeral_keys=ephemeral_keys,
+        )
+    except DuplicateJobError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "existing_job": exc.existing_job},
+        )
+    return job
+
+
+@app.get("/projects/{project_id}/jobs")
+async def get_project_jobs(project_id: str, status: str | None = None) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_jobs(project_id, status=status)
+
+
+@app.get("/jobs/{job_id}")
+async def get_single_job(job_id: str) -> dict[str, Any]:
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return job
+
+
+@app.post("/jobs/{job_id}/cancel")
+async def cancel_single_job(job_id: str) -> dict[str, Any]:
+    job = job_manager.cancel(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return job
+
+
+@app.post("/jobs/{job_id}/retry")
+async def retry_single_job(
+    job_id: str,
+    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+    x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
+) -> Any:
+    ephemeral_keys: dict[str, str] = {}
+    if (x_elevenlabs_key or "").strip():
+        ephemeral_keys["elevenlabs"] = x_elevenlabs_key.strip()  # type: ignore[union-attr]
+    if (x_runway_key or "").strip():
+        ephemeral_keys["runway"] = x_runway_key.strip()  # type: ignore[union-attr]
+    try:
+        job = job_manager.retry(job_id, ephemeral_keys=ephemeral_keys)
+    except DuplicateJobError as exc:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": str(exc), "existing_job": exc.existing_job},
+        )
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+    return job
+
+
+# --- Task B6: Readiness Checklist & Zero-Dependency Local Preview ---
+
+
+@app.get("/projects/{project_id}/readiness")
+async def get_project_readiness(project_id: str) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    return _compute_project_readiness(project_id)
+
+
+@app.post("/projects/{project_id}/preview/open")
+async def open_project_preview(
+    project_id: str,
+    payload: PreviewOpenRequest,
+) -> dict[str, Any]:
+    target = _validate_preview_path(project_id, payload.relative_path)
+    if hasattr(os, "startfile"):
+        try:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Failed to open preview in default Windows player: {exc}",
+            ) from exc
+        return {
+            "opened": True,
+            "path": target.relative_to(REPO_ROOT).as_posix(),
+            "message": f"Opened {target.name} in default Windows player.",
+        }
+    return {
+        "opened": False,
+        "path": target.relative_to(REPO_ROOT).as_posix(),
+        "message": "os.startfile is unavailable on this platform.",
+    }

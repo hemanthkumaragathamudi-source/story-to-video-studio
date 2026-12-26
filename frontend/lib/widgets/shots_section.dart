@@ -1,0 +1,448 @@
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/material.dart';
+
+import '../api_client.dart';
+import '../models.dart';
+
+class ShotsSection extends StatefulWidget {
+  const ShotsSection({
+    super.key,
+    required this.api,
+    required this.projectId,
+    required this.sceneNumber,
+    required this.surfaceColor,
+    required this.subtleColor,
+    required this.borderColor,
+    required this.inkColor,
+    required this.secondaryColor,
+    required this.mutedColor,
+    required this.onChanged,
+  });
+
+  final StudioApiClient api;
+  final String projectId;
+  final int sceneNumber;
+  final Color surfaceColor;
+  final Color subtleColor;
+  final Color borderColor;
+  final Color inkColor;
+  final Color secondaryColor;
+  final Color mutedColor;
+  final VoidCallback onChanged;
+
+  @override
+  State<ShotsSection> createState() => _ShotsSectionState();
+}
+
+class _ShotsSectionState extends State<ShotsSection> {
+  bool _expanded = false;
+  bool _loading = false;
+  String? _error;
+  List<Shot> _shots = <Shot>[];
+  final Set<int> _busyIds = <int>{};
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final list = await widget.api.listShots(
+        projectId: widget.projectId,
+        sceneNumber: widget.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _shots = list;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _error = e.toString();
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _addShotDialog() async {
+    final descCtrl = TextEditingController();
+    final dialogueCtrl = TextEditingController();
+    final durCtrl = TextEditingController(text: '3.0');
+    String movement = 'zoom_in';
+    String transition = 'cut';
+    String angle = 'medium shot';
+
+    final created = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: widget.surfaceColor,
+          title: Text('Add Shot to Scene ${widget.sceneNumber}'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: <Widget>[
+                  TextField(
+                    controller: descCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Shot description',
+                    ),
+                    maxLines: 2,
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: dialogueCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Dialogue (optional)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: durCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Duration (seconds)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: movement,
+                    decoration: const InputDecoration(
+                      labelText: 'Camera movement',
+                    ),
+                    items: kCameraMovements
+                        .map(
+                          (m) => DropdownMenuItem<String>(
+                            value: m,
+                            child: Text(m),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setDialog(() => movement = v);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: transition,
+                    decoration: const InputDecoration(labelText: 'Transition'),
+                    items: kShotTransitions
+                        .map(
+                          (t) => DropdownMenuItem<String>(
+                            value: t,
+                            child: Text(t),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setDialog(() => transition = v);
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Add Shot'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (created == true && mounted) {
+      try {
+        await widget.api.createShot(
+          projectId: widget.projectId,
+          sceneNumber: widget.sceneNumber,
+          description: descCtrl.text.trim(),
+          dialogueText: dialogueCtrl.text.trim().isEmpty
+              ? null
+              : dialogueCtrl.text.trim(),
+          cameraAngle: angle,
+          cameraMovement: movement,
+          durationSeconds: double.tryParse(durCtrl.text.trim()) ?? 3.0,
+          transition: transition,
+        );
+        await _load();
+        widget.onChanged();
+      } catch (e) {
+        if (mounted) {
+          setState(() => _error = e.toString());
+        }
+      }
+    }
+    descCtrl.dispose();
+    dialogueCtrl.dispose();
+    durCtrl.dispose();
+  }
+
+  Future<void> _runShotAction(int shotId, Future<void> Function() action) async {
+    setState(() {
+      _busyIds.add(shotId);
+      _error = null;
+    });
+    try {
+      await action();
+      await _load();
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = e.toString());
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _busyIds.remove(shotId));
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.only(top: 10),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: widget.surfaceColor,
+        border: Border.all(color: widget.borderColor),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          InkWell(
+            onTap: () {
+              setState(() => _expanded = !_expanded);
+              if (_expanded && _shots.isEmpty && !_loading) {
+                _load();
+              }
+            },
+            child: Row(
+              children: <Widget>[
+                Icon(
+                  _expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 16,
+                  color: widget.secondaryColor,
+                ),
+                const SizedBox(width: 6),
+                Text(
+                  'SHOTS${_shots.isNotEmpty ? ' (${_shots.length})' : ''}',
+                  style: TextStyle(
+                    fontSize: 10,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.0,
+                    color: widget.secondaryColor,
+                  ),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: () {
+                    if (!_expanded) {
+                      setState(() => _expanded = true);
+                    }
+                    _addShotDialog();
+                  },
+                  icon: const Icon(Icons.add, size: 14),
+                  label: const Text('Add Shot'),
+                ),
+              ],
+            ),
+          ),
+          if (_expanded) ...<Widget>[
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.all(8),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  _error!,
+                  style: TextStyle(fontSize: 11, color: widget.inkColor),
+                ),
+              ),
+            if (!_loading && _shots.isEmpty)
+              Text(
+                'No shots yet. Rendering uses the scene keyframe directly until shots are added.',
+                style: TextStyle(fontSize: 11, color: widget.mutedColor),
+              ),
+            for (final shot in _shots) ...<Widget>[
+              Container(
+                margin: const EdgeInsets.only(top: 6),
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: widget.subtleColor,
+                  border: Border.all(color: widget.borderColor),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        Text(
+                          'Shot ${shot.shotNumber}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            fontFamily: 'monospace',
+                            color: widget.inkColor,
+                          ),
+                        ),
+                        Text(
+                          '${shot.cameraMovement} · ${shot.transition} · ${shot.durationSeconds.toStringAsFixed(1)}s',
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontFamily: 'monospace',
+                            color: widget.mutedColor,
+                          ),
+                        ),
+                        if (shot.sfxFilename != null)
+                          Text(
+                            'SFX: ${shot.sfxFilename}',
+                            style: TextStyle(
+                              fontSize: 10,
+                              color: widget.secondaryColor,
+                            ),
+                          ),
+                      ],
+                    ),
+                    if (shot.description.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 4),
+                      Text(
+                        shot.description,
+                        style: TextStyle(fontSize: 12, color: widget.inkColor),
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        OutlinedButton(
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(
+                                    shot.id,
+                                    () => widget.api.generateShotKeyframe(
+                                      projectId: widget.projectId,
+                                      shotId: shot.id,
+                                    ),
+                                  ),
+                          child: const Text('Mock PNG'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(shot.id, () async {
+                                    final picked = await FilePicker.pickFile(
+                                      type: FileType.custom,
+                                      allowedExtensions: const <String>[
+                                        'png',
+                                        'jpg',
+                                        'jpeg',
+                                      ],
+                                    );
+                                    final p = picked?.path;
+                                    if (p != null && p.isNotEmpty) {
+                                      await widget.api.uploadShotKeyframe(
+                                        projectId: widget.projectId,
+                                        shotId: shot.id,
+                                        filePath: p,
+                                      );
+                                    }
+                                  }),
+                          child: const Text('Upload Img'),
+                        ),
+                        OutlinedButton(
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(shot.id, () async {
+                                    final picked = await FilePicker.pickFile(
+                                      type: FileType.custom,
+                                      allowedExtensions: const <String>[
+                                        'mp3',
+                                        'wav',
+                                      ],
+                                    );
+                                    final p = picked?.path;
+                                    if (p != null && p.isNotEmpty) {
+                                      await widget.api.uploadShotSfx(
+                                        projectId: widget.projectId,
+                                        shotId: shot.id,
+                                        filePath: p,
+                                      );
+                                    }
+                                  }),
+                          child: const Text('Attach SFX'),
+                        ),
+                        OutlinedButton(
+                          onPressed: (_busyIds.contains(shot.id) ||
+                                  shot.keyframeFilename == null)
+                              ? null
+                              : () => _runShotAction(
+                                    shot.id,
+                                    () => widget.api.renderShot(
+                                      projectId: widget.projectId,
+                                      shotId: shot.id,
+                                    ),
+                                  ),
+                          child: const Text('Render'),
+                        ),
+                        if (shot.clipPath != null)
+                          OutlinedButton.icon(
+                            onPressed: () => widget.api.openPreview(
+                              projectId: widget.projectId,
+                              relativePath: shot.clipPath!,
+                            ),
+                            icon: const Icon(Icons.play_arrow, size: 14),
+                            label: const Text('Preview'),
+                          ),
+                        IconButton(
+                          tooltip: 'Delete shot',
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(
+                                    shot.id,
+                                    () => widget.api.deleteShot(
+                                      projectId: widget.projectId,
+                                      shotId: shot.id,
+                                    ),
+                                  ),
+                          icon: const Icon(Icons.delete_outline, size: 16),
+                          color: widget.secondaryColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}

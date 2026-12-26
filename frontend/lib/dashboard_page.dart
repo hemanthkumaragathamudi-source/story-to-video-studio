@@ -10,6 +10,10 @@ import 'api_client.dart';
 import 'models.dart';
 import 'services/api_key_storage.dart';
 import 'settings_page.dart';
+import 'widgets/jobs_panel.dart';
+import 'widgets/readiness_card.dart';
+import 'widgets/shots_section.dart';
+import 'widgets/workflow_strip.dart';
 
 class _Palette {
   static bool _isDark = true;
@@ -116,6 +120,10 @@ class _DashboardPageState extends State<DashboardPage> {
   final Map<String, String> _exportErrors = <String, String>{};
   final Map<String, int> _exportVersions = <String, int>{};
 
+  Timer? _jobsPollTimer;
+  List<StudioJob> _projectJobs = <StudioJob>[];
+  ProjectReadiness? _readiness;
+
   bool? _ffmpegAvailable;
 
   HealthStatus? _health;
@@ -142,6 +150,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   @override
   void dispose() {
+    _jobsPollTimer?.cancel();
     _titleController.dispose();
     _storyFilenameController.dispose();
     _charNameController.dispose();
@@ -680,18 +689,481 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _selectProject(StudioProject project) async {
+    _jobsPollTimer?.cancel();
     setState(() {
       _selectedProjectId = project.id;
       _lastUploadResult = null;
       _uploadError = null;
       _scenesError = null;
       _charactersError = null;
+      _projectJobs = <StudioJob>[];
+      _readiness = null;
       _storyFilenameController.text = project.latestStoryFilename ?? '';
     });
     await Future.wait<void>(<Future<void>>[
       _fetchProjectScenes(project.id),
       _fetchProjectCharacters(project.id),
+      _fetchProjectJobs(project.id),
+      _fetchReadiness(project.id),
+      _fetchPersistedUploads(project),
     ]);
+  }
+
+  Future<void> _fetchPersistedUploads(StudioProject project) async {
+    try {
+      final uploads = await _api.listUploads(project.id);
+      if (!mounted || _selectedProjectId != project.id) {
+        return;
+      }
+      setState(() {
+        project.uploads
+          ..clear()
+          ..addAll(uploads);
+        if (_storyFilenameController.text.trim().isEmpty &&
+            project.latestStoryFilename != null) {
+          _storyFilenameController.text = project.latestStoryFilename!;
+        }
+      });
+    } catch (_) {
+      // Non-fatal; keep existing in-memory upload history.
+    }
+  }
+
+  void _syncJobsPolling(String projectId) {
+    final hasActive = _projectJobs.any((j) => j.isActive);
+    if (hasActive && _jobsPollTimer == null) {
+      _jobsPollTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) {
+          if (!mounted || _selectedProjectId != projectId) {
+            _jobsPollTimer?.cancel();
+            _jobsPollTimer = null;
+            return;
+          }
+          _fetchProjectJobs(projectId, fromPoll: true);
+        },
+      );
+    } else if (!hasActive && _jobsPollTimer != null) {
+      _jobsPollTimer?.cancel();
+      _jobsPollTimer = null;
+    }
+  }
+
+  Future<void> _fetchProjectJobs(
+    String projectId, {
+    bool fromPoll = false,
+  }) async {
+    try {
+      final hadActive = _projectJobs.any((j) => j.isActive);
+      final jobs = await _api.listJobs(projectId);
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _projectJobs = jobs;
+      });
+      _syncJobsPolling(projectId);
+      final nowHasActive = jobs.any((j) => j.isActive);
+      if (fromPoll && hadActive && !nowHasActive) {
+        await Future.wait<void>(<Future<void>>[
+          _fetchProjectScenes(projectId),
+          _loadProjects(),
+          _fetchReadiness(projectId),
+        ]);
+      }
+    } catch (_) {
+      _jobsPollTimer?.cancel();
+      _jobsPollTimer = null;
+    }
+  }
+
+  Future<void> _fetchReadiness(String projectId) async {
+    try {
+      final data = await _api.getReadiness(projectId);
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _readiness = data;
+      });
+    } catch (_) {
+      // Non-fatal.
+    }
+  }
+
+  Future<void> _enqueueBatchJob(StudioProject project, String jobType) async {
+    setState(() {
+      _scenesError = null;
+    });
+    try {
+      await _api.enqueueJob(
+        projectId: project.id,
+        jobType: jobType,
+        replaceSvg: jobType == 'generate_keyframes_batch',
+        elevenLabsKey: _apiKeys[ApiKeyProvider.elevenLabs],
+        runwayKey: _apiKeys[ApiKeyProvider.runway],
+      );
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _scenesError = e.message;
+        });
+      }
+    }
+  }
+
+  Future<void> _cancelJob(String jobId) async {
+    final project = _selectedProject;
+    if (project == null) {
+      return;
+    }
+    try {
+      await _api.cancelJob(jobId);
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _retryJob(String jobId) async {
+    final project = _selectedProject;
+    if (project == null) {
+      return;
+    }
+    try {
+      await _api.retryJob(
+        jobId,
+        elevenLabsKey: _apiKeys[ApiKeyProvider.elevenLabs],
+        runwayKey: _apiKeys[ApiKeyProvider.runway],
+      );
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _openLocalPreview(
+    StudioProject project,
+    String relativePath,
+  ) async {
+    try {
+      await _api.openPreview(
+        projectId: project.id,
+        relativePath: relativePath,
+      );
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _uploadProjectMusic(StudioProject project) async {
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select background music (.mp3, .wav)',
+        type: FileType.custom,
+        allowedExtensions: const <String>['mp3', 'wav'],
+      );
+      final filePath = picked?.path;
+      if (filePath == null || filePath.isEmpty || !mounted) {
+        return;
+      }
+      final updated = await _api.uploadProjectMusic(
+        projectId: project.id,
+        filePath: filePath,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.musicPath = updated.musicPath;
+        project.musicVolume = updated.musicVolume;
+        project.exportStale = updated.exportStale;
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _exportErrors[project.id] = e.message);
+      }
+    }
+  }
+
+  Future<void> _removeProjectMusic(StudioProject project) async {
+    try {
+      final updated = await _api.removeProjectMusic(project.id);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.musicPath = updated.musicPath;
+        project.exportStale = updated.exportStale;
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _exportErrors[project.id] = e.message);
+      }
+    }
+  }
+
+  Future<void> _openAddOrEditSceneDialog(
+    StudioProject project, {
+    Scene? existing,
+  }) async {
+    final titleCtrl = TextEditingController(text: existing?.title ?? '');
+    final narrationCtrl = TextEditingController(text: existing?.narration ?? '');
+    final promptCtrl = TextEditingController(text: existing?.visualPrompt ?? '');
+    final angleCtrl = TextEditingController(
+      text: existing?.cameraAngle ?? 'medium shot',
+    );
+    final durCtrl = TextEditingController(
+      text: (existing?.durationSeconds ?? 5).toString(),
+    );
+    final selectedCharIds = <int>{
+      ...(existing?.characterIds ?? const <int>[]),
+    };
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: _Palette.surface,
+          title: Text(
+            existing == null
+                ? 'Add Scene'
+                : 'Edit Scene ${existing.sceneNumber}',
+          ),
+          content: SizedBox(
+            width: 500,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: 'Scene title'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: narrationCtrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: 'Narration / Dialogue (Speaker: line)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: promptCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(labelText: 'Visual prompt'),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: angleCtrl,
+                          decoration:
+                              const InputDecoration(labelText: 'Camera angle'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 120,
+                        child: TextField(
+                          controller: durCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration:
+                              const InputDecoration(labelText: 'Duration (s)'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (project.characters.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Assigned Characters (empty = all)',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: project.characters.map((c) {
+                        final selected = selectedCharIds.contains(c.id);
+                        return FilterChip(
+                          label: Text(c.name),
+                          selected: selected,
+                          onSelected: (v) {
+                            setDialog(() {
+                              if (v) {
+                                selectedCharIds.add(c.id);
+                              } else {
+                                selectedCharIds.remove(c.id);
+                              }
+                            });
+                          },
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(existing == null ? 'Add Scene' : 'Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      final title = titleCtrl.text.trim();
+      final dur = (int.tryParse(durCtrl.text.trim()) ?? 5).clamp(1, 60);
+      if (title.isEmpty) {
+        setState(() => _scenesError = 'Scene title must not be empty.');
+      } else {
+        try {
+          if (existing == null) {
+            final created = await _api.createScene(
+              projectId: project.id,
+              title: title,
+              narration: narrationCtrl.text.trim(),
+              visualPrompt: promptCtrl.text.trim(),
+              cameraAngle: angleCtrl.text.trim().isEmpty
+                  ? 'medium shot'
+                  : angleCtrl.text.trim(),
+              durationSeconds: dur,
+              characterIds: selectedCharIds.isEmpty
+                  ? null
+                  : selectedCharIds.toList(),
+            );
+            setState(() {
+              project.scenes.add(created);
+              if (project.finalVideoPath != null) {
+                project.exportStale = true;
+              }
+            });
+          } else {
+            final updated = await _api.updateScene(
+              projectId: project.id,
+              sceneNumber: existing.sceneNumber,
+              updates: <String, dynamic>{
+                'title': title,
+                'narration': narrationCtrl.text.trim(),
+                'visual_prompt': promptCtrl.text.trim(),
+                'camera_angle': angleCtrl.text.trim().isEmpty
+                    ? 'medium shot'
+                    : angleCtrl.text.trim(),
+                'duration_seconds': dur,
+                'character_ids': selectedCharIds.isEmpty
+                    ? null
+                    : selectedCharIds.toList(),
+              },
+            );
+            final idx = project.scenes
+                .indexWhere((s) => s.sceneNumber == updated.sceneNumber);
+            if (idx >= 0) {
+              setState(() {
+                project.scenes[idx] = updated;
+                if (project.finalVideoPath != null) {
+                  project.exportStale = true;
+                }
+              });
+            }
+          }
+          await _fetchReadiness(project.id);
+        } on ApiException catch (e) {
+          if (mounted) {
+            setState(() => _scenesError = e.message);
+          }
+        }
+      }
+    }
+
+    titleCtrl.dispose();
+    narrationCtrl.dispose();
+    promptCtrl.dispose();
+    angleCtrl.dispose();
+    durCtrl.dispose();
+  }
+
+  Future<void> _duplicateScene(StudioProject project, Scene scene) async {
+    try {
+      final copy = await _api.duplicateScene(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.scenes.add(copy);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _moveScene(
+    StudioProject project,
+    int index,
+    int delta,
+  ) async {
+    final targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= project.scenes.length) {
+      return;
+    }
+    final order = project.scenes.map((s) => s.sceneNumber).toList();
+    final moved = order.removeAt(index);
+    order.insert(targetIndex, moved);
+    try {
+      final updated = await _api.reorderScenes(
+        projectId: project.id,
+        sceneNumbers: order,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.scenes
+          ..clear()
+          ..addAll(updated);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
   }
 
   Future<void> _fetchProjectCharacters(String projectId) async {
@@ -2454,14 +2926,35 @@ class _DashboardPageState extends State<DashboardPage> {
           _buildEmptyWorkspace()
         else ...<Widget>[
           _buildProjectHeaderCard(project),
+          const SizedBox(height: 16),
+          WorkflowStrip(
+            project: project,
+            surfaceColor: _Palette.surface,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            mutedColor: _Palette.inkMuted,
+          ),
           const SizedBox(height: 20),
           _buildUploadCard(project),
           const SizedBox(height: 20),
           _buildCharacterSheetCard(project),
           const SizedBox(height: 20),
-          _buildExportCard(project),
-          const SizedBox(height: 20),
           _buildStoryboardCard(project),
+          const SizedBox(height: 20),
+          JobsPanel(
+            jobs: _projectJobs,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onCancel: _cancelJob,
+            onRetry: _retryJob,
+            onRefresh: () => _fetchProjectJobs(project.id),
+          ),
+          const SizedBox(height: 20),
+          _buildExportCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
         ],
@@ -2555,6 +3048,40 @@ class _DashboardPageState extends State<DashboardPage> {
           Text(
             'Concatenates all rendered MP4 scene clips (with narration audio when present) into exports/final.mp4.',
             style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+          ),
+          const SizedBox(height: 12),
+          ReadinessCard(
+            readiness: _readiness,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onRefresh: () => _fetchReadiness(project.id),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              OutlinedButton.icon(
+                onPressed: () => _uploadProjectMusic(project),
+                icon: const Icon(Icons.music_note_outlined, size: 15),
+                label: Text(
+                  project.musicFilename == null
+                      ? 'Add Music'
+                      : 'Replace Music (${project.musicFilename})',
+                ),
+              ),
+              if (project.musicFilename != null)
+                OutlinedButton.icon(
+                  onPressed: () => _removeProjectMusic(project),
+                  icon: const Icon(Icons.close, size: 15),
+                  label: const Text('Remove Music'),
+                ),
+            ],
           ),
           if (isExporting) ...<Widget>[
             const SizedBox(height: 12),
@@ -2744,6 +3271,15 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Open export preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      project.finalVideoPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                    color: _Palette.ink,
                   ),
                   IconButton(
                     tooltip: 'Copy export URL',
@@ -3416,6 +3952,39 @@ class _DashboardPageState extends State<DashboardPage> {
                       : 'Analyze Manhwa Panel',
                 ),
               ),
+              OutlinedButton.icon(
+                onPressed: () => _openAddOrEditSceneDialog(project),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add Scene'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'generate_keyframes_batch'),
+                icon: const Icon(Icons.collections_outlined, size: 15),
+                label: const Text('Batch Keyframes'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'generate_audio_batch'),
+                icon: const Icon(Icons.spatial_audio_off_outlined, size: 15),
+                label: const Text('Batch Audio'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'render_scenes_batch'),
+                icon: const Icon(Icons.video_library_outlined, size: 15),
+                label: const Text('Render All'),
+              ),
+              FilledButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'render_episode'),
+                icon: const Icon(Icons.play_circle_outline, size: 16),
+                label: const Text('Build Full Episode'),
+              ),
             ],
           ),
           const SizedBox(height: 12),
@@ -3690,6 +4259,53 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ),
                   IconButton(
+                    tooltip: 'Move scene up',
+                    onPressed: () {
+                      final idx = project.scenes.indexOf(scene);
+                      if (idx > 0) {
+                        _moveScene(project, idx, -1);
+                      }
+                    },
+                    icon: const Icon(Icons.arrow_upward, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Move scene down',
+                    onPressed: () {
+                      final idx = project.scenes.indexOf(scene);
+                      if (idx >= 0 && idx < project.scenes.length - 1) {
+                        _moveScene(project, idx, 1);
+                      }
+                    },
+                    icon: const Icon(Icons.arrow_downward, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Edit Scene ${scene.sceneNumber}',
+                    onPressed: () =>
+                        _openAddOrEditSceneDialog(project, existing: scene),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Duplicate Scene ${scene.sceneNumber}',
+                    onPressed: () => _duplicateScene(project, scene),
+                    icon: const Icon(Icons.copy_all_outlined, size: 16),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
                     tooltip: 'Delete Scene ${scene.sceneNumber}',
                     onPressed: _deletingSceneKeys.contains(key)
                         ? null
@@ -3943,6 +4559,15 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ),
                   IconButton(
+                    tooltip: 'Open audio preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      scene.audioPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    color: _Palette.ink,
+                  ),
+                  IconButton(
                     tooltip: 'Copy audio URL',
                     onPressed: () {
                       Clipboard.setData(
@@ -4059,6 +4684,15 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Open clip preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      scene.clipPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    color: _Palette.ink,
                   ),
                   IconButton(
                     tooltip: 'Copy clip URL',
@@ -4281,6 +4915,21 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           ],
+          ShotsSection(
+            api: _api,
+            projectId: project.id,
+            sceneNumber: scene.sceneNumber,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onChanged: () {
+              _fetchProjectScenes(project.id);
+              _fetchReadiness(project.id);
+            },
+          ),
         ],
       ),
     );
