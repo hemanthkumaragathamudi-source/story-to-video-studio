@@ -2,6 +2,7 @@ import mimetypes
 import os
 import re
 import shutil
+import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,9 @@ from app.providers.audio_provider import (
     EdgeTTSAudioProvider,
     ElevenLabsAudioProvider,
     MockAudioProvider,
+    concat_audio_segments,
+    parse_dialogue_lines,
+    resolve_voice_for_speaker,
 )
 from app.providers.image_provider import MockImageProvider
 from app.providers.runway_provider import RunwayVideoProvider
@@ -640,46 +644,136 @@ async def generate_scene_audio(
     clean_elevenlabs_key = (x_elevenlabs_key or "").strip()
     narration_text = scene.get("narration") or scene.get("title") or f"Scene {scene_number}"
 
-    if clean_elevenlabs_key:
-        output_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
-        if audio_dir not in output_file.parents:
-            raise HTTPException(status_code=400, detail="Invalid audio output path.")
+    dialogue_lines = parse_dialogue_lines(narration_text)
+    speaker_lines = [entry for entry in dialogue_lines if entry.get("speaker")]
+    distinct_speakers = {str(entry["speaker"]).lower() for entry in speaker_lines}
+    use_multi_speaker = len(speaker_lines) >= 2 or len(distinct_speakers) >= 2
+
+    audio_info: dict[str, Any] | None = None
+    output_file: Path | None = None
+
+    if use_multi_speaker:
+        multi_tmp_dir = Path(tempfile.mkdtemp(prefix=".tts_lines_", dir=str(audio_dir)))
+        segment_paths: list[str] = []
+        providers_used: list[str] = []
+        speakers_used: list[str] = []
+        fallback_reasons: list[str] = []
         try:
-            provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
-            audio_info = provider.generate_narration(
-                text=narration_text,
-                output_path=str(output_file),
-                voice_preset=voice_preset,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
-    else:
-        mp3_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
-        if audio_dir not in mp3_file.parents:
-            raise HTTPException(status_code=400, detail="Invalid audio output path.")
-        try:
-            edge_provider = EdgeTTSAudioProvider()
-            audio_info = await edge_provider.generate_narration_async(
-                text=narration_text,
-                output_path=str(mp3_file),
-                voice_preset=voice_preset,
-            )
-            output_file = mp3_file
-        except Exception as exc:
-            fallback_reason = str(exc)
-            output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
+            for idx, entry in enumerate(dialogue_lines, start=1):
+                speaker = entry.get("speaker")
+                line_text = str(entry.get("line") or "").strip()
+                if not line_text:
+                    continue
+                speaker_label = str(speaker).strip() if speaker else "narrator"
+                if speaker_label not in speakers_used:
+                    speakers_used.append(speaker_label)
+                line_voice = resolve_voice_for_speaker(speaker, characters)
+
+                if clean_elevenlabs_key:
+                    seg_file = multi_tmp_dir / f"line_{idx:03d}.mp3"
+                    try:
+                        el_provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
+                        seg_info = el_provider.generate_narration(
+                            text=line_text,
+                            output_path=str(seg_file),
+                            voice_preset=line_voice,
+                        )
+                        segment_paths.append(str(seg_file))
+                        providers_used.append(str(seg_info.get("provider") or "elevenlabs"))
+                    except ValueError as exc:
+                        raise HTTPException(status_code=502, detail=str(exc)) from exc
+                else:
+                    seg_mp3 = multi_tmp_dir / f"line_{idx:03d}.mp3"
+                    try:
+                        edge_provider = EdgeTTSAudioProvider()
+                        seg_info = await edge_provider.generate_narration_async(
+                            text=line_text,
+                            output_path=str(seg_mp3),
+                            voice_preset=line_voice,
+                        )
+                        segment_paths.append(str(seg_mp3))
+                        providers_used.append(str(seg_info.get("provider") or "edge_tts"))
+                    except Exception as exc:
+                        fallback_reasons.append(str(exc))
+                        seg_wav = multi_tmp_dir / f"line_{idx:03d}.wav"
+                        mock_provider = MockAudioProvider()
+                        mock_provider.generate_narration(
+                            text=line_text,
+                            output_path=str(seg_wav),
+                            voice_preset=line_voice,
+                        )
+                        segment_paths.append(str(seg_wav))
+                        providers_used.append("mock")
+
+            mp3_output = (audio_dir / f"scene_{scene_number}.mp3").resolve()
+            if audio_dir not in mp3_output.parents:
+                raise HTTPException(status_code=400, detail="Invalid audio output path.")
+
+            if segment_paths and concat_audio_segments(segment_paths, str(mp3_output)):
+                output_file = mp3_output
+                unique_providers = list(dict.fromkeys(providers_used))
+                primary_provider = (
+                    unique_providers[0] if len(unique_providers) == 1 else "mixed"
+                )
+                audio_info = {
+                    "status": "generated",
+                    "provider": primary_provider,
+                    "output_path": str(output_file),
+                    "size_bytes": output_file.stat().st_size,
+                    "speakers_used": speakers_used,
+                    "lines_count": len(segment_paths),
+                    "message": (
+                        f"Generated multi-speaker audio ({len(segment_paths)} lines across "
+                        f"{len(speakers_used)} speaker(s)) via {primary_provider}."
+                    ),
+                }
+                if fallback_reasons:
+                    audio_info["fallback_reason"] = "; ".join(fallback_reasons[:2])
+        finally:
+            shutil.rmtree(multi_tmp_dir, ignore_errors=True)
+
+    # Single-block narration path (also acts as clean fallback if concat fails).
+    if audio_info is None or output_file is None:
+        if clean_elevenlabs_key:
+            output_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
             if audio_dir not in output_file.parents:
                 raise HTTPException(status_code=400, detail="Invalid audio output path.")
-            mock_provider = MockAudioProvider()
-            audio_info = mock_provider.generate_narration(
-                text=narration_text,
-                output_path=str(output_file),
-                voice_preset=voice_preset,
-            )
-            audio_info["fallback_reason"] = fallback_reason
-            audio_info["message"] = (
-                f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
-            )
+            try:
+                provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
+                audio_info = provider.generate_narration(
+                    text=narration_text,
+                    output_path=str(output_file),
+                    voice_preset=voice_preset,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=502, detail=str(exc)) from exc
+        else:
+            mp3_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
+            if audio_dir not in mp3_file.parents:
+                raise HTTPException(status_code=400, detail="Invalid audio output path.")
+            try:
+                edge_provider = EdgeTTSAudioProvider()
+                audio_info = await edge_provider.generate_narration_async(
+                    text=narration_text,
+                    output_path=str(mp3_file),
+                    voice_preset=voice_preset,
+                )
+                output_file = mp3_file
+            except Exception as exc:
+                fallback_reason = str(exc)
+                output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
+                if audio_dir not in output_file.parents:
+                    raise HTTPException(status_code=400, detail="Invalid audio output path.")
+                mock_provider = MockAudioProvider()
+                audio_info = mock_provider.generate_narration(
+                    text=narration_text,
+                    output_path=str(output_file),
+                    voice_preset=voice_preset,
+                )
+                audio_info["fallback_reason"] = fallback_reason
+                audio_info["message"] = (
+                    f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
+                )
 
     relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(

@@ -2,13 +2,21 @@ import asyncio
 import json
 import math
 import re
+import shutil
 import struct
+import subprocess
+import tempfile
 import urllib.error
 import urllib.request
 import wave
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
+
+DIALOGUE_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _'-]{0,28}):\s+(.+?)\s*$")
+INLINE_DIALOGUE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])\s+(?=[A-Z][A-Za-z0-9 _'-]{0,24}:\s+)"
+)
 
 DEFAULT_ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
 ELEVENLABS_MODEL_ID = "eleven_multilingual_v2"
@@ -290,3 +298,155 @@ class EdgeTTSAudioProvider(AudioProvider):
                 voice_preset=voice_preset,
             )
         )
+
+
+def parse_dialogue_lines(text: str) -> list[dict[str, str | None]]:
+    """Parse mixed narrator and 'Speaker: dialogue' lines into ordered segments."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return []
+
+    segments: list[dict[str, str | None]] = []
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        chunks = [c.strip() for c in INLINE_DIALOGUE_SPLIT_RE.split(line) if c.strip()]
+        for chunk in chunks:
+            match = DIALOGUE_LINE_RE.match(chunk)
+            if match:
+                speaker = match.group(1).strip()
+                spoken = match.group(2).strip()
+                if spoken:
+                    segments.append({"speaker": speaker, "line": spoken})
+            else:
+                segments.append({"speaker": None, "line": chunk})
+    return segments
+
+
+def resolve_voice_for_speaker(
+    speaker: str | None,
+    characters: list[dict[str, Any]],
+    default_voice: str = DEFAULT_EDGE_TTS_VOICE,
+) -> str:
+    """Resolve a character's voice_preset case-insensitively, with clean fallbacks."""
+    if speaker and speaker.strip():
+        target = speaker.strip().lower()
+        for char in characters:
+            char_name = str(char.get("name") or "").strip().lower()
+            preset = str(char.get("voice_preset") or "").strip()
+            if char_name == target and preset:
+                return preset
+        return default_voice
+
+    for char in characters:
+        preset = str(char.get("voice_preset") or "").strip()
+        if preset:
+            return preset
+    return default_voice
+
+
+def _escape_concat_path(path: Path) -> str:
+    return path.resolve().as_posix().replace("'", "'\\''")
+
+
+def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
+    """Normalize and concatenate .mp3/.wav line segments into a 48kHz stereo MP3.
+
+    Never uses shell=True and cleans up all temporary files afterward.
+    """
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        return False
+
+    valid_inputs = [
+        Path(p)
+        for p in segment_paths
+        if p and Path(p).is_file() and Path(p).stat().st_size > 0
+    ]
+    if not valid_inputs:
+        return False
+
+    target = Path(output_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".audio_concat_", dir=str(target.parent)))
+    normalized_segments: list[Path] = []
+
+    try:
+        for index, source in enumerate(valid_inputs, start=1):
+            norm_file = tmp_dir / f"seg_{index:04d}.mp3"
+            norm_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(source),
+                "-vn",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                str(norm_file),
+            ]
+            try:
+                res = subprocess.run(
+                    norm_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                return False
+
+            if res.returncode != 0 or not norm_file.is_file() or norm_file.stat().st_size == 0:
+                return False
+            normalized_segments.append(norm_file)
+
+        concat_list = tmp_dir / "concat.txt"
+        concat_list.write_text(
+            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in normalized_segments),
+            encoding="utf-8",
+        )
+
+        concat_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "128k",
+            str(target),
+        ]
+        try:
+            final_res = subprocess.run(
+                concat_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return False
+
+        if final_res.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+            return True
+
+        if target.exists() and target.stat().st_size == 0:
+            target.unlink()
+        return False
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
