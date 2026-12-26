@@ -837,6 +837,21 @@ async def generate_scene_audio(
     speaker_lines = [entry for entry in dialogue_lines if entry.get("speaker")]
     distinct_speakers = {str(entry["speaker"]).lower() for entry in speaker_lines}
     use_multi_speaker = len(speaker_lines) >= 2 or len(distinct_speakers) >= 2
+    single_dialogue_line = (
+        dialogue_lines[0]
+        if (len(dialogue_lines) == 1 and dialogue_lines[0].get("speaker"))
+        else None
+    )
+    single_track_text = (
+        str(single_dialogue_line["line"]).strip()
+        if single_dialogue_line is not None
+        else narration_text
+    )
+    single_track_voice = (
+        resolve_voice_for_speaker(single_dialogue_line["speaker"], characters)
+        if single_dialogue_line is not None
+        else voice_preset
+    )
 
     audio_info: dict[str, Any] | None = None
     output_file: Path | None = None
@@ -921,7 +936,8 @@ async def generate_scene_audio(
         finally:
             shutil.rmtree(multi_tmp_dir, ignore_errors=True)
 
-    # Single-block narration path (also acts as clean fallback if concat fails).
+    # Single-block narration path (also handles single-line "Speaker: line" directly
+    # using the matched character voice without calling FFmpeg concat).
     if audio_info is None or output_file is None:
         if clean_elevenlabs_key:
             output_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
@@ -930,9 +946,9 @@ async def generate_scene_audio(
             try:
                 provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
                 audio_info = provider.generate_narration(
-                    text=narration_text,
+                    text=single_track_text,
                     output_path=str(output_file),
-                    voice_preset=voice_preset,
+                    voice_preset=single_track_voice,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=502, detail=str(exc)) from exc
@@ -943,9 +959,9 @@ async def generate_scene_audio(
             try:
                 edge_provider = EdgeTTSAudioProvider()
                 audio_info = await edge_provider.generate_narration_async(
-                    text=narration_text,
+                    text=single_track_text,
                     output_path=str(mp3_file),
-                    voice_preset=voice_preset,
+                    voice_preset=single_track_voice,
                 )
                 output_file = mp3_file
             except Exception as exc:
@@ -955,14 +971,17 @@ async def generate_scene_audio(
                     raise HTTPException(status_code=400, detail="Invalid audio output path.")
                 mock_provider = MockAudioProvider()
                 audio_info = mock_provider.generate_narration(
-                    text=narration_text,
+                    text=single_track_text,
                     output_path=str(output_file),
-                    voice_preset=voice_preset,
+                    voice_preset=single_track_voice,
                 )
                 audio_info["fallback_reason"] = fallback_reason
                 audio_info["message"] = (
                     f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
                 )
+        if single_dialogue_line is not None and audio_info is not None:
+            audio_info["speakers_used"] = [str(single_dialogue_line["speaker"]).strip()]
+            audio_info["lines_count"] = 1
 
     relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(
@@ -1097,10 +1116,8 @@ async def analyze_project_panel(
             if entry.get("line")
         ]
         base_narration = str(analysis.get("narration") or "").strip()
-        if dialogue_lines and base_narration:
-            combined_narration = f"{base_narration} " + " ".join(dialogue_lines)
-        elif dialogue_lines:
-            combined_narration = " ".join(dialogue_lines)
+        if dialogue_lines:
+            combined_narration = "\n".join(dialogue_lines)
         else:
             combined_narration = base_narration or str(analysis.get("title") or f"Panel {next_scene_number}")
 
