@@ -1143,9 +1143,8 @@ class _DashboardPageState extends State<DashboardPage> {
                                             },
                                     ),
                             ),
-                            const SizedBox(width: 6),
-                            IconButton(
-                              tooltip: 'Preview voice',
+                            const SizedBox(width: 8),
+                            OutlinedButton.icon(
                               onPressed: (previewingInDialog || saving)
                                   ? null
                                   : () {
@@ -1170,17 +1169,31 @@ class _DashboardPageState extends State<DashboardPage> {
                                         },
                                       );
                                     },
+                              style: OutlinedButton.styleFrom(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 12,
+                                ),
+                                minimumSize: Size.zero,
+                                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                textStyle: const TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
                               icon: previewingInDialog
                                   ? SizedBox(
-                                      width: 16,
-                                      height: 16,
+                                      width: 14,
+                                      height: 14,
                                       child: CircularProgressIndicator(
                                         strokeWidth: 2,
                                         color: _Palette.ink,
                                       ),
                                     )
-                                  : const Icon(Icons.play_arrow_rounded, size: 20),
-                              color: _Palette.ink,
+                                  : const Icon(Icons.play_arrow_rounded, size: 17),
+                              label: Text(
+                                previewingInDialog ? 'Loading...' : 'Preview',
+                              ),
                             ),
                           ],
                         ),
@@ -2732,105 +2745,107 @@ class _DashboardPageState extends State<DashboardPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
+                TextField(
+                  controller: _charNameController,
+                  enabled: !_savingCharacter,
+                  decoration: const InputDecoration(
+                    labelText: 'Character name',
+                    hintText: 'e.g. Akira',
+                  ),
+                ),
+                const SizedBox(height: 10),
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
                   children: <Widget>[
                     Expanded(
-                      flex: 2,
-                      child: TextField(
-                        controller: _charNameController,
-                        enabled: !_savingCharacter,
-                        decoration: const InputDecoration(
-                          labelText: 'Character name',
-                          hintText: 'e.g. Akira',
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      flex: 3,
-                      child: Row(
-                        children: <Widget>[
-                          Expanded(
-                            child: _ttsVoices.isEmpty
-                                ? TextField(
-                                    controller: _charVoiceController,
-                                    enabled: !_savingCharacter,
-                                    decoration: const InputDecoration(
-                                      labelText: 'Voice preset (optional)',
-                                      hintText: 'e.g. en-US-AndrewNeural',
-                                    ),
-                                  )
-                                : DropdownButtonFormField<String>(
-                                    key: ValueKey<String>(
-                                      'tts-voice-${_ttsVoices.length}-${_selectedVoiceId ?? 'none'}',
-                                    ),
-                                    initialValue: _selectedVoiceId,
-                                    isExpanded: true,
-                                    dropdownColor: _Palette.surface,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: _Palette.ink,
-                                    ),
-                                    decoration: const InputDecoration(
-                                      labelText: 'Voice preset (optional)',
-                                    ),
-                                    hint: Text(
-                                      'Default (Andrew — Male, US)',
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color: _Palette.inkMuted,
+                      child: _ttsVoices.isEmpty
+                          ? TextField(
+                              controller: _charVoiceController,
+                              enabled: !_savingCharacter,
+                              decoration: const InputDecoration(
+                                labelText: 'Voice preset (optional)',
+                                hintText: 'e.g. en-US-AndrewNeural',
+                              ),
+                            )
+                          : DropdownButtonFormField<String>(
+                              key: ValueKey<String>(
+                                'tts-voice-${_ttsVoices.length}-${_selectedVoiceId ?? 'none'}',
+                              ),
+                              initialValue: _selectedVoiceId,
+                              isExpanded: true,
+                              dropdownColor: _Palette.surface,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _Palette.ink,
+                              ),
+                              decoration: const InputDecoration(
+                                labelText: 'Voice preset (optional)',
+                              ),
+                              hint: Text(
+                                'Default (Andrew — Male, US)',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: _Palette.inkMuted,
+                                ),
+                              ),
+                              items: _ttsVoices
+                                  .map(
+                                    (voice) => DropdownMenuItem<String>(
+                                      value: voice.id,
+                                      child: Text(
+                                        voice.label,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: _Palette.ink,
+                                        ),
                                       ),
                                     ),
-                                    items: _ttsVoices
-                                        .map(
-                                          (voice) => DropdownMenuItem<String>(
-                                            value: voice.id,
-                                            child: Text(
-                                              voice.label,
-                                              overflow: TextOverflow.ellipsis,
-                                              style: TextStyle(
-                                                fontSize: 12,
-                                                color: _Palette.ink,
-                                              ),
-                                            ),
-                                          ),
-                                        )
-                                        .toList(),
-                                    onChanged: _savingCharacter
-                                        ? null
-                                        : (value) {
-                                            setState(() {
-                                              _selectedVoiceId = value;
-                                            });
-                                          },
-                                  ),
-                          ),
-                          const SizedBox(width: 4),
-                          IconButton(
-                            tooltip: 'Preview voice',
-                            onPressed: _previewingVoice
-                                ? null
-                                : () {
-                                    final chosen = _ttsVoices.isNotEmpty
-                                        ? _selectedVoiceId
-                                        : _charVoiceController.text.trim();
-                                    _previewSelectedVoice(chosen);
-                                  },
-                            icon: _previewingVoice
-                                ? SizedBox(
-                                    width: 16,
-                                    height: 16,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: _Palette.ink,
-                                    ),
                                   )
-                                : const Icon(Icons.play_arrow_rounded, size: 20),
-                            color: _Palette.ink,
-                          ),
-                        ],
+                                  .toList(),
+                              onChanged: _savingCharacter
+                                  ? null
+                                  : (value) {
+                                      setState(() {
+                                        _selectedVoiceId = value;
+                                      });
+                                    },
+                            ),
+                    ),
+                    const SizedBox(width: 8),
+                    OutlinedButton.icon(
+                      onPressed: _previewingVoice
+                          ? null
+                          : () {
+                              final chosen = _ttsVoices.isNotEmpty
+                                  ? _selectedVoiceId
+                                  : _charVoiceController.text.trim();
+                              _previewSelectedVoice(chosen);
+                            },
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 12,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
+                      icon: _previewingVoice
+                          ? SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: _Palette.ink,
+                              ),
+                            )
+                          : const Icon(Icons.play_arrow_rounded, size: 17),
+                      label: Text(_previewingVoice ? 'Loading...' : 'Preview'),
                     ),
                   ],
                 ),
