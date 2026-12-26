@@ -245,6 +245,63 @@ def list_scenes(project_id: str) -> list[dict[str, Any]]:
     return [dict(row) for row in rows]
 
 
+def append_scene(
+    project_id: str,
+    scene: dict[str, Any],
+) -> dict[str, Any]:
+    """Insert a single scene without removing existing scenes for the project."""
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO scenes (
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path,
+                clip_path,
+                audio_path
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                int(scene["scene_number"]),
+                str(scene["title"]),
+                str(scene["narration"]),
+                str(scene["visual_prompt"]),
+                str(scene["camera_angle"]),
+                int(scene["duration_seconds"]),
+                scene.get("keyframe_path"),
+                scene.get("clip_path"),
+                scene.get("audio_path"),
+            ),
+        )
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path,
+                clip_path,
+                audio_path
+            FROM scenes
+            WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
 def get_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
     """Fetch a single scene by project_id and scene_number."""
     with get_connection() as conn:

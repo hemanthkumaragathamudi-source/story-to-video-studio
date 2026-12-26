@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field
 
 from app.models.database import (
     add_character,
+    append_scene,
     delete_character,
     get_project,
     get_scene,
@@ -37,6 +38,7 @@ from app.providers.audio_provider import (
 from app.providers.image_provider import MockImageProvider
 from app.providers.runway_provider import RunwayVideoProvider
 from app.services.scene_splitter import split_story_with_ai
+from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
     assemble_final_video,
     check_ffmpeg_available,
@@ -724,6 +726,121 @@ async def get_project_audio(project_id: str, filename: str) -> FileResponse:
         media_type = guessed or "application/octet-stream"
 
     return FileResponse(target_file, media_type=media_type)
+
+
+@app.post("/projects/{project_id}/panels/analyze")
+async def analyze_project_panel(
+    project_id: str,
+    file: UploadFile = File(...),
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        project = get_project(project_id)
+        if project is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Project '{project_id}' not found.",
+            )
+
+        clean_gemini_key = (x_gemini_key or "").strip()
+        if not clean_gemini_key:
+            raise HTTPException(
+                status_code=400,
+                detail="X-Gemini-Key header is required to analyze manhwa/comic panels.",
+            )
+
+        if not file.filename:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded panel must have a filename.",
+            )
+
+        safe_upload_name = Path(file.filename).name
+        ext = Path(safe_upload_name).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Only .png, .jpg, and .jpeg panel images are allowed.",
+            )
+
+        image_bytes = await file.read()
+        if not image_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded panel image is empty.",
+            )
+
+        mime_type = "image/png" if ext == ".png" else "image/jpeg"
+        existing_scenes = list_scenes(project_id)
+        next_scene_number = max(
+            (int(s.get("scene_number") or 0) for s in existing_scenes),
+            default=0,
+        ) + 1
+
+        characters = list_characters(project_id)
+        known_characters = [
+            f"{c['name']} ({c['description']})" if c.get("description") else str(c["name"])
+            for c in characters
+            if c.get("name")
+        ]
+
+        try:
+            analysis = analyze_manhwa_panel(
+                image_bytes=image_bytes,
+                mime_type=mime_type,
+                gemini_key=clean_gemini_key,
+                scene_number=next_scene_number,
+                known_characters=known_characters,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        keyframes_dir = (project_dir / "keyframes").resolve()
+        if project_dir not in keyframes_dir.parents:
+            raise HTTPException(status_code=400, detail="Invalid keyframes path.")
+        keyframes_dir.mkdir(parents=True, exist_ok=True)
+
+        output_file = (keyframes_dir / f"scene_{next_scene_number}{ext}").resolve()
+        if keyframes_dir not in output_file.parents:
+            raise HTTPException(status_code=400, detail="Invalid panel output path.")
+
+        output_file.write_bytes(image_bytes)
+        relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+
+        dialogue_lines = [
+            f"{entry['speaker']}: {entry['line']}"
+            for entry in analysis.get("dialogue", [])
+            if entry.get("line")
+        ]
+        base_narration = str(analysis.get("narration") or "").strip()
+        if dialogue_lines and base_narration:
+            combined_narration = f"{base_narration} " + " ".join(dialogue_lines)
+        elif dialogue_lines:
+            combined_narration = " ".join(dialogue_lines)
+        else:
+            combined_narration = base_narration or str(analysis.get("title") or f"Panel {next_scene_number}")
+
+        saved_scene = append_scene(
+            project_id,
+            {
+                "scene_number": next_scene_number,
+                "title": analysis["title"],
+                "narration": combined_narration,
+                "visual_prompt": analysis["visual_prompt"],
+                "camera_angle": analysis["camera_angle"],
+                "duration_seconds": analysis["duration_seconds"],
+                "keyframe_path": relative_keyframe_path,
+            },
+        )
+
+        return {
+            "analysis": analysis,
+            "scene": saved_scene,
+            "provider_used": "gemini_vision",
+        }
+    finally:
+        await file.close()
 
 
 @app.post("/projects/{project_id}/export")
