@@ -56,6 +56,11 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _charNameController = TextEditingController();
   final TextEditingController _charDescController = TextEditingController();
   final TextEditingController _charVoiceController = TextEditingController();
+  final TextEditingController _charBodyTypeController = TextEditingController();
+  final TextEditingController _charHeightController = TextEditingController();
+  final TextEditingController _charHairController = TextEditingController();
+  final TextEditingController _charOutfitController = TextEditingController();
+  final TextEditingController _charArtStyleController = TextEditingController();
 
   Map<ApiKeyProvider, String> _apiKeys = <ApiKeyProvider, String>{
     for (final provider in ApiKeyProvider.values) provider: '',
@@ -78,6 +83,8 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _loadingCharacters = false;
   bool _savingCharacter = false;
   final Set<int> _deletingCharacterIds = <int>{};
+  final Set<int> _uploadingCharacterRefIds = <int>{};
+  final Map<int, int> _characterRefVersions = <int, int>{};
   String? _charactersError;
   List<TtsVoice> _ttsVoices = <TtsVoice>[];
   String? _selectedVoiceId;
@@ -132,6 +139,11 @@ class _DashboardPageState extends State<DashboardPage> {
     _charNameController.dispose();
     _charDescController.dispose();
     _charVoiceController.dispose();
+    _charBodyTypeController.dispose();
+    _charHeightController.dispose();
+    _charHairController.dispose();
+    _charOutfitController.dispose();
+    _charArtStyleController.dispose();
     if (_ownsApiClient) {
       _api.dispose();
     }
@@ -536,6 +548,11 @@ class _DashboardPageState extends State<DashboardPage> {
         name: name,
         description: description,
         voicePreset: voicePreset.isEmpty ? null : voicePreset,
+        bodyType: _charBodyTypeController.text.trim(),
+        height: _charHeightController.text.trim(),
+        hair: _charHairController.text.trim(),
+        outfit: _charOutfitController.text.trim(),
+        artStyle: _charArtStyleController.text.trim(),
       );
       if (!mounted) {
         return;
@@ -548,6 +565,11 @@ class _DashboardPageState extends State<DashboardPage> {
         _charNameController.clear();
         _charDescController.clear();
         _charVoiceController.clear();
+        _charBodyTypeController.clear();
+        _charHeightController.clear();
+        _charHairController.clear();
+        _charOutfitController.clear();
+        _charArtStyleController.clear();
         _selectedVoiceId = null;
       });
     } on ApiException catch (e) {
@@ -608,6 +630,362 @@ class _DashboardPageState extends State<DashboardPage> {
         _deletingCharacterIds.remove(character.id);
         _charactersError = 'Unable to delete character: $e';
       });
+    }
+  }
+
+  Future<void> _uploadCharacterRef(
+    StudioProject project,
+    Character character,
+  ) async {
+    if (_uploadingCharacterRefIds.contains(character.id)) {
+      return;
+    }
+
+    setState(() {
+      _charactersError = null;
+    });
+
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select reference image for ${character.name}',
+        type: FileType.custom,
+        allowedExtensions: const <String>['png', 'jpg', 'jpeg'],
+      );
+      if (picked == null || !mounted) {
+        return;
+      }
+
+      final filePath = picked.path;
+      if (filePath == null || filePath.isEmpty) {
+        setState(() {
+          _charactersError = 'Selected image does not have a local disk path.';
+        });
+        return;
+      }
+
+      final ext = (picked.extension ?? '').toLowerCase();
+      if (!const <String>['png', 'jpg', 'jpeg'].contains(ext)) {
+        setState(() {
+          _charactersError =
+              'Unsupported reference type ".$ext". Allowed: .png, .jpg, .jpeg.';
+        });
+        return;
+      }
+
+      setState(() {
+        _uploadingCharacterRefIds.add(character.id);
+        _charactersError = null;
+      });
+
+      final updated = await _api.uploadCharacterReference(
+        projectId: project.id,
+        characterId: character.id,
+        filePath: filePath,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final idx = project.characters.indexWhere((c) => c.id == updated.id);
+      if (idx >= 0) {
+        project.characters[idx] = updated;
+      }
+
+      setState(() {
+        _uploadingCharacterRefIds.remove(character.id);
+        _characterRefVersions[updated.id] =
+            DateTime.now().millisecondsSinceEpoch;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadingCharacterRefIds.remove(character.id);
+        _charactersError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _uploadingCharacterRefIds.remove(character.id);
+        _charactersError = 'Unable to upload reference image: $e';
+      });
+    }
+  }
+
+  Future<void> _openEditCharacterDialog(
+    StudioProject project,
+    Character character,
+  ) async {
+    final descCtrl = TextEditingController(text: character.description);
+    final voiceCtrl = TextEditingController(text: character.voicePreset ?? '');
+    final bodyCtrl = TextEditingController(text: character.bodyType ?? '');
+    final heightCtrl = TextEditingController(text: character.height ?? '');
+    final hairCtrl = TextEditingController(text: character.hair ?? '');
+    final outfitCtrl = TextEditingController(text: character.outfit ?? '');
+    final styleCtrl = TextEditingController(text: character.artStyle ?? '');
+    String? selectedVoice = _ttsVoices.any((v) => v.id == character.voicePreset)
+        ? character.voicePreset
+        : null;
+    bool saving = false;
+    String? dialogError;
+
+    try {
+      final savedCharacter = await showDialog<Character>(
+        context: context,
+        builder: (dialogContext) {
+          return StatefulBuilder(
+            builder: (context, setDialogState) {
+              Future<void> save() async {
+                if (saving) {
+                  return;
+                }
+                setDialogState(() {
+                  saving = true;
+                  dialogError = null;
+                });
+
+                final voiceValue = _ttsVoices.isNotEmpty
+                    ? selectedVoice
+                    : voiceCtrl.text.trim();
+                final updates = <String, dynamic>{
+                  'description': descCtrl.text.trim(),
+                  'voice_preset': (voiceValue == null || voiceValue.isEmpty)
+                      ? null
+                      : voiceValue,
+                  'body_type': bodyCtrl.text.trim().isEmpty
+                      ? null
+                      : bodyCtrl.text.trim(),
+                  'height': heightCtrl.text.trim().isEmpty
+                      ? null
+                      : heightCtrl.text.trim(),
+                  'hair':
+                      hairCtrl.text.trim().isEmpty ? null : hairCtrl.text.trim(),
+                  'outfit': outfitCtrl.text.trim().isEmpty
+                      ? null
+                      : outfitCtrl.text.trim(),
+                  'art_style': styleCtrl.text.trim().isEmpty
+                      ? null
+                      : styleCtrl.text.trim(),
+                };
+
+                try {
+                  final updated = await _api.updateCharacter(
+                    projectId: project.id,
+                    characterId: character.id,
+                    updates: updates,
+                  );
+                  if (dialogContext.mounted) {
+                    Navigator.of(dialogContext).pop(updated);
+                  }
+                } on ApiException catch (e) {
+                  setDialogState(() {
+                    saving = false;
+                    dialogError = e.message;
+                  });
+                } catch (e) {
+                  setDialogState(() {
+                    saving = false;
+                    dialogError = 'Unable to update character: $e';
+                  });
+                }
+              }
+
+              return AlertDialog(
+                backgroundColor: _Palette.surface,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(6),
+                  side: BorderSide(color: _Palette.border),
+                ),
+                title: Text(
+                  'Edit ${character.name}',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                    color: _Palette.ink,
+                  ),
+                ),
+                content: SizedBox(
+                  width: 520,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        TextField(
+                          controller: descCtrl,
+                          enabled: !saving,
+                          minLines: 1,
+                          maxLines: 2,
+                          decoration: const InputDecoration(
+                            labelText: 'Visual description',
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        _ttsVoices.isEmpty
+                            ? TextField(
+                                controller: voiceCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice preset (optional)',
+                                ),
+                              )
+                            : DropdownButtonFormField<String>(
+                                key: ValueKey<String>(
+                                  'edit-voice-${selectedVoice ?? 'none'}',
+                                ),
+                                initialValue: selectedVoice,
+                                isExpanded: true,
+                                dropdownColor: _Palette.surface,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: _Palette.ink,
+                                ),
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice preset (optional)',
+                                ),
+                                hint: Text(
+                                  'Default (Andrew — Male, US)',
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    color: _Palette.inkMuted,
+                                  ),
+                                ),
+                                items: _ttsVoices
+                                    .map(
+                                      (voice) => DropdownMenuItem<String>(
+                                        value: voice.id,
+                                        child: Text(
+                                          voice.label,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            color: _Palette.ink,
+                                          ),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                                onChanged: saving
+                                    ? null
+                                    : (value) {
+                                        setDialogState(() {
+                                          selectedVoice = value;
+                                        });
+                                      },
+                              ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: bodyCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Body type / build',
+                                  hintText: 'e.g. lean athletic',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: heightCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Height',
+                                  hintText: 'e.g. 178 cm',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: hairCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Hair',
+                                  hintText: 'e.g. spiky silver hair',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TextField(
+                                controller: outfitCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Outfit',
+                                  hintText: 'e.g. dark high-collar coat',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: styleCtrl,
+                          enabled: !saving,
+                          decoration: const InputDecoration(
+                            labelText: 'Art style',
+                            hintText: 'e.g. sharp anime cel shading',
+                          ),
+                        ),
+                        if (dialogError != null) ...<Widget>[
+                          const SizedBox(height: 10),
+                          SelectableText(
+                            dialogError!,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: _Palette.inkSecondary,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                actions: <Widget>[
+                  OutlinedButton(
+                    onPressed:
+                        saving ? null : () => Navigator.of(dialogContext).pop(),
+                    child: const Text('Cancel'),
+                  ),
+                  FilledButton(
+                    onPressed: saving ? null : save,
+                    child: Text(saving ? 'Saving...' : 'Save Changes'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+
+      if (savedCharacter != null && mounted) {
+        final idx =
+            project.characters.indexWhere((c) => c.id == savedCharacter.id);
+        if (idx >= 0) {
+          setState(() {
+            project.characters[idx] = savedCharacter;
+          });
+        }
+      }
+    } finally {
+      descCtrl.dispose();
+      voiceCtrl.dispose();
+      bodyCtrl.dispose();
+      heightCtrl.dispose();
+      hairCtrl.dispose();
+      outfitCtrl.dispose();
+      styleCtrl.dispose();
     }
   }
 
@@ -2132,6 +2510,68 @@ class _DashboardPageState extends State<DashboardPage> {
                     hintText: 'e.g. Silver hair, dark school uniform, determined eyes',
                   ),
                 ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: <Widget>[
+                    SizedBox(
+                      width: 190,
+                      child: TextField(
+                        controller: _charBodyTypeController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Body type / build',
+                          hintText: 'e.g. athletic',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 130,
+                      child: TextField(
+                        controller: _charHeightController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Height',
+                          hintText: 'e.g. 178 cm',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 190,
+                      child: TextField(
+                        controller: _charHairController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Hair',
+                          hintText: 'e.g. spiky black',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 210,
+                      child: TextField(
+                        controller: _charOutfitController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Outfit',
+                          hintText: 'e.g. dark jacket',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 220,
+                      child: TextField(
+                        controller: _charArtStyleController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Art style',
+                          hintText: 'e.g. anime cel shading',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
                 const SizedBox(height: 12),
                 Align(
                   alignment: Alignment.centerLeft,
@@ -2217,6 +2657,33 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Widget _buildCharacterItem(StudioProject project, Character character) {
     final isDeleting = _deletingCharacterIds.contains(character.id);
+    final isUploadingRef = _uploadingCharacterRefIds.contains(character.id);
+    final refFilename = character.referenceImageFilename;
+    final refVersion = _characterRefVersions[character.id];
+    final traits = character.traitSummary;
+
+    Widget buildInitialBadge() {
+      return Container(
+        width: 48,
+        height: 48,
+        decoration: BoxDecoration(
+          color: _Palette.ink,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        alignment: Alignment.center,
+        child: Text(
+          character.name.isEmpty
+              ? '?'
+              : character.name.substring(0, 1).toUpperCase(),
+          style: TextStyle(
+            color: _Palette.inverseInk,
+            fontWeight: FontWeight.w700,
+            fontSize: 16,
+          ),
+        ),
+      );
+    }
+
     return Container(
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
@@ -2227,50 +2694,54 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(
-              color: _Palette.ink,
+          if (refFilename != null)
+            ClipRRect(
               borderRadius: BorderRadius.circular(4),
-            ),
-            alignment: Alignment.center,
-            child: Text(
-              character.name.isEmpty
-                  ? '?'
-                  : character.name.substring(0, 1).toUpperCase(),
-              style: TextStyle(
-                color: _Palette.inverseInk,
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
+              child: Container(
+                width: 48,
+                height: 48,
+                decoration: BoxDecoration(
+                  color: _Palette.subtle,
+                  border: Border.all(color: _Palette.borderStrong),
+                  borderRadius: BorderRadius.circular(4),
+                ),
+                child: Image.network(
+                  _api.characterReferenceUrl(
+                    project.id,
+                    refFilename,
+                    version: refVersion,
+                  ),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => buildInitialBadge(),
+                ),
               ),
-            ),
-          ),
+            )
+          else
+            buildInitialBadge(),
           const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                Row(
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: <Widget>[
-                    Flexible(
-                      child: Text(
-                        character.name,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          color: _Palette.ink,
-                        ),
+                    Text(
+                      character.name,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                        color: _Palette.ink,
                       ),
                     ),
-                    if (character.voicePreset != null) ...<Widget>[
-                      const SizedBox(width: 8),
+                    if (character.voicePreset != null)
                       _buildTag(
                         _voiceLabelFor(character.voicePreset!),
                         filled: false,
                       ),
-                    ],
                   ],
                 ),
                 if (character.description.isNotEmpty) ...<Widget>[
@@ -2283,10 +2754,68 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ),
                 ],
+                if (traits.isNotEmpty) ...<Widget>[
+                  const SizedBox(height: 4),
+                  Text(
+                    traits,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: _Palette.inkMuted,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: <Widget>[
+                    OutlinedButton.icon(
+                      onPressed: isUploadingRef
+                          ? null
+                          : () => _uploadCharacterRef(project, character),
+                      style: OutlinedButton.styleFrom(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        minimumSize: Size.zero,
+                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        textStyle: const TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      icon: isUploadingRef
+                          ? SizedBox(
+                              width: 12,
+                              height: 12,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 1.8,
+                                color: _Palette.ink,
+                              ),
+                            )
+                          : const Icon(Icons.upload_outlined, size: 13),
+                      label: Text(
+                        isUploadingRef
+                            ? 'Uploading...'
+                            : refFilename == null
+                                ? 'Upload Ref'
+                                : 'Replace Ref',
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 4),
+          IconButton(
+            tooltip: 'Edit ${character.name}',
+            onPressed: () => _openEditCharacterDialog(project, character),
+            icon: const Icon(Icons.edit_outlined, size: 18),
+            color: _Palette.inkSecondary,
+          ),
           IconButton(
             tooltip: 'Delete ${character.name}',
             onPressed: isDeleting

@@ -399,9 +399,16 @@ class StudioApiClient {
     required String description,
     String? voicePreset,
     String? referenceImagePath,
+    String? bodyType,
+    String? height,
+    String? hair,
+    String? outfit,
+    String? artStyle,
   }) async {
-    final trimmedVoice = voicePreset?.trim();
-    final trimmedRef = referenceImagePath?.trim();
+    String? cleanOpt(String? v) {
+      final t = v?.trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
 
     try {
       final response = await _client
@@ -411,11 +418,13 @@ class StudioApiClient {
             body: jsonEncode(<String, dynamic>{
               'name': name,
               'description': description,
-              'voice_preset': (trimmedVoice == null || trimmedVoice.isEmpty)
-                  ? null
-                  : trimmedVoice,
-              'reference_image_path':
-                  (trimmedRef == null || trimmedRef.isEmpty) ? null : trimmedRef,
+              'voice_preset': cleanOpt(voicePreset),
+              'reference_image_path': cleanOpt(referenceImagePath),
+              'body_type': cleanOpt(bodyType),
+              'height': cleanOpt(height),
+              'hair': cleanOpt(hair),
+              'outfit': cleanOpt(outfit),
+              'art_style': cleanOpt(artStyle),
             }),
           )
           .timeout(const Duration(seconds: 10));
@@ -446,6 +455,113 @@ class StudioApiClient {
       throw ApiException('Invalid JSON from /characters: ${e.message}');
     } catch (e) {
       throw ApiException('Failed to add character: $e');
+    }
+  }
+
+  Future<Character> updateCharacter({
+    required String projectId,
+    required int characterId,
+    required Map<String, dynamic> updates,
+  }) async {
+    try {
+      final response = await _client
+          .patch(
+            _endpoint(
+              '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId',
+            ),
+            headers: const <String, String>{'Content-Type': 'application/json'},
+            body: jsonEncode(updates),
+          )
+          .timeout(const Duration(seconds: 10));
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to update character (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /characters.',
+        );
+      }
+
+      return Character.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Updating character timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /characters: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to update character: $e');
+    }
+  }
+
+  String characterReferenceUrl(
+    String projectId,
+    String filename, {
+    int? version,
+  }) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/characters/references/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
+  }
+
+  Future<Character> uploadCharacterReference({
+    required String projectId,
+    required int characterId,
+    required String filePath,
+  }) async {
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/reference/upload',
+    );
+    final request = http.MultipartRequest('POST', uri);
+
+    try {
+      request.files.add(
+        await http.MultipartFile.fromPath('file', filePath),
+      );
+
+      final streamed = await _client
+          .send(request)
+          .timeout(const Duration(seconds: 60));
+      final response = await http.Response.fromStream(streamed);
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to upload character reference (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /reference/upload.',
+        );
+      }
+
+      return Character.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Uploading character reference timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /reference/upload: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to upload character reference: $e');
     }
   }
 

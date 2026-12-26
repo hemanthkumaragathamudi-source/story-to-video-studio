@@ -78,6 +78,11 @@ class Character {
     required this.description,
     this.referenceImagePath,
     this.voicePreset,
+    this.bodyType,
+    this.height,
+    this.hair,
+    this.outfit,
+    this.artStyle,
   });
 
   final int id;
@@ -86,24 +91,57 @@ class Character {
   final String description;
   final String? referenceImagePath;
   final String? voicePreset;
+  final String? bodyType;
+  final String? height;
+  final String? hair;
+  final String? outfit;
+  final String? artStyle;
+
+  String? get referenceImageFilename {
+    final raw = referenceImagePath?.trim();
+    if (raw == null || raw.isEmpty) {
+      return null;
+    }
+    final segments = raw.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? null : segments.last;
+  }
+
+  String get traitSummary {
+    final parts = <String>[
+      if (bodyType != null && bodyType!.isNotEmpty) 'Build: $bodyType',
+      if (height != null && height!.isNotEmpty) 'Height: $height',
+      if (hair != null && hair!.isNotEmpty) 'Hair: $hair',
+      if (outfit != null && outfit!.isNotEmpty) 'Outfit: $outfit',
+      if (artStyle != null && artStyle!.isNotEmpty) 'Style: $artStyle',
+    ];
+    return parts.join(' • ');
+  }
 
   factory Character.fromJson(Map<String, dynamic> json) {
+    String? cleanOpt(dynamic value) {
+      final text = value?.toString().trim();
+      return (text == null || text.isEmpty) ? null : text;
+    }
+
     final rawId = json['id'];
     final id = rawId is int
         ? rawId
         : rawId is num
             ? rawId.toInt()
             : int.tryParse(rawId?.toString() ?? '') ?? 0;
-    final ref = json['reference_image_path']?.toString().trim();
-    final voice = json['voice_preset']?.toString().trim();
 
     return Character(
       id: id,
       projectId: (json['project_id'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
       description: (json['description'] ?? '').toString(),
-      referenceImagePath: (ref == null || ref.isEmpty) ? null : ref,
-      voicePreset: (voice == null || voice.isEmpty) ? null : voice,
+      referenceImagePath: cleanOpt(json['reference_image_path']),
+      voicePreset: cleanOpt(json['voice_preset']),
+      bodyType: cleanOpt(json['body_type']),
+      height: cleanOpt(json['height']),
+      hair: cleanOpt(json['hair']),
+      outfit: cleanOpt(json['outfit']),
+      artStyle: cleanOpt(json['art_style']),
     );
   }
 }
