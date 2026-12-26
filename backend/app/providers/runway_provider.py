@@ -1,6 +1,8 @@
 import base64
 import json
 import mimetypes
+import os
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -199,7 +201,31 @@ class RunwayVideoProvider:
                         "output_path": None,
                         "message": "Runway output video download was empty.",
                     }
-                target.write_bytes(video_bytes)
+                with tempfile.NamedTemporaryFile(
+                    prefix=".runway_",
+                    suffix=".mp4",
+                    dir=str(target.parent),
+                    delete=False,
+                ) as tmp_file:
+                    tmp_path = Path(tmp_file.name)
+                    tmp_file.write(video_bytes)
+                try:
+                    os.replace(tmp_path, target)
+                except PermissionError:
+                    try:
+                        tmp_path.unlink()
+                    except OSError:
+                        pass
+                    return {
+                        "status": "file_locked",
+                        "rendered": False,
+                        "provider": "runway",
+                        "output_path": None,
+                        "message": (
+                            f"Cannot overwrite {target.name} because another app holds it open. "
+                            "Close any video player using this clip and retry."
+                        ),
+                    }
                 return {
                     "status": "rendered",
                     "rendered": True,

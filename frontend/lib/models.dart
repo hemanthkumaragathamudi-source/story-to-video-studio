@@ -186,6 +186,10 @@ class Scene {
     this.keyframePath,
     this.clipPath,
     this.audioPath,
+    this.clipStale = false,
+    this.audioDurationSeconds,
+    this.clipDurationSeconds,
+    this.updatedAt,
   });
 
   final int? id;
@@ -199,6 +203,21 @@ class Scene {
   final String? keyframePath;
   final String? clipPath;
   final String? audioPath;
+  final bool clipStale;
+  final double? audioDurationSeconds;
+  final double? clipDurationSeconds;
+  final String? updatedAt;
+
+  double get effectiveDurationSeconds {
+    var value = durationSeconds.toDouble();
+    if (audioDurationSeconds != null && audioDurationSeconds! > value) {
+      value = audioDurationSeconds!;
+    }
+    if (clipDurationSeconds != null && clipDurationSeconds! > value) {
+      value = clipDurationSeconds!;
+    }
+    return value;
+  }
 
   String? _extractBasename(String? path) {
     final raw = path?.trim();
@@ -231,9 +250,21 @@ class Scene {
       return int.tryParse(value?.toString() ?? '') ?? fallback;
     }
 
+    double? parseDouble(dynamic value) {
+      if (value == null) {
+        return null;
+      }
+      if (value is num) {
+        return value.toDouble();
+      }
+      return double.tryParse(value.toString());
+    }
+
     final rawKeyframe = json['keyframe_path']?.toString().trim();
     final rawClip = json['clip_path']?.toString().trim();
     final rawAudio = json['audio_path']?.toString().trim();
+    final rawUpdated = json['updated_at']?.toString().trim();
+    final rawClipStale = json['clip_stale'];
 
     return Scene(
       id: json['id'] == null ? null : parseInt(json['id']),
@@ -248,6 +279,10 @@ class Scene {
           (rawKeyframe == null || rawKeyframe.isEmpty) ? null : rawKeyframe,
       clipPath: (rawClip == null || rawClip.isEmpty) ? null : rawClip,
       audioPath: (rawAudio == null || rawAudio.isEmpty) ? null : rawAudio,
+      clipStale: rawClipStale == true || rawClipStale == 1,
+      audioDurationSeconds: parseDouble(json['audio_duration_seconds']),
+      clipDurationSeconds: parseDouble(json['clip_duration_seconds']),
+      updatedAt: (rawUpdated == null || rawUpdated.isEmpty) ? null : rawUpdated,
     );
   }
 }
@@ -261,6 +296,9 @@ class AudioInfo {
     this.outputPath,
     this.voicePreset,
     this.durationSeconds,
+    this.fallbackReason,
+    this.speakersUsed = const <String>[],
+    this.linesCount,
   });
 
   final String status;
@@ -269,14 +307,31 @@ class AudioInfo {
   final String? outputPath;
   final String? voicePreset;
   final double? durationSeconds;
+  final String? fallbackReason;
+  final List<String> speakersUsed;
+  final int? linesCount;
 
   factory AudioInfo.fromJson(Map<String, dynamic> json) {
     final rawOutput = json['output_path']?.toString().trim();
     final rawVoice = json['voice_preset']?.toString().trim();
+    final rawFallback = json['fallback_reason']?.toString().trim();
     final rawDuration = json['duration_seconds'];
     final duration = rawDuration is num
         ? rawDuration.toDouble()
         : double.tryParse(rawDuration?.toString() ?? '');
+    final rawSpeakers = json['speakers_used'];
+    final speakers = rawSpeakers is List
+        ? rawSpeakers
+            .map((e) => e.toString().trim())
+            .where((e) => e.isNotEmpty)
+            .toList()
+        : const <String>[];
+    final rawLines = json['lines_count'];
+    final linesCount = rawLines is int
+        ? rawLines
+        : rawLines is num
+            ? rawLines.toInt()
+            : int.tryParse(rawLines?.toString() ?? '');
 
     return AudioInfo(
       status: (json['status'] ?? 'unknown').toString(),
@@ -285,6 +340,10 @@ class AudioInfo {
       outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
       voicePreset: (rawVoice == null || rawVoice.isEmpty) ? null : rawVoice,
       durationSeconds: duration,
+      fallbackReason:
+          (rawFallback == null || rawFallback.isEmpty) ? null : rawFallback,
+      speakersUsed: speakers,
+      linesCount: linesCount,
     );
   }
 }
@@ -335,6 +394,8 @@ class RenderInfo {
     this.ffmpegAvailable,
     this.outputPath,
     this.details,
+    this.durationSeconds,
+    this.effectiveAudioDuration,
   });
 
   final String status;
@@ -344,8 +405,20 @@ class RenderInfo {
   final bool? ffmpegAvailable;
   final String? outputPath;
   final String? details;
+  final double? durationSeconds;
+  final double? effectiveAudioDuration;
 
   factory RenderInfo.fromJson(Map<String, dynamic> json) {
+    double? parseDouble(dynamic value) {
+      if (value == null) {
+        return null;
+      }
+      if (value is num) {
+        return value.toDouble();
+      }
+      return double.tryParse(value.toString());
+    }
+
     final rawProvider = json['provider']?.toString().trim();
     final rawOutput = json['output_path']?.toString().trim();
     final rawDetails = json['details']?.toString().trim();
@@ -360,6 +433,8 @@ class RenderInfo {
       ffmpegAvailable: rawFfmpeg is bool ? rawFfmpeg : null,
       outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
       details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
+      durationSeconds: parseDouble(json['duration_seconds']),
+      effectiveAudioDuration: parseDouble(json['effective_audio_duration']),
     );
   }
 }
@@ -442,6 +517,74 @@ class SplitResult {
 }
 
 @immutable
+class ExportSegmentInfo {
+  const ExportSegmentInfo({
+    required this.sceneNumber,
+    this.clipDuration,
+    this.audioDuration,
+    this.extendedBySeconds = 0.0,
+    this.usedAudio = false,
+  });
+
+  final int sceneNumber;
+  final double? clipDuration;
+  final double? audioDuration;
+  final double extendedBySeconds;
+  final bool usedAudio;
+
+  factory ExportSegmentInfo.fromJson(Map<String, dynamic> json) {
+    double? parseDouble(dynamic value) {
+      if (value == null) {
+        return null;
+      }
+      if (value is num) {
+        return value.toDouble();
+      }
+      return double.tryParse(value.toString());
+    }
+
+    final rawNum = json['scene_number'];
+    final sceneNum = rawNum is int
+        ? rawNum
+        : rawNum is num
+            ? rawNum.toInt()
+            : int.tryParse(rawNum?.toString() ?? '') ?? 0;
+
+    return ExportSegmentInfo(
+      sceneNumber: sceneNum,
+      clipDuration: parseDouble(json['clip_duration']),
+      audioDuration: parseDouble(json['audio_duration']),
+      extendedBySeconds: parseDouble(json['extended_by_seconds']) ?? 0.0,
+      usedAudio: json['used_audio'] == true,
+    );
+  }
+}
+
+@immutable
+class SkippedSceneInfo {
+  const SkippedSceneInfo({
+    required this.sceneNumber,
+    required this.reason,
+  });
+
+  final int sceneNumber;
+  final String reason;
+
+  factory SkippedSceneInfo.fromJson(Map<String, dynamic> json) {
+    final rawNum = json['scene_number'];
+    final sceneNum = rawNum is int
+        ? rawNum
+        : rawNum is num
+            ? rawNum.toInt()
+            : int.tryParse(rawNum?.toString() ?? '') ?? 0;
+    return SkippedSceneInfo(
+      sceneNumber: sceneNum,
+      reason: (json['reason'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
 class ExportInfo {
   const ExportInfo({
     required this.status,
@@ -452,6 +595,9 @@ class ExportInfo {
     this.ffmpegAvailable,
     this.outputPath,
     this.details,
+    this.durationSeconds,
+    this.segments = const <ExportSegmentInfo>[],
+    this.skippedScenes = const <SkippedSceneInfo>[],
   });
 
   final String status;
@@ -462,6 +608,9 @@ class ExportInfo {
   final bool? ffmpegAvailable;
   final String? outputPath;
   final String? details;
+  final double? durationSeconds;
+  final List<ExportSegmentInfo> segments;
+  final List<SkippedSceneInfo> skippedScenes;
 
   factory ExportInfo.fromJson(Map<String, dynamic> json) {
     int parseInt(dynamic value) {
@@ -474,9 +623,21 @@ class ExportInfo {
       return int.tryParse(value?.toString() ?? '') ?? 0;
     }
 
+    double? parseDouble(dynamic value) {
+      if (value == null) {
+        return null;
+      }
+      if (value is num) {
+        return value.toDouble();
+      }
+      return double.tryParse(value.toString());
+    }
+
     final rawOutput = json['output_path']?.toString().trim();
     final rawDetails = json['details']?.toString().trim();
     final rawFfmpeg = json['ffmpeg_available'];
+    final rawSegments = json['segments'];
+    final rawSkipped = json['skipped_scenes'];
 
     return ExportInfo(
       status: (json['status'] ?? 'unknown').toString(),
@@ -487,6 +648,19 @@ class ExportInfo {
       ffmpegAvailable: rawFfmpeg is bool ? rawFfmpeg : null,
       outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
       details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
+      durationSeconds: parseDouble(json['duration_seconds']),
+      segments: rawSegments is List
+          ? rawSegments
+              .whereType<Map<String, dynamic>>()
+              .map(ExportSegmentInfo.fromJson)
+              .toList()
+          : const <ExportSegmentInfo>[],
+      skippedScenes: rawSkipped is List
+          ? rawSkipped
+              .whereType<Map<String, dynamic>>()
+              .map(SkippedSceneInfo.fromJson)
+              .toList()
+          : const <SkippedSceneInfo>[],
     );
   }
 }
@@ -532,6 +706,9 @@ class StudioProject {
     List<Character>? characters,
     this.lastSplitFilename,
     this.finalVideoPath,
+    this.exportStale = false,
+    this.exportUpdatedAt,
+    this.updatedAt,
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -545,6 +722,16 @@ class StudioProject {
   final List<Character> characters;
   String? lastSplitFilename;
   String? finalVideoPath;
+  bool exportStale;
+  DateTime? exportUpdatedAt;
+  DateTime? updatedAt;
+
+  double get totalEffectiveDurationSeconds {
+    return scenes.fold<double>(
+      0.0,
+      (sum, scene) => sum + scene.effectiveDurationSeconds,
+    );
+  }
 
   String? get finalVideoFilename {
     final raw = finalVideoPath?.trim();
@@ -570,7 +757,10 @@ class StudioProject {
     final parsedCreatedAt = rawCreatedAt != null
         ? DateTime.tryParse(rawCreatedAt)?.toLocal()
         : null;
+    final rawExportUpdatedAt = json['export_updated_at']?.toString();
+    final rawUpdatedAt = json['updated_at']?.toString();
     final rawFinalVideo = json['final_video_path']?.toString().trim();
+    final rawExportStale = json['export_stale'];
 
     return StudioProject(
       id: (json['project_id'] ?? '').toString(),
@@ -580,6 +770,12 @@ class StudioProject {
       finalVideoPath: (rawFinalVideo == null || rawFinalVideo.isEmpty)
           ? null
           : rawFinalVideo,
+      exportStale: rawExportStale == true || rawExportStale == 1,
+      exportUpdatedAt: rawExportUpdatedAt != null
+          ? DateTime.tryParse(rawExportUpdatedAt)?.toLocal()
+          : null,
+      updatedAt:
+          rawUpdatedAt != null ? DateTime.tryParse(rawUpdatedAt)?.toLocal() : null,
     );
   }
 }

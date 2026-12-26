@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import math
+import os
 import re
 import shutil
 import struct
@@ -13,9 +15,18 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
-DIALOGUE_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _'-]{0,28}):\s+(.+?)\s*$")
+from app.services.video_assembler import probe_media_duration
+
+logger = logging.getLogger(__name__)
+
+# Support Unicode character names while avoiding digits/URLs (requires whitespace after ':').
+DIALOGUE_LINE_RE = re.compile(
+    r"^\s*([^\W\d_][\w '\-]{0,28}):\s+(.+?)\s*$",
+    re.UNICODE,
+)
 INLINE_DIALOGUE_SPLIT_RE = re.compile(
-    r"(?<=[.!?])\s+(?=[A-Z][A-Za-z0-9 _'-]{0,24}:\s+)"
+    r"(?<=[.!?])\s+(?=[^\W\d_][\w '\-]{0,24}:\s+)",
+    re.UNICODE,
 )
 
 DEFAULT_ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
@@ -222,6 +233,7 @@ class ElevenLabsAudioProvider(AudioProvider):
 
         target.write_bytes(audio_bytes)
         size_bytes = target.stat().st_size
+        duration_seconds = probe_media_duration(target)
 
         return {
             "status": "generated",
@@ -229,6 +241,7 @@ class ElevenLabsAudioProvider(AudioProvider):
             "output_path": str(target),
             "voice_preset": (voice_preset or "").strip() or "default",
             "voice_id": voice_id,
+            "duration_seconds": duration_seconds,
             "size_bytes": size_bytes,
             "message": "Generated narration audio via ElevenLabs TTS.",
         }
@@ -276,11 +289,13 @@ class EdgeTTSAudioProvider(AudioProvider):
             raise RuntimeError("edge-tts returned empty audio output.")
 
         size_bytes = target.stat().st_size
+        duration_seconds = probe_media_duration(target)
         return {
             "status": "generated",
             "provider": "edge_tts",
             "output_path": str(target),
             "voice_preset": voice,
+            "duration_seconds": duration_seconds,
             "size_bytes": size_bytes,
             "message": f"Generated neural narration audio via edge-tts ({voice}).",
         }
@@ -350,13 +365,19 @@ def _escape_concat_path(path: Path) -> str:
     return path.resolve().as_posix().replace("'", "'\\''")
 
 
-def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
+def concat_audio_segments(
+    segment_paths: list[str],
+    output_path: str,
+    pause_seconds: float = 0.25,
+) -> bool:
     """Normalize and concatenate .mp3/.wav line segments into a 48kHz stereo MP3.
 
-    Never uses shell=True and cleans up all temporary files afterward.
+    Optionally inserts a short silent MP3 pause between speaker lines (never
+    before the first or after the last). Never uses shell=True and writes atomically.
     """
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
+        logger.warning("Cannot concatenate audio segments: ffmpeg is not on PATH.")
         return False
 
     valid_inputs = [
@@ -365,12 +386,15 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
         if p and Path(p).is_file() and Path(p).stat().st_size > 0
     ]
     if not valid_inputs:
+        logger.warning("Cannot concatenate audio segments: no non-empty input segments.")
         return False
 
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=".audio_concat_", dir=str(target.parent)))
+    tmp_target = tmp_dir / "concat_output.mp3"
     normalized_segments: list[Path] = []
+    clamped_pause = max(0.0, min(5.0, float(pause_seconds)))
 
     try:
         for index, source in enumerate(valid_inputs, start=1):
@@ -399,16 +423,69 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
                     check=False,
                     timeout=60,
                 )
-            except (subprocess.TimeoutExpired, OSError):
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning("Audio normalization failed for %s: %s", source.name, exc)
                 return False
 
             if res.returncode != 0 or not norm_file.is_file() or norm_file.stat().st_size == 0:
+                logger.warning("Audio normalization exited %s for %s", res.returncode, source.name)
                 return False
             normalized_segments.append(norm_file)
 
+        pause_file: Path | None = None
+        if clamped_pause > 0.0 and len(normalized_segments) > 1:
+            candidate_pause = tmp_dir / "pause.mp3"
+            pause_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t",
+                f"{clamped_pause:.3f}",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                str(candidate_pause),
+            ]
+            try:
+                pause_res = subprocess.run(
+                    pause_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if (
+                    pause_res.returncode == 0
+                    and candidate_pause.is_file()
+                    and candidate_pause.stat().st_size > 0
+                ):
+                    pause_file = candidate_pause
+                else:
+                    logger.warning(
+                        "Failed generating %.2fs inter-line pause (exit %s); continuing without pause.",
+                        clamped_pause,
+                        pause_res.returncode,
+                    )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning("Failed generating inter-line pause: %s", exc)
+
+        concat_entries: list[Path] = []
+        for idx, seg in enumerate(normalized_segments):
+            if idx > 0 and pause_file is not None:
+                concat_entries.append(pause_file)
+            concat_entries.append(seg)
+
         concat_list = tmp_dir / "concat.txt"
         concat_list.write_text(
-            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in normalized_segments),
+            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in concat_entries),
             encoding="utf-8",
         )
 
@@ -429,7 +506,7 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
             "libmp3lame",
             "-b:a",
             "128k",
-            str(target),
+            str(tmp_target),
         ]
         try:
             final_res = subprocess.run(
@@ -439,14 +516,19 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
                 check=False,
                 timeout=60,
             )
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.warning("Audio concat failed: %s", exc)
             return False
 
-        if final_res.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+        if final_res.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+            try:
+                os.replace(tmp_target, target)
+            except PermissionError as exc:
+                logger.warning("Audio output file locked (%s): %s", target.name, exc)
+                return False
             return True
 
-        if target.exists() and target.stat().st_size == 0:
-            target.unlink()
+        logger.warning("Audio concat exited with code %s", final_res.returncode)
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -498,8 +580,11 @@ async def list_all_edge_voices() -> list[dict[str, str]]:
             parsed.sort(key=lambda v: (v["locale"], v["label"]))
             _ALL_EDGE_VOICES_CACHE = parsed
             return list(parsed)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Unable to fetch full edge-tts voice list (%s); falling back to curated voices.",
+            exc,
+        )
 
     return [
         {

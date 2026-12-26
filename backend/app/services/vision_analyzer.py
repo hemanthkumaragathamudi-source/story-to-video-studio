@@ -191,9 +191,14 @@ def analyze_manhwa_panel(
                     break
                 raise ValueError(redacted) from exc
             except (urllib.error.URLError, TimeoutError) as exc:
-                raise ValueError(
-                    _redact(f"Gemini Vision API request failed ({model}): {exc}", clean_key)
-                ) from exc
+                redacted = _redact(
+                    f"Gemini Vision API request failed ({model}): {exc}",
+                    clean_key,
+                )
+                last_error = redacted
+                if model_index < len(GEMINI_FALLBACK_MODELS) - 1:
+                    break
+                raise ValueError(redacted) from exc
             except json.JSONDecodeError as exc:
                 raise ValueError("Gemini Vision API returned malformed JSON.") from exc
 

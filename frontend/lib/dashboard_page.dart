@@ -109,6 +109,7 @@ class _DashboardPageState extends State<DashboardPage> {
   final Set<String> _renderingClipKeys = <String>{};
   final Map<String, RenderInfo> _renderOutcomes = <String, RenderInfo>{};
   final Map<String, String> _renderErrors = <String, String>{};
+  final Map<String, int> _clipVersions = <String, int>{};
 
   final Set<String> _exportingProjectIds = <String>{};
   final Map<String, ExportInfo> _exportOutcomes = <String, ExportInfo>{};
@@ -434,12 +435,16 @@ class _DashboardPageState extends State<DashboardPage> {
 
       setState(() {
         project.scenes.removeWhere((s) => s.sceneNumber == scene.sceneNumber);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _deletingSceneKeys.remove(key);
         _keyframeErrors.remove(key);
         _audioErrors.remove(key);
         _audioOutcomes.remove(key);
         _renderErrors.remove(key);
         _renderOutcomes.remove(key);
+        _clipVersions.remove(key);
       });
     } on ApiException catch (e) {
       if (!mounted) {
@@ -517,6 +522,10 @@ class _DashboardPageState extends State<DashboardPage> {
         if (idx >= 0) {
           project.scenes[idx] = result.scene;
         }
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+        _clipVersions[key] = DateTime.now().millisecondsSinceEpoch;
       }
 
       setState(() {
@@ -566,6 +575,8 @@ class _DashboardPageState extends State<DashboardPage> {
       if (result.export.assembled) {
         project.finalVideoPath =
             result.project.finalVideoPath ?? result.export.outputPath;
+        project.exportStale = result.project.exportStale;
+        project.exportUpdatedAt = result.project.exportUpdatedAt;
       }
 
       setState(() {
@@ -1293,8 +1304,13 @@ class _DashboardPageState extends State<DashboardPage> {
         final idx =
             project.characters.indexWhere((c) => c.id == savedCharacter.id);
         if (idx >= 0) {
+          final previousVoice = (project.characters[idx].voicePreset ?? '').trim();
+          final updatedVoice = (savedCharacter.voicePreset ?? '').trim();
           setState(() {
             project.characters[idx] = savedCharacter;
+            if (previousVoice != updatedVoice && project.finalVideoPath != null) {
+              project.exportStale = true;
+            }
           });
         }
       }
@@ -1339,6 +1355,11 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _generatingKeyframeKeys.remove(key);
         _keyframeErrors.remove(key);
+        _renderOutcomes.remove(key);
+        _renderErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1425,6 +1446,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _keyframeErrors.remove(key);
         _renderOutcomes.remove(key);
         _renderErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1478,6 +1502,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _generatingAudioKeys.remove(key);
         _audioOutcomes[key] = result.audio;
         _audioErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _audioVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1578,6 +1605,9 @@ class _DashboardPageState extends State<DashboardPage> {
         ..clear()
         ..addAll(result.scenes);
       project.lastSplitFilename = result.filename;
+      if (project.finalVideoPath != null) {
+        project.exportStale = true;
+      }
       if (result.providerUsed != null && result.providerUsed!.isNotEmpty) {
         _splitProviders[project.id] = result.providerUsed!;
       }
@@ -1694,6 +1724,9 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _analyzingPanel = false;
         _scenesError = null;
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _lastPanelResults[project.id] = result;
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
@@ -2444,6 +2477,9 @@ class _DashboardPageState extends State<DashboardPage> {
     final exportVersion = _exportVersions[project.id];
     final renderedClipsCount =
         project.scenes.where((s) => s.clipFilename != null).length;
+    final staleClipsCount = project.scenes
+        .where((s) => s.clipFilename != null && s.clipStale)
+        .length;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -2455,33 +2491,44 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Icon(
-                Icons.movie_outlined,
-                size: 16,
-                color: _Palette.inkSecondary,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.movie_outlined,
+                    size: 16,
+                    color: _Palette.inkSecondary,
+                  ),
+                  Text(
+                    'EXPORT FINAL VIDEO',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.2,
+                      color: _Palette.inkSecondary,
+                    ),
+                  ),
+                  Text(
+                    '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready'
+                    '${staleClipsCount > 0 ? ' ($staleClipsCount outdated)' : ''}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: _Palette.inkMuted,
+                    ),
+                  ),
+                  if (project.exportStale && finalFilename != null)
+                    _buildTag('OUTDATED', filled: true),
+                ],
               ),
-              const SizedBox(width: 8),
-              Text(
-                'EXPORT FINAL VIDEO',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.2,
-                  color: _Palette.inkSecondary,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Text(
-                '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: _Palette.inkMuted,
-                ),
-              ),
-              const Spacer(),
               FilledButton.icon(
                 onPressed: isExporting ? null : () => _exportFinalVideo(project),
                 icon: isExporting
@@ -2584,7 +2631,9 @@ class _DashboardPageState extends State<DashboardPage> {
                             _buildTag(exportOutcome.status, filled: false),
                             if (exportOutcome.assembled)
                               Text(
-                                '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'} · ${formatBytes(exportOutcome.sizeBytes)}',
+                                '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'}'
+                                '${exportOutcome.durationSeconds != null ? ' · ${exportOutcome.durationSeconds!.toStringAsFixed(1)}s' : ''}'
+                                ' · ${formatBytes(exportOutcome.sizeBytes)}',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontFamily: 'monospace',
@@ -2601,6 +2650,17 @@ class _DashboardPageState extends State<DashboardPage> {
                             color: _Palette.inkSecondary,
                           ),
                         ),
+                        if (exportOutcome.skippedScenes.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            'Skipped: ${exportOutcome.skippedScenes.map((s) => 'Scene ${s.sceneNumber} (${s.reason})').join('; ')}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
                         if (exportOutcome.details != null) ...<Widget>[
                           const SizedBox(height: 4),
                           SelectableText(
@@ -2640,14 +2700,35 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          'Final video ready: $finalFilename',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: _Palette.ink,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              project.exportStale
+                                  ? 'Previous export: $finalFilename'
+                                  : 'Final video ready: $finalFilename',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            if (project.exportStale)
+                              _buildTag('OUTDATED', filled: true),
+                          ],
                         ),
+                        if (project.exportStale) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Project changed since last export — re-export recommended.',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkSecondary,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
                           _api.exportUrl(
@@ -3240,6 +3321,8 @@ class _DashboardPageState extends State<DashboardPage> {
       0,
       (sum, scene) => sum + scene.durationSeconds,
     );
+    final syncedTotalSeconds = project.totalEffectiveDurationSeconds;
+    final hasDurationDiff = (syncedTotalSeconds - totalSeconds).abs() > 0.2;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -3272,7 +3355,9 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               if (project.scenes.isNotEmpty)
                 Text(
-                  '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
+                  hasDurationDiff
+                      ? '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s planned · ${syncedTotalSeconds.toStringAsFixed(1)}s synced'
+                      : '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
                   style: TextStyle(
                     fontSize: 11,
                     fontFamily: 'monospace',
@@ -3512,6 +3597,14 @@ class _DashboardPageState extends State<DashboardPage> {
     final renderOutcome = _renderOutcomes[key];
     final renderError = _renderErrors[key];
     final clipFilename = scene.clipFilename;
+    final clipVersion = _clipVersions[key];
+    final audioDuration = scene.audioDurationSeconds ?? audioOutcome?.durationSeconds;
+    final clipDuration = scene.clipDurationSeconds;
+    final displayDuration = (audioDuration != null && audioDuration > scene.durationSeconds + 0.1)
+        ? '${scene.durationSeconds}s / ${audioDuration.toStringAsFixed(1)}s audio'
+        : clipDuration != null && (clipDuration - scene.durationSeconds).abs() > 0.2
+            ? '${clipDuration.toStringAsFixed(1)}s'
+            : '${scene.durationSeconds}s';
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -3523,88 +3616,100 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _Palette.ink,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text(
-                  'SCENE $numberText',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                    fontFamily: 'monospace',
-                    color: _Palette.inverseInk,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  scene.title,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: _Palette.ink,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              _buildTag(scene.cameraAngle, filled: false),
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _Palette.surface,
-                  border: Border.all(color: _Palette.border),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.schedule_outlined,
-                      size: 12,
-                      color: _Palette.inkSecondary,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: _Palette.ink,
+                      borderRadius: BorderRadius.circular(4),
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${scene.durationSeconds}s',
+                    child: Text(
+                      'SCENE $numberText',
                       style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.8,
                         fontFamily: 'monospace',
-                        color: _Palette.ink,
+                        color: _Palette.inverseInk,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  Text(
+                    scene.title,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: _Palette.ink,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: 'Delete Scene ${scene.sceneNumber}',
-                onPressed: _deletingSceneKeys.contains(key)
-                    ? null
-                    : () => _confirmAndDeleteScene(project, scene),
-                icon: _deletingSceneKeys.contains(key)
-                    ? SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: _Palette.ink,
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  _buildTag(scene.cameraAngle, filled: false),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: _Palette.surface,
+                      border: Border.all(color: _Palette.border),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.schedule_outlined,
+                          size: 12,
+                          color: _Palette.inkSecondary,
                         ),
-                      )
-                    : const Icon(Icons.delete_outline, size: 17),
-                color: _Palette.inkSecondary,
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        const SizedBox(width: 4),
+                        Text(
+                          displayDuration,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            fontFamily: 'monospace',
+                            color: _Palette.ink,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete Scene ${scene.sceneNumber}',
+                    onPressed: _deletingSceneKeys.contains(key)
+                        ? null
+                        : () => _confirmAndDeleteScene(project, scene),
+                    icon: _deletingSceneKeys.contains(key)
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: _Palette.ink,
+                            ),
+                          )
+                        : const Icon(Icons.delete_outline, size: 17),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                  ),
+                ],
               ),
             ],
           ),
@@ -3797,7 +3902,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           children: <Widget>[
                             Text(
                               'Audio ready: $audioFilename'
-                              '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
+                              '${audioDuration != null ? ' (${audioDuration.toStringAsFixed(1)}s)' : ''}',
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
@@ -3811,6 +3916,16 @@ class _DashboardPageState extends State<DashboardPage> {
                               ),
                           ],
                         ),
+                        if (audioOutcome?.fallbackReason != null) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Fallback: ${audioOutcome!.fallbackReason}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
                           _api.audioUrl(
@@ -3899,17 +4014,43 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          'Clip ready: $clipFilename',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: _Palette.ink,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              scene.clipStale
+                                  ? 'Previous clip: $clipFilename'
+                                  : 'Clip ready: $clipFilename'
+                                      '${clipDuration != null ? ' (${clipDuration.toStringAsFixed(1)}s)' : ''}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            if (scene.clipStale)
+                              _buildTag('OUTDATED', filled: true),
+                          ],
                         ),
+                        if (scene.clipStale) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Keyframe or audio duration changed — re-render recommended.',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkSecondary,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
-                          _api.clipUrl(project.id, clipFilename),
+                          _api.clipUrl(
+                            project.id,
+                            clipFilename,
+                            version: clipVersion,
+                          ),
                           style: TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
@@ -3924,7 +4065,11 @@ class _DashboardPageState extends State<DashboardPage> {
                     onPressed: () {
                       Clipboard.setData(
                         ClipboardData(
-                          text: _api.clipUrl(project.id, clipFilename),
+                          text: _api.clipUrl(
+                            project.id,
+                            clipFilename,
+                            version: clipVersion,
+                          ),
                         ),
                       );
                     },

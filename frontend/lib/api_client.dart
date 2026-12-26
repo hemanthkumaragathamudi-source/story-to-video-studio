@@ -37,7 +37,11 @@ class StudioApiClient {
     } catch (_) {
       // Keep raw response body if it is not JSON.
     }
-    return detail.isEmpty ? fallback : 'HTTP ${response.statusCode}: $detail';
+    if (detail.isEmpty) {
+      return fallback;
+    }
+    final capped = detail.length > 300 ? '${detail.substring(0, 300)}...' : detail;
+    return 'HTTP ${response.statusCode}: $capped';
   }
 
   Future<HealthStatus> checkHealth() async {
@@ -765,8 +769,13 @@ class StudioApiClient {
     }
   }
 
-  String clipUrl(String projectId, String filename) {
-    return '$baseUrl/projects/${Uri.encodeComponent(projectId)}/clips/${Uri.encodeComponent(filename)}';
+  String clipUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/clips/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
   }
 
   String audioUrl(String projectId, String filename, {int? version}) {
@@ -846,7 +855,7 @@ class StudioApiClient {
             ),
             headers: headers.isEmpty ? null : headers,
           )
-          .timeout(const Duration(seconds: 60));
+          .timeout(const Duration(seconds: 180));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(
@@ -931,7 +940,7 @@ class StudioApiClient {
             ),
             headers: headers.isEmpty ? null : headers,
           )
-          .timeout(const Duration(seconds: 120));
+          .timeout(const Duration(seconds: 240));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(
@@ -977,7 +986,7 @@ class StudioApiClient {
           .post(
             _endpoint('/projects/${Uri.encodeComponent(projectId)}/export'),
           )
-          .timeout(const Duration(seconds: 180));
+          .timeout(const Duration(seconds: 600));
 
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw ApiException(

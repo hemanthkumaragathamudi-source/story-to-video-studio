@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import math
 import mimetypes
 import os
 import re
@@ -51,16 +54,57 @@ from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
     assemble_final_video,
     check_ffmpeg_available,
+    probe_media_duration,
     render_scene_clip,
 )
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECTS_DIR = REPO_ROOT / "storage" / "projects"
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 STORY_EXTENSIONS = {".txt", ".md"}
 KEYFRAME_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
+ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".png", ".jpg", ".jpeg", ".pdf"}
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+JPEG_MAGIC = b"\xff\xd8\xff"
+
+
+def validate_image_bytes(data: bytes, ext: str) -> tuple[bool, str]:
+    """Validate non-empty image bytes against PNG/JPEG magic headers."""
+    if not data:
+        return False, "Uploaded image file is empty (0 bytes)."
+    normalized = ext.lower()
+    if normalized == ".png":
+        if not data.startswith(PNG_MAGIC):
+            return False, "Uploaded file is not a valid PNG image (invalid header)."
+        return True, ""
+    if normalized in {".jpg", ".jpeg"}:
+        if not data.startswith(JPEG_MAGIC):
+            return False, "Uploaded file is not a valid JPEG image (invalid header)."
+        return True, ""
+    return False, f"Unsupported image extension: {ext}"
+
+
+def _remove_superseded_files(
+    directory: Path,
+    stem: str,
+    keep: Path,
+    extensions: tuple[str, ...],
+) -> None:
+    """Remove old sibling files with the same stem and different extension safely."""
+    keep_resolved = keep.resolve()
+    for ext in extensions:
+        candidate = (directory / f"{stem}{ext}").resolve()
+        if candidate == keep_resolved or directory not in candidate.parents:
+            continue
+        if candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError as exc:
+                logger.warning("Could not remove superseded file %s: %s", candidate.name, exc)
 
 
 @asynccontextmanager
@@ -256,16 +300,53 @@ async def upload_project_file(
     if safe_filename in {"", ".", ".."}:
         raise HTTPException(status_code=400, detail="Invalid filename.")
 
+    ext = Path(safe_filename).suffix.lower()
+    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Unsupported file type '{ext or '(none)'}'. "
+                "Allowed: .txt, .md, .png, .jpg, .jpeg, .pdf."
+            ),
+        )
+
     project_dir.mkdir(parents=True, exist_ok=True)
     destination = (project_dir / safe_filename).resolve()
     if project_dir not in destination.parents:
         raise HTTPException(status_code=400, detail="Invalid file path.")
 
     try:
-        with destination.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        data = await file.read()
     finally:
         await file.close()
+
+    if not data:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty (0 bytes).")
+
+    if ext in KEYFRAME_IMAGE_EXTENSIONS:
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+
+    with tempfile.NamedTemporaryFile(
+        prefix=".upload_",
+        suffix=ext,
+        dir=str(project_dir),
+        delete=False,
+    ) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+        tmp_file.write(data)
+    try:
+        os.replace(tmp_path, destination)
+    except PermissionError as exc:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot overwrite '{safe_filename}' because it is open in another app.",
+        ) from exc
 
     size_bytes = destination.stat().st_size
     relative_path = destination.relative_to(REPO_ROOT).as_posix()
@@ -335,7 +416,8 @@ async def split_project_story(
         ) from exc
 
     try:
-        generated_scenes, provider_used = split_story_with_ai(
+        generated_scenes, provider_used = await asyncio.to_thread(
+            split_story_with_ai,
             story_text,
             style=project.get("style") or "anime",
             gemini_key=x_gemini_key,
@@ -400,8 +482,8 @@ async def remove_project_scene(
             candidate = (repo_root / str(raw_path)).resolve()
             if project_dir in candidate.parents and candidate.is_file():
                 candidate.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.warning("Failed removing media file '%s' for scene %s: %s", raw_path, scene_number, exc)
 
     return {
         "deleted": True,
@@ -534,6 +616,11 @@ async def upload_character_reference(
                 detail="Only .png, .jpg, and .jpeg character reference images are allowed.",
             )
 
+        data = await file.read()
+        is_valid, reason = validate_image_bytes(data, ext)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=reason)
+
         chars_dir = (project_dir / "characters").resolve()
         if project_dir not in chars_dir.parents:
             raise HTTPException(status_code=400, detail="Invalid characters path.")
@@ -543,8 +630,32 @@ async def upload_character_reference(
         if chars_dir not in output_file.parents:
             raise HTTPException(status_code=400, detail="Invalid reference output path.")
 
-        with output_file.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+        with tempfile.NamedTemporaryFile(
+            prefix=".char_ref_",
+            suffix=ext,
+            dir=str(chars_dir),
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+        try:
+            os.replace(tmp_path, output_file)
+        except PermissionError as exc:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot overwrite '{output_file.name}' because it is open in another app.",
+            ) from exc
+
+        _remove_superseded_files(
+            chars_dir,
+            f"char_{character_id}",
+            output_file,
+            (".png", ".jpg", ".jpeg"),
+        )
 
         relative_path = output_file.relative_to(REPO_ROOT).as_posix()
         updated = update_character(
@@ -655,18 +766,31 @@ async def generate_scene_keyframe(
         raise HTTPException(status_code=400, detail="Invalid keyframes path.")
     keyframes_dir.mkdir(parents=True, exist_ok=True)
 
-    output_file = (keyframes_dir / f"scene_{scene_number}.svg").resolve()
+    preferred_ext = ".png" if check_ffmpeg_available() else ".svg"
+    output_file = (keyframes_dir / f"scene_{scene_number}{preferred_ext}").resolve()
     if keyframes_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid keyframe output path.")
 
     provider = MockImageProvider()
-    provider.generate_keyframe(
+    actual_path_str = await asyncio.to_thread(
+        provider.generate_keyframe,
         prompt=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
         output_path=str(output_file),
         character_descriptions=character_descriptions,
+        style_label=str(project.get("style") or "ANIME"),
+    )
+    actual_file = Path(actual_path_str).resolve()
+    if keyframes_dir not in actual_file.parents:
+        raise HTTPException(status_code=400, detail="Invalid keyframe output path.")
+
+    _remove_superseded_files(
+        keyframes_dir,
+        f"scene_{scene_number}",
+        actual_file,
+        (".png", ".jpg", ".jpeg", ".svg"),
     )
 
-    relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
+    relative_keyframe_path = actual_file.relative_to(REPO_ROOT).as_posix()
     updated = update_scene_keyframe(
         project_id=project_id,
         scene_number=scene_number,
@@ -752,29 +876,56 @@ async def render_project_scene_clip(
     if clips_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid clip output path.")
 
+    planned_duration = float(scene.get("duration_seconds") or 5)
+    probed_audio_duration: float | None = None
+    raw_audio = scene.get("audio_path")
+    if raw_audio:
+        audio_candidate = (repo_root / str(raw_audio)).resolve()
+        if repo_root in audio_candidate.parents and audio_candidate.is_file():
+            probed_audio_duration = await asyncio.to_thread(
+                probe_media_duration,
+                audio_candidate,
+            )
+
+    effective_duration = planned_duration
+    if probed_audio_duration is not None and probed_audio_duration + 0.15 > effective_duration:
+        effective_duration = probed_audio_duration + 0.15
+    effective_duration = max(1.0, min(60.0, effective_duration))
+
     clean_runway_key = (x_runway_key or "").strip()
     if clean_runway_key and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
         runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
-        render_result = runway_provider.generate_clip(
+        render_result = await asyncio.to_thread(
+            runway_provider.generate_clip,
             keyframe_path=str(keyframe_file),
             prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
             output_path=str(output_file),
-            duration=int(scene.get("duration_seconds") or 5),
+            duration=int(math.ceil(effective_duration)),
         )
     else:
-        render_result = render_scene_clip(
+        render_result = await asyncio.to_thread(
+            render_scene_clip,
             keyframe_path=str(keyframe_file),
             output_path=str(output_file),
-            duration_seconds=int(scene.get("duration_seconds") or 5),
+            duration_seconds=effective_duration,
         )
+
+    if probed_audio_duration is not None:
+        render_result["effective_audio_duration"] = probed_audio_duration
 
     updated_scene = scene
     if render_result.get("rendered"):
         relative_clip_path = output_file.relative_to(REPO_ROOT).as_posix()
+        saved_clip_duration = render_result.get("duration_seconds")
+        if saved_clip_duration is None:
+            saved_clip_duration = await asyncio.to_thread(probe_media_duration, output_file)
+            if saved_clip_duration is not None:
+                render_result["duration_seconds"] = saved_clip_duration
         saved = update_scene_clip(
             project_id=project_id,
             scene_number=scene_number,
             clip_path=relative_clip_path,
+            clip_duration_seconds=saved_clip_duration,
         )
         if saved is not None:
             updated_scene = saved
@@ -846,6 +997,15 @@ async def upload_scene_keyframe(
             detail="Only .png, .jpg, and .jpeg keyframe images are allowed.",
         )
 
+    try:
+        image_bytes = await file.read()
+    finally:
+        await file.close()
+
+    is_valid, reason = validate_image_bytes(image_bytes, ext)
+    if not is_valid:
+        raise HTTPException(status_code=400, detail=reason)
+
     keyframes_dir = (project_dir / "keyframes").resolve()
     if project_dir not in keyframes_dir.parents:
         raise HTTPException(status_code=400, detail="Invalid keyframes path.")
@@ -855,11 +1015,32 @@ async def upload_scene_keyframe(
     if keyframes_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid keyframe output path.")
 
+    with tempfile.NamedTemporaryFile(
+        prefix=".kf_",
+        suffix=ext,
+        dir=str(keyframes_dir),
+        delete=False,
+    ) as tmp_file:
+        tmp_path = Path(tmp_file.name)
+        tmp_file.write(image_bytes)
     try:
-        with output_file.open("wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
-    finally:
-        await file.close()
+        os.replace(tmp_path, output_file)
+    except PermissionError as exc:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot overwrite '{output_file.name}' because it is open in another app.",
+        ) from exc
+
+    _remove_superseded_files(
+        keyframes_dir,
+        f"scene_{scene_number}",
+        output_file,
+        (".png", ".jpg", ".jpeg", ".svg"),
+    )
 
     relative_keyframe_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated = update_scene_keyframe(
@@ -935,6 +1116,7 @@ async def generate_scene_audio(
 
     audio_info: dict[str, Any] | None = None
     output_file: Path | None = None
+    multi_concat_error: str | None = None
 
     if use_multi_speaker:
         multi_tmp_dir = Path(tempfile.mkdtemp(prefix=".tts_lines_", dir=str(audio_dir)))
@@ -957,7 +1139,8 @@ async def generate_scene_audio(
                     seg_file = multi_tmp_dir / f"line_{idx:03d}.mp3"
                     try:
                         el_provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
-                        seg_info = el_provider.generate_narration(
+                        seg_info = await asyncio.to_thread(
+                            el_provider.generate_narration,
                             text=line_text,
                             output_path=str(seg_file),
                             voice_preset=line_voice,
@@ -981,7 +1164,8 @@ async def generate_scene_audio(
                         fallback_reasons.append(str(exc))
                         seg_wav = multi_tmp_dir / f"line_{idx:03d}.wav"
                         mock_provider = MockAudioProvider()
-                        mock_provider.generate_narration(
+                        await asyncio.to_thread(
+                            mock_provider.generate_narration,
                             text=line_text,
                             output_path=str(seg_wav),
                             voice_preset=line_voice,
@@ -993,26 +1177,47 @@ async def generate_scene_audio(
             if audio_dir not in mp3_output.parents:
                 raise HTTPException(status_code=400, detail="Invalid audio output path.")
 
-            if segment_paths and concat_audio_segments(segment_paths, str(mp3_output)):
-                output_file = mp3_output
-                unique_providers = list(dict.fromkeys(providers_used))
-                primary_provider = (
-                    unique_providers[0] if len(unique_providers) == 1 else "mixed"
+            if segment_paths:
+                concat_ok = await asyncio.to_thread(
+                    concat_audio_segments,
+                    segment_paths,
+                    str(mp3_output),
                 )
-                audio_info = {
-                    "status": "generated",
-                    "provider": primary_provider,
-                    "output_path": str(output_file),
-                    "size_bytes": output_file.stat().st_size,
-                    "speakers_used": speakers_used,
-                    "lines_count": len(segment_paths),
-                    "message": (
-                        f"Generated multi-speaker audio ({len(segment_paths)} lines across "
-                        f"{len(speakers_used)} speaker(s)) via {primary_provider}."
-                    ),
-                }
-                if fallback_reasons:
-                    audio_info["fallback_reason"] = "; ".join(fallback_reasons[:2])
+                if concat_ok:
+                    output_file = mp3_output
+                    unique_providers = list(dict.fromkeys(providers_used))
+                    primary_provider = (
+                        unique_providers[0] if len(unique_providers) == 1 else "mixed"
+                    )
+                    probed_dur = await asyncio.to_thread(
+                        probe_media_duration,
+                        output_file,
+                    )
+                    audio_info = {
+                        "status": "generated",
+                        "provider": primary_provider,
+                        "output_path": str(output_file),
+                        "duration_seconds": probed_dur,
+                        "size_bytes": output_file.stat().st_size,
+                        "speakers_used": speakers_used,
+                        "lines_count": len(segment_paths),
+                        "message": (
+                            f"Generated multi-speaker audio ({len(segment_paths)} lines across "
+                            f"{len(speakers_used)} speaker(s)) via {primary_provider}."
+                        ),
+                    }
+                    if fallback_reasons:
+                        audio_info["fallback_reason"] = "; ".join(fallback_reasons[:2])
+                else:
+                    multi_concat_error = (
+                        "Failed stitching multi-speaker audio segments with FFmpeg "
+                        "(check that FFmpeg is installed and output file is not locked)."
+                    )
+                    logger.warning(
+                        "Multi-speaker concat failed for %s scene %s; falling back to single-track.",
+                        project_id,
+                        scene_number,
+                    )
         finally:
             shutil.rmtree(multi_tmp_dir, ignore_errors=True)
 
@@ -1025,7 +1230,8 @@ async def generate_scene_audio(
                 raise HTTPException(status_code=400, detail="Invalid audio output path.")
             try:
                 provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
-                audio_info = provider.generate_narration(
+                audio_info = await asyncio.to_thread(
+                    provider.generate_narration,
                     text=single_track_text,
                     output_path=str(output_file),
                     voice_preset=single_track_voice,
@@ -1050,7 +1256,8 @@ async def generate_scene_audio(
                 if audio_dir not in output_file.parents:
                     raise HTTPException(status_code=400, detail="Invalid audio output path.")
                 mock_provider = MockAudioProvider()
-                audio_info = mock_provider.generate_narration(
+                audio_info = await asyncio.to_thread(
+                    mock_provider.generate_narration,
                     text=single_track_text,
                     output_path=str(output_file),
                     voice_preset=single_track_voice,
@@ -1059,15 +1266,39 @@ async def generate_scene_audio(
                 audio_info["message"] = (
                     f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
                 )
+        if multi_concat_error and audio_info is not None:
+            existing_reason = audio_info.get("fallback_reason")
+            audio_info["fallback_reason"] = (
+                f"{multi_concat_error} | {existing_reason}"
+                if existing_reason
+                else multi_concat_error
+            )
+            audio_info["message"] = (
+                f"{multi_concat_error} Fell back to single-track audio: {audio_info.get('message', '')}"
+            ).strip()
         if single_dialogue_line is not None and audio_info is not None:
             audio_info["speakers_used"] = [str(single_dialogue_line["speaker"]).strip()]
             audio_info["lines_count"] = 1
+
+    if audio_info.get("duration_seconds") is None:
+        audio_info["duration_seconds"] = await asyncio.to_thread(
+            probe_media_duration,
+            output_file,
+        )
+
+    _remove_superseded_files(
+        audio_dir,
+        f"scene_{scene_number}",
+        output_file,
+        (".mp3", ".wav"),
+    )
 
     relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(
         project_id=project_id,
         scene_number=scene_number,
         audio_path=relative_audio_path,
+        audio_duration_seconds=audio_info.get("duration_seconds"),
     )
     if updated_scene is None:
         raise HTTPException(
@@ -1147,11 +1378,9 @@ async def analyze_project_panel(
             )
 
         image_bytes = await file.read()
-        if not image_bytes:
-            raise HTTPException(
-                status_code=400,
-                detail="Uploaded panel image is empty.",
-            )
+        is_valid, reason = validate_image_bytes(image_bytes, ext)
+        if not is_valid:
+            raise HTTPException(status_code=400, detail=reason)
 
         mime_type = "image/png" if ext == ".png" else "image/jpeg"
         existing_scenes = list_scenes(project_id)
@@ -1168,7 +1397,8 @@ async def analyze_project_panel(
         ]
 
         try:
-            analysis = analyze_manhwa_panel(
+            analysis = await asyncio.to_thread(
+                analyze_manhwa_panel,
                 image_bytes=image_bytes,
                 mime_type=mime_type,
                 gemini_key=clean_gemini_key,
@@ -1260,7 +1490,8 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
     if exports_dir not in output_file.parents:
         raise HTTPException(status_code=400, detail="Invalid export output path.")
 
-    export_result = assemble_final_video(
+    export_result = await asyncio.to_thread(
+        assemble_final_video,
         scenes=resolved_scenes,
         output_path=str(output_file),
     )
