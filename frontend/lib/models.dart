@@ -546,6 +546,123 @@ class StudioProject {
   }
 }
 
+@immutable
+class PanelDialogueLine {
+  const PanelDialogueLine({
+    required this.speaker,
+    required this.line,
+  });
+
+  final String speaker;
+  final String line;
+
+  factory PanelDialogueLine.fromJson(Map<String, dynamic> json) {
+    return PanelDialogueLine(
+      speaker: (json['speaker'] ?? 'Speaker').toString(),
+      line: (json['line'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
+class PanelAnalysis {
+  const PanelAnalysis({
+    required this.title,
+    required this.narration,
+    required this.dialogue,
+    required this.visualPrompt,
+    required this.cameraAngle,
+    required this.durationSeconds,
+    required this.detectedCharacters,
+  });
+
+  final String title;
+  final String narration;
+  final List<PanelDialogueLine> dialogue;
+  final String visualPrompt;
+  final String cameraAngle;
+  final int durationSeconds;
+  final List<String> detectedCharacters;
+
+  factory PanelAnalysis.fromJson(Map<String, dynamic> json) {
+    final rawDialogue = json['dialogue'];
+    final dialogue = rawDialogue is List
+        ? rawDialogue
+            .whereType<Map<String, dynamic>>()
+            .map(PanelDialogueLine.fromJson)
+            .toList()
+        : <PanelDialogueLine>[];
+
+    final rawChars = json['detected_characters'];
+    final chars = rawChars is List
+        ? rawChars
+            .map((item) => item.toString().trim())
+            .where((item) => item.isNotEmpty)
+            .toList()
+        : <String>[];
+
+    final rawDuration = json['duration_seconds'];
+    final duration = rawDuration is int
+        ? rawDuration
+        : rawDuration is num
+            ? rawDuration.toInt()
+            : int.tryParse(rawDuration?.toString() ?? '') ?? 5;
+
+    return PanelAnalysis(
+      title: (json['title'] ?? '').toString(),
+      narration: (json['narration'] ?? '').toString(),
+      dialogue: dialogue,
+      visualPrompt: (json['visual_prompt'] ?? '').toString(),
+      cameraAngle: (json['camera_angle'] ?? 'medium shot').toString(),
+      durationSeconds: duration,
+      detectedCharacters: chars,
+    );
+  }
+}
+
+@immutable
+class PanelAnalyzeResult {
+  const PanelAnalyzeResult({
+    required this.analysis,
+    required this.scene,
+    required this.providerUsed,
+  });
+
+  final PanelAnalysis analysis;
+  final Scene scene;
+  final String providerUsed;
+
+  factory PanelAnalyzeResult.fromJson(Map<String, dynamic> json) {
+    final rawAnalysis = json['analysis'];
+    final rawScene = json['scene'];
+    return PanelAnalyzeResult(
+      analysis: rawAnalysis is Map<String, dynamic>
+          ? PanelAnalysis.fromJson(rawAnalysis)
+          : const PanelAnalysis(
+              title: '',
+              narration: '',
+              dialogue: <PanelDialogueLine>[],
+              visualPrompt: '',
+              cameraAngle: 'medium shot',
+              durationSeconds: 5,
+              detectedCharacters: <String>[],
+            ),
+      scene: rawScene is Map<String, dynamic>
+          ? Scene.fromJson(rawScene)
+          : const Scene(
+              projectId: '',
+              sceneNumber: 1,
+              title: '',
+              narration: '',
+              visualPrompt: '',
+              cameraAngle: 'medium shot',
+              durationSeconds: 5,
+            ),
+      providerUsed: (json['provider_used'] ?? 'gemini_vision').toString(),
+    );
+  }
+}
+
 /// Converts a human-readable title into a URL-safe project_id that matches
 /// the backend pattern `^[A-Za-z0-9_-]+$`.
 String slugifyProjectId(String title) {

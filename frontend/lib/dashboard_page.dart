@@ -69,8 +69,11 @@ class _DashboardPageState extends State<DashboardPage> {
 
   bool _loadingScenes = false;
   bool _generatingScenes = false;
+  bool _analyzingPanel = false;
   String? _scenesError;
   final Map<String, String> _splitProviders = <String, String>{};
+  final Map<String, PanelAnalyzeResult> _lastPanelResults =
+      <String, PanelAnalyzeResult>{};
 
   bool _loadingCharacters = false;
   bool _savingCharacter = false;
@@ -912,6 +915,105 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _generatingScenes = false;
         _scenesError = 'Unable to generate scenes: $e';
+      });
+    }
+  }
+
+  Future<void> _analyzeManhwaPanel() async {
+    final project = _selectedProject;
+    if (project == null || _analyzingPanel) {
+      return;
+    }
+
+    final geminiKey = (_apiKeys[ApiKeyProvider.gemini] ?? '').trim();
+    if (geminiKey.isEmpty) {
+      setState(() {
+        _scenesError =
+            'Add a Gemini API key in Settings (gear icon) before analyzing a manhwa panel.';
+      });
+      return;
+    }
+
+    setState(() {
+      _scenesError = null;
+    });
+
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select manhwa/comic panel image (.png, .jpg, .jpeg)',
+        type: FileType.custom,
+        allowedExtensions: const <String>['png', 'jpg', 'jpeg'],
+      );
+
+      if (picked == null || !mounted) {
+        return;
+      }
+
+      final filePath = picked.path;
+      if (filePath == null || filePath.isEmpty) {
+        setState(() {
+          _scenesError = 'Selected panel does not have a local disk path.';
+        });
+        return;
+      }
+
+      final ext = (picked.extension ?? '').toLowerCase();
+      if (!const <String>['png', 'jpg', 'jpeg'].contains(ext)) {
+        setState(() {
+          _scenesError =
+              'Unsupported panel type ".$ext". Allowed: .png, .jpg, .jpeg.';
+        });
+        return;
+      }
+
+      setState(() {
+        _analyzingPanel = true;
+        _scenesError = null;
+      });
+
+      final result = await _api.analyzeManhwaPanel(
+        projectId: project.id,
+        filePath: filePath,
+        geminiKey: geminiKey,
+      );
+      if (!mounted) {
+        return;
+      }
+
+      final existingIdx = project.scenes.indexWhere(
+        (s) => s.sceneNumber == result.scene.sceneNumber,
+      );
+      if (existingIdx >= 0) {
+        project.scenes[existingIdx] = result.scene;
+      } else {
+        project.scenes.add(result.scene);
+        project.scenes.sort(
+          (a, b) => a.sceneNumber.compareTo(b.sceneNumber),
+        );
+      }
+
+      final key = _sceneKey(project.id, result.scene.sceneNumber);
+      setState(() {
+        _analyzingPanel = false;
+        _scenesError = null;
+        _lastPanelResults[project.id] = result;
+        _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
+      });
+    } on ApiException catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _analyzingPanel = false;
+        _scenesError = e.message;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _analyzingPanel = false;
+        _scenesError = 'Unable to analyze manhwa panel: $e';
       });
     }
   }
@@ -2228,14 +2330,16 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
               Icon(
                 Icons.view_agenda_outlined,
                 size: 16,
                 color: _Palette.inkSecondary,
               ),
-              const SizedBox(width: 8),
               Text(
                 'STORYBOARD SCENES',
                 style: TextStyle(
@@ -2245,7 +2349,6 @@ class _DashboardPageState extends State<DashboardPage> {
                   color: _Palette.inkSecondary,
                 ),
               ),
-              const SizedBox(width: 10),
               if (project.scenes.isNotEmpty)
                 Text(
                   '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
@@ -2255,14 +2358,24 @@ class _DashboardPageState extends State<DashboardPage> {
                     color: _Palette.inkMuted,
                   ),
                 ),
-              if (_splitProviders[project.id] != null) ...<Widget>[
-                const SizedBox(width: 8),
+              if (_splitProviders[project.id] != null)
                 _buildTag(
                   'Split via: ${_splitProviders[project.id]}',
                   filled: false,
                 ),
-              ],
-              const Spacer(),
+              if (_lastPanelResults[project.id] != null)
+                _buildTag(
+                  'Panel via: ${_lastPanelResults[project.id]!.providerUsed}',
+                  filled: false,
+                ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
               FilledButton.icon(
                 onPressed: canGenerate ? _generateScenes : null,
                 icon: _generatingScenes
@@ -2277,6 +2390,24 @@ class _DashboardPageState extends State<DashboardPage> {
                     : const Icon(Icons.auto_awesome_mosaic_outlined, size: 16),
                 label: Text(
                   _generatingScenes ? 'Generating...' : 'Generate Scenes',
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _analyzingPanel ? null : _analyzeManhwaPanel,
+                icon: _analyzingPanel
+                    ? SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: _Palette.ink,
+                        ),
+                      )
+                    : const Icon(Icons.document_scanner_outlined, size: 16),
+                label: Text(
+                  _analyzingPanel
+                      ? 'Analyzing Panel...'
+                      : 'Analyze Manhwa Panel',
                 ),
               ),
             ],
@@ -2308,12 +2439,78 @@ class _DashboardPageState extends State<DashboardPage> {
               style: TextStyle(fontSize: 11, color: _Palette.inkMuted),
             ),
           ],
-          if (_loadingScenes || _generatingScenes) ...<Widget>[
+          if (_loadingScenes || _generatingScenes || _analyzingPanel) ...<Widget>[
             const SizedBox(height: 12),
             LinearProgressIndicator(
               minHeight: 2,
               color: _Palette.ink,
               backgroundColor: _Palette.subtle,
+            ),
+          ],
+          if (_lastPanelResults[project.id] != null) ...<Widget>[
+            const SizedBox(height: 12),
+            Builder(
+              builder: (_) {
+                final panelResult = _lastPanelResults[project.id]!;
+                final detected = panelResult.analysis.detectedCharacters;
+                final detectedText = detected.isEmpty
+                    ? 'No characters detected'
+                    : 'Detected: ${detected.join(', ')}';
+                return Container(
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: _Palette.subtle,
+                    border: Border.all(color: _Palette.borderStrong),
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      Icon(
+                        Icons.check_rounded,
+                        size: 15,
+                        color: _Palette.ink,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 4,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: <Widget>[
+                                _buildTag(
+                                  'Panel via: ${panelResult.providerUsed}',
+                                  filled: false,
+                                ),
+                                Text(
+                                  'Scene ${panelResult.scene.sceneNumber}: ${panelResult.analysis.title}',
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                    color: _Palette.ink,
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 3),
+                            Text(
+                              detectedText,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                                color: _Palette.inkSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
             ),
           ],
           if (_scenesError != null) ...<Widget>[

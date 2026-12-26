@@ -807,6 +807,59 @@ class StudioApiClient {
     }
   }
 
+  Future<PanelAnalyzeResult> analyzeManhwaPanel({
+    required String projectId,
+    required String filePath,
+    String? geminiKey,
+  }) async {
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/panels/analyze',
+    );
+    final request = http.MultipartRequest('POST', uri);
+    final cleanKey = geminiKey?.trim();
+    if (cleanKey != null && cleanKey.isNotEmpty) {
+      request.headers['X-Gemini-Key'] = cleanKey;
+    }
+
+    try {
+      request.files.add(
+        await http.MultipartFile.fromPath('file', filePath),
+      );
+
+      final streamed = await _client
+          .send(request)
+          .timeout(const Duration(seconds: 60));
+      final response = await http.Response.fromStream(streamed);
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to analyze panel (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw const ApiException(
+          'Unexpected non-object response from /panels/analyze.',
+        );
+      }
+
+      return PanelAnalyzeResult.fromJson(decoded);
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Analyzing panel timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /panels/analyze: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to analyze panel: $e');
+    }
+  }
+
   void dispose() {
     _client.close();
   }
