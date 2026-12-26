@@ -337,6 +337,37 @@ def get_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
     return dict(row) if row is not None else None
 
 
+def delete_scene(project_id: str, scene_number: int) -> dict[str, Any] | None:
+    """Delete a single scene row and return the deleted scene dict, or None."""
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                id,
+                project_id,
+                scene_number,
+                title,
+                narration,
+                visual_prompt,
+                camera_angle,
+                duration_seconds,
+                keyframe_path,
+                clip_path,
+                audio_path
+            FROM scenes
+            WHERE project_id = ? AND scene_number = ?
+            """,
+            (project_id, scene_number),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM scenes WHERE project_id = ? AND scene_number = ?",
+            (project_id, scene_number),
+        )
+    return dict(row)
+
+
 def update_scene_keyframe(
     project_id: str,
     scene_number: int,

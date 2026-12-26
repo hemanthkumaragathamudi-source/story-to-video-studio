@@ -10,13 +10,14 @@ from typing import Any
 from dotenv import load_dotenv
 from fastapi import Body, FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 from app.models.database import (
     add_character,
     append_scene,
     delete_character,
+    delete_scene,
     get_character,
     get_project,
     get_scene,
@@ -38,8 +39,10 @@ from app.providers.audio_provider import (
     ElevenLabsAudioProvider,
     MockAudioProvider,
     concat_audio_segments,
+    list_all_edge_voices,
     parse_dialogue_lines,
     resolve_voice_for_speaker,
+    synthesize_voice_preview,
 )
 from app.providers.image_provider import MockImageProvider
 from app.providers.runway_provider import RunwayVideoProvider
@@ -86,6 +89,11 @@ class ProjectCreateRequest(BaseModel):
 
 class SplitStoryRequest(BaseModel):
     filename: str | None = None
+
+
+class VoicePreviewRequest(BaseModel):
+    voice_preset: str = Field(..., min_length=1)
+    text: str | None = None
 
 
 class CharacterCreateRequest(BaseModel):
@@ -183,10 +191,40 @@ async def ffmpeg_status() -> dict[str, bool]:
 
 
 @app.get("/audio/voices")
-async def list_tts_voices() -> dict[str, list[dict[str, str]]]:
+async def list_tts_voices(
+    all: bool = False,
+    locale: str | None = None,
+) -> dict[str, list[dict[str, str]]]:
+    if not all:
+        return {
+            "voices": DEFAULT_TTS_VOICES,
+        }
+    voices = await list_all_edge_voices()
+    clean_locale = (locale or "").strip().lower()
+    if clean_locale:
+        voices = [
+            v
+            for v in voices
+            if str(v.get("locale") or "").lower().startswith(clean_locale)
+        ]
     return {
-        "voices": DEFAULT_TTS_VOICES,
+        "voices": voices,
     }
+
+
+@app.post("/audio/preview")
+async def preview_tts_voice(payload: VoicePreviewRequest) -> Response:
+    voice_preset = payload.voice_preset.strip()
+    if not voice_preset:
+        raise HTTPException(status_code=400, detail="voice_preset must not be empty.")
+    try:
+        mp3_bytes = await synthesize_voice_preview(
+            voice_preset=voice_preset,
+            sample_text=payload.text,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return Response(content=mp3_bytes, media_type="audio/mpeg")
 
 
 @app.post("/projects", status_code=201)
@@ -327,6 +365,48 @@ async def get_project_scenes(project_id: str) -> list[dict[str, Any]]:
             detail=f"Project '{project_id}' not found.",
         )
     return list_scenes(project_id)
+
+
+@app.delete("/projects/{project_id}/scenes/{scene_number}")
+async def remove_project_scene(
+    project_id: str,
+    scene_number: int,
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    deleted_scene = delete_scene(project_id=project_id, scene_number=scene_number)
+    if deleted_scene is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+
+    # Best-effort removal of scene media files strictly confined inside project_dir.
+    repo_root = REPO_ROOT.resolve()
+    for field in ("keyframe_path", "audio_path", "clip_path"):
+        raw_path = deleted_scene.get(field)
+        if not raw_path:
+            continue
+        try:
+            candidate = (repo_root / str(raw_path)).resolve()
+            if project_dir in candidate.parents and candidate.is_file():
+                candidate.unlink()
+        except OSError:
+            pass
+
+    return {
+        "deleted": True,
+        "scene_number": scene_number,
+    }
 
 
 @app.post("/projects/{project_id}/characters", status_code=201)

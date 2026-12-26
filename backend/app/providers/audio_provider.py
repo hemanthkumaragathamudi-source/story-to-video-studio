@@ -450,3 +450,81 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_ALL_EDGE_VOICES_CACHE: list[dict[str, str]] | None = None
+DEFAULT_PREVIEW_SAMPLE_TEXT = "Hello! This is a quick voice preview for your story."
+
+
+def _format_voice_label(short_name: str, friendly_name: str, gender: str, locale: str) -> str:
+    # Friendly names from edge-tts look like "Microsoft Andrew Online (Natural) - English (United States)"
+    display = short_name.split("-")[-1].replace("Neural", "")
+    if "Microsoft " in friendly_name and " Online" in friendly_name:
+        extracted = friendly_name.split("Microsoft ", 1)[1].split(" Online", 1)[0].strip()
+        if extracted:
+            display = extracted
+    gender_text = gender.capitalize() if gender else "Neutral"
+    return f"{display} — {gender_text}, {locale}"
+
+
+async def list_all_edge_voices() -> list[dict[str, str]]:
+    """Fetch and cache the full edge-tts voice library, falling back to curated list."""
+    global _ALL_EDGE_VOICES_CACHE
+    if _ALL_EDGE_VOICES_CACHE is not None:
+        return list(_ALL_EDGE_VOICES_CACHE)
+
+    try:
+        import edge_tts  # type: ignore[import-not-found]
+
+        raw_voices = await asyncio.wait_for(edge_tts.list_voices(), timeout=15.0)
+        parsed: list[dict[str, str]] = []
+        for entry in raw_voices:
+            short_name = str(entry.get("ShortName") or "").strip()
+            if not short_name:
+                continue
+            friendly_name = str(entry.get("FriendlyName") or short_name).strip()
+            locale = str(entry.get("Locale") or "").strip()
+            gender = str(entry.get("Gender") or "").strip()
+            parsed.append(
+                {
+                    "id": short_name,
+                    "label": _format_voice_label(short_name, friendly_name, gender, locale),
+                    "name": friendly_name,
+                    "gender": gender.lower(),
+                    "locale": locale,
+                }
+            )
+        if parsed:
+            parsed.sort(key=lambda v: (v["locale"], v["label"]))
+            _ALL_EDGE_VOICES_CACHE = parsed
+            return list(parsed)
+    except Exception:
+        pass
+
+    return [
+        {
+            **voice,
+            "name": voice["label"],
+        }
+        for voice in DEFAULT_TTS_VOICES
+    ]
+
+
+async def synthesize_voice_preview(
+    voice_preset: str,
+    sample_text: str | None = None,
+) -> bytes:
+    """Synthesize a short MP3 voice preview into memory and clean up temp files."""
+    text = (sample_text or "").strip() or DEFAULT_PREVIEW_SAMPLE_TEXT
+    # Keep preview samples short (~3 seconds).
+    text = text[:200]
+
+    provider = EdgeTTSAudioProvider()
+    with tempfile.TemporaryDirectory(prefix="tts_preview_") as tmp_dir:
+        out_file = Path(tmp_dir) / "preview.mp3"
+        await provider.generate_narration_async(
+            text=text,
+            output_path=str(out_file),
+            voice_preset=voice_preset,
+        )
+        return out_file.read_bytes()
