@@ -109,6 +109,32 @@ class Character {
 }
 
 @immutable
+class TtsVoice {
+  const TtsVoice({
+    required this.id,
+    required this.label,
+    required this.gender,
+    required this.locale,
+  });
+
+  final String id;
+  final String label;
+  final String gender;
+  final String locale;
+
+  factory TtsVoice.fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] ?? '').toString();
+    final label = (json['label'] ?? id).toString();
+    return TtsVoice(
+      id: id,
+      label: label.isEmpty ? id : label,
+      gender: (json['gender'] ?? '').toString(),
+      locale: (json['locale'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
 class Scene {
   const Scene({
     this.id,

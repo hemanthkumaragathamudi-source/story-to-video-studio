@@ -480,6 +480,48 @@ class StudioApiClient {
     }
   }
 
+  Future<List<TtsVoice>> listTtsVoices() async {
+    try {
+      final response = await _client
+          .get(_endpoint('/audio/voices'))
+          .timeout(const Duration(seconds: 5));
+
+      if (response.statusCode != 200) {
+        throw ApiException(
+          _extractErrorDetail(
+            response,
+            'Failed to load voices (HTTP ${response.statusCode}).',
+          ),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final decoded = jsonDecode(response.body);
+      final rawVoices = decoded is Map<String, dynamic>
+          ? decoded['voices']
+          : decoded;
+      if (rawVoices is! List) {
+        throw const ApiException(
+          'Unexpected response format from /audio/voices.',
+        );
+      }
+
+      return rawVoices
+          .whereType<Map<String, dynamic>>()
+          .map(TtsVoice.fromJson)
+          .where((voice) => voice.id.isNotEmpty)
+          .toList();
+    } on ApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const ApiException('Loading voices timed out.');
+    } on FormatException catch (e) {
+      throw ApiException('Invalid JSON from /audio/voices: ${e.message}');
+    } catch (e) {
+      throw ApiException('Failed to load voices: $e');
+    }
+  }
+
   Future<Scene> generateSceneKeyframe({
     required String projectId,
     required int sceneNumber,

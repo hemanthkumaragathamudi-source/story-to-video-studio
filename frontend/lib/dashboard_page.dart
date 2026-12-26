@@ -76,6 +76,8 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _savingCharacter = false;
   final Set<int> _deletingCharacterIds = <int>{};
   String? _charactersError;
+  List<TtsVoice> _ttsVoices = <TtsVoice>[];
+  String? _selectedVoiceId;
 
   final Set<String> _generatingKeyframeKeys = <String>{};
   final Set<String> _uploadingKeyframeKeys = <String>{};
@@ -199,11 +201,44 @@ class _DashboardPageState extends State<DashboardPage> {
     if (status.isOnline) {
       await Future.wait<void>(<Future<void>>[
         _checkFfmpeg(),
+        _loadTtsVoices(),
         _loadProjects(),
       ]);
     } else if (_projects.isEmpty) {
       await _loadProjects();
     }
+  }
+
+  Future<void> _loadTtsVoices() async {
+    try {
+      final voices = await _api.listTtsVoices();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _ttsVoices = voices;
+        if (_selectedVoiceId != null &&
+            !voices.any((v) => v.id == _selectedVoiceId)) {
+          _selectedVoiceId = null;
+        }
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _ttsVoices = <TtsVoice>[];
+      });
+    }
+  }
+
+  String _voiceLabelFor(String voiceId) {
+    for (final voice in _ttsVoices) {
+      if (voice.id == voiceId) {
+        return voice.label;
+      }
+    }
+    return voiceId;
   }
 
   Future<void> _checkFfmpeg() async {
@@ -483,7 +518,9 @@ class _DashboardPageState extends State<DashboardPage> {
     }
 
     final description = _charDescController.text.trim();
-    final voicePreset = _charVoiceController.text.trim();
+    final voicePreset = _ttsVoices.isNotEmpty
+        ? (_selectedVoiceId ?? '').trim()
+        : _charVoiceController.text.trim();
 
     setState(() {
       _savingCharacter = true;
@@ -508,6 +545,7 @@ class _DashboardPageState extends State<DashboardPage> {
         _charNameController.clear();
         _charDescController.clear();
         _charVoiceController.clear();
+        _selectedVoiceId = null;
       });
     } on ApiException catch (e) {
       if (!mounted) {
@@ -1923,14 +1961,60 @@ class _DashboardPageState extends State<DashboardPage> {
                     const SizedBox(width: 10),
                     Expanded(
                       flex: 2,
-                      child: TextField(
-                        controller: _charVoiceController,
-                        enabled: !_savingCharacter,
-                        decoration: const InputDecoration(
-                          labelText: 'Voice preset (optional)',
-                          hintText: 'e.g. calm_tenor',
-                        ),
-                      ),
+                      child: _ttsVoices.isEmpty
+                          ? TextField(
+                              controller: _charVoiceController,
+                              enabled: !_savingCharacter,
+                              decoration: const InputDecoration(
+                                labelText: 'Voice preset (optional)',
+                                hintText: 'e.g. en-US-AndrewNeural',
+                              ),
+                            )
+                          : DropdownButtonFormField<String>(
+                              key: ValueKey<String>(
+                                'tts-voice-${_ttsVoices.length}-${_selectedVoiceId ?? 'none'}',
+                              ),
+                              initialValue: _selectedVoiceId,
+                              isExpanded: true,
+                              dropdownColor: _Palette.surface,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: _Palette.ink,
+                              ),
+                              decoration: const InputDecoration(
+                                labelText: 'Voice preset (optional)',
+                              ),
+                              hint: Text(
+                                'Default (Andrew — Male, US)',
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: _Palette.inkMuted,
+                                ),
+                              ),
+                              items: _ttsVoices
+                                  .map(
+                                    (voice) => DropdownMenuItem<String>(
+                                      value: voice.id,
+                                      child: Text(
+                                        voice.label,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: _Palette.ink,
+                                        ),
+                                      ),
+                                    ),
+                                  )
+                                  .toList(),
+                              onChanged: _savingCharacter
+                                  ? null
+                                  : (value) {
+                                      setState(() {
+                                        _selectedVoiceId = value;
+                                      });
+                                    },
+                            ),
                     ),
                   ],
                 ),
@@ -2080,7 +2164,10 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                     if (character.voicePreset != null) ...<Widget>[
                       const SizedBox(width: 8),
-                      _buildTag(character.voicePreset!, filled: false),
+                      _buildTag(
+                        _voiceLabelFor(character.voicePreset!),
+                        filled: false,
+                      ),
                     ],
                   ],
                 ),
