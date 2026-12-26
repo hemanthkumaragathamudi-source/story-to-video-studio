@@ -84,10 +84,20 @@ def init_db() -> None:
                 description TEXT,
                 reference_image_path TEXT,
                 voice_preset TEXT,
+                body_type TEXT,
+                height TEXT,
+                hair TEXT,
+                outfit TEXT,
+                art_style TEXT,
                 FOREIGN KEY(project_id) REFERENCES projects(project_id)
             )
             """
         )
+        _ensure_column(conn, "characters", "body_type", "TEXT")
+        _ensure_column(conn, "characters", "height", "TEXT")
+        _ensure_column(conn, "characters", "hair", "TEXT")
+        _ensure_column(conn, "characters", "outfit", "TEXT")
+        _ensure_column(conn, "characters", "art_style", "TEXT")
 
 
 def upsert_project(
@@ -444,12 +454,46 @@ def update_scene_audio(
     return dict(row) if row is not None else None
 
 
+_CHARACTER_SELECT = """
+    SELECT
+        id,
+        project_id,
+        name,
+        description,
+        reference_image_path,
+        voice_preset,
+        body_type,
+        height,
+        hair,
+        outfit,
+        art_style
+    FROM characters
+"""
+
+_CHARACTER_UPDATABLE_FIELDS = {
+    "name",
+    "description",
+    "reference_image_path",
+    "voice_preset",
+    "body_type",
+    "height",
+    "hair",
+    "outfit",
+    "art_style",
+}
+
+
 def add_character(
     project_id: str,
     name: str,
     description: str,
     reference_image_path: str | None = None,
     voice_preset: str | None = None,
+    body_type: str | None = None,
+    height: str | None = None,
+    hair: str | None = None,
+    outfit: str | None = None,
+    art_style: str | None = None,
 ) -> dict[str, Any]:
     """Insert a character sheet record for a project."""
     with get_connection() as conn:
@@ -460,45 +504,81 @@ def add_character(
                 name,
                 description,
                 reference_image_path,
-                voice_preset
+                voice_preset,
+                body_type,
+                height,
+                hair,
+                outfit,
+                art_style
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (project_id, name, description, reference_image_path, voice_preset),
-        )
-        row = conn.execute(
-            """
-            SELECT
-                id,
+            (
                 project_id,
                 name,
                 description,
                 reference_image_path,
-                voice_preset
-            FROM characters
-            WHERE id = ?
-            """,
+                voice_preset,
+                body_type,
+                height,
+                hair,
+                outfit,
+                art_style,
+            ),
+        )
+        row = conn.execute(
+            f"{_CHARACTER_SELECT} WHERE id = ?",
             (cursor.lastrowid,),
         ).fetchone()
     return dict(row)
+
+
+def get_character(project_id: str, character_id: int) -> dict[str, Any] | None:
+    """Fetch a single character by project_id and character_id."""
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_CHARACTER_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, character_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_character(
+    project_id: str,
+    character_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    """Update allowed fields on a character belonging to project_id."""
+    updates = {
+        key: value
+        for key, value in fields.items()
+        if key in _CHARACTER_UPDATABLE_FIELDS
+    }
+    if not updates:
+        return get_character(project_id, character_id)
+
+    assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+    params = list(updates.values()) + [project_id, character_id]
+
+    with get_connection() as conn:
+        cursor = conn.execute(
+            f"UPDATE characters SET {assignments} WHERE project_id = ? AND id = ?",
+            params,
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            f"{_CHARACTER_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, character_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
 
 
 def list_characters(project_id: str) -> list[dict[str, Any]]:
     """Return all saved characters for a project ordered by creation order."""
     with get_connection() as conn:
         rows = conn.execute(
-            """
-            SELECT
-                id,
-                project_id,
-                name,
-                description,
-                reference_image_path,
-                voice_preset
-            FROM characters
-            WHERE project_id = ?
-            ORDER BY id ASC
-            """,
+            f"{_CHARACTER_SELECT} WHERE project_id = ? ORDER BY id ASC",
             (project_id,),
         ).fetchall()
     return [dict(row) for row in rows]

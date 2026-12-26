@@ -17,6 +17,7 @@ from app.models.database import (
     add_character,
     append_scene,
     delete_character,
+    get_character,
     get_project,
     get_scene,
     init_db,
@@ -24,6 +25,7 @@ from app.models.database import (
     list_projects,
     list_scenes,
     replace_scenes,
+    update_character,
     update_project_final_video,
     update_scene_audio,
     update_scene_clip,
@@ -91,6 +93,54 @@ class CharacterCreateRequest(BaseModel):
     description: str = ""
     reference_image_path: str | None = None
     voice_preset: str | None = None
+    body_type: str | None = None
+    height: str | None = None
+    hair: str | None = None
+    outfit: str | None = None
+    art_style: str | None = None
+
+
+class CharacterUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    reference_image_path: str | None = None
+    voice_preset: str | None = None
+    body_type: str | None = None
+    height: str | None = None
+    hair: str | None = None
+    outfit: str | None = None
+    art_style: str | None = None
+
+
+def _clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned if cleaned else None
+
+
+def _format_character_summary(char: dict[str, Any]) -> str:
+    """Format name, description, and structured visual traits for prompts/vision."""
+    name = str(char.get("name") or "").strip()
+    if not name:
+        return ""
+    parts: list[str] = []
+    desc = str(char.get("description") or "").strip()
+    if desc:
+        parts.append(desc)
+    for key, label in (
+        ("body_type", "build"),
+        ("height", "height"),
+        ("hair", "hair"),
+        ("outfit", "outfit"),
+        ("art_style", "style"),
+    ):
+        val = str(char.get(key) or "").strip()
+        if val:
+            parts.append(f"{label}: {val}")
+    if not parts:
+        return name
+    return f"{name}: {', '.join(parts)}"
 
 
 def _validate_project_id(project_id: str) -> str:
@@ -311,7 +361,146 @@ async def create_project_character(
         description=description,
         reference_image_path=reference_image_path,
         voice_preset=voice_preset,
+        body_type=_clean_optional_text(payload.body_type),
+        height=_clean_optional_text(payload.height),
+        hair=_clean_optional_text(payload.hair),
+        outfit=_clean_optional_text(payload.outfit),
+        art_style=_clean_optional_text(payload.art_style),
     )
+
+
+@app.patch("/projects/{project_id}/characters/{character_id}")
+async def edit_project_character(
+    project_id: str,
+    character_id: int,
+    payload: CharacterUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Project '{project_id}' not found.",
+        )
+
+    existing = get_character(project_id=project_id, character_id=character_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Character '{character_id}' not found in project '{project_id}'.",
+        )
+
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned_updates: dict[str, Any] = {}
+    for key, value in raw_updates.items():
+        if key == "name":
+            if value is None or not str(value).strip():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Character name must not be empty.",
+                )
+            cleaned_updates["name"] = str(value).strip()
+        elif key == "description":
+            cleaned_updates["description"] = "" if value is None else str(value).strip()
+        else:
+            cleaned_updates[key] = _clean_optional_text(value)
+
+    updated = update_character(
+        project_id=project_id,
+        character_id=character_id,
+        **cleaned_updates,
+    )
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Character '{character_id}' not found in project '{project_id}'.",
+        )
+    return updated
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/reference/upload")
+async def upload_character_reference(
+    project_id: str,
+    character_id: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        project = get_project(project_id)
+        if project is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Project '{project_id}' not found.",
+            )
+
+        existing = get_character(project_id=project_id, character_id=character_id)
+        if existing is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Character '{character_id}' not found in project '{project_id}'.",
+            )
+
+        if not file.filename:
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded reference image must have a filename.",
+            )
+
+        safe_upload_name = Path(file.filename).name
+        ext = Path(safe_upload_name).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail="Only .png, .jpg, and .jpeg character reference images are allowed.",
+            )
+
+        chars_dir = (project_dir / "characters").resolve()
+        if project_dir not in chars_dir.parents:
+            raise HTTPException(status_code=400, detail="Invalid characters path.")
+        chars_dir.mkdir(parents=True, exist_ok=True)
+
+        output_file = (chars_dir / f"char_{character_id}{ext}").resolve()
+        if chars_dir not in output_file.parents:
+            raise HTTPException(status_code=400, detail="Invalid reference output path.")
+
+        with output_file.open("wb") as buffer:
+            shutil.copyfileobj(file.file, buffer)
+
+        relative_path = output_file.relative_to(REPO_ROOT).as_posix()
+        updated = update_character(
+            project_id=project_id,
+            character_id=character_id,
+            reference_image_path=relative_path,
+        )
+        if updated is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Character '{character_id}' not found in project '{project_id}'.",
+            )
+        return updated
+    finally:
+        await file.close()
+
+
+@app.get("/projects/{project_id}/characters/references/{filename}")
+async def get_character_reference(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    chars_dir = (project_dir / "characters").resolve()
+    if project_dir not in chars_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid characters path.")
+
+    target_file = (chars_dir / safe_filename).resolve()
+    if chars_dir not in target_file.parents or not target_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Reference image '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    guessed, _ = mimetypes.guess_type(str(target_file))
+    media_type = guessed or "application/octet-stream"
+    return FileResponse(target_file, media_type=media_type)
 
 
 @app.get("/projects/{project_id}/characters")
@@ -376,9 +565,9 @@ async def generate_scene_keyframe(
 
     characters = list_characters(project_id)
     character_descriptions = [
-        f"{c['name']}: {c['description']}" if c.get("description") else str(c["name"])
+        summary
         for c in characters
-        if c.get("name")
+        if (summary := _format_character_summary(c))
     ]
 
     keyframes_dir = (project_dir / "keyframes").resolve()
@@ -874,9 +1063,9 @@ async def analyze_project_panel(
 
         characters = list_characters(project_id)
         known_characters = [
-            f"{c['name']} ({c['description']})" if c.get("description") else str(c["name"])
+            summary
             for c in characters
-            if c.get("name")
+            if (summary := _format_character_summary(c))
         ]
 
         try:
