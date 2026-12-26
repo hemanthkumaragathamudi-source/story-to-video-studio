@@ -8,24 +8,39 @@ import 'package:flutter_svg/flutter_svg.dart';
 import 'api_client.dart';
 import 'models.dart';
 import 'services/api_key_storage.dart';
+import 'settings_page.dart';
 
 class _Palette {
-  static const Color bg = Color(0xFFF7F7F7);
-  static const Color surface = Color(0xFFFFFFFF);
-  static const Color subtle = Color(0xFFF0F0F0);
-  static const Color border = Color(0xFFE0E0E0);
-  static const Color borderStrong = Color(0xFF1A1A1A);
-  static const Color ink = Color(0xFF0A0A0A);
-  static const Color inkSecondary = Color(0xFF595959);
-  static const Color inkMuted = Color(0xFF8C8C8C);
-  static const Color inverseInk = Color(0xFFFFFFFF);
+  static bool _isDark = true;
+
+  static void sync(BuildContext context) {
+    _isDark = Theme.of(context).brightness == Brightness.dark;
+  }
+
+  static Color get bg => _isDark ? const Color(0xFF0A0A0A) : const Color(0xFFF7F7F7);
+  static Color get surface => _isDark ? const Color(0xFF141414) : const Color(0xFFFFFFFF);
+  static Color get subtle => _isDark ? const Color(0xFF1F1F1F) : const Color(0xFFF0F0F0);
+  static Color get border => _isDark ? const Color(0xFF2B2B2B) : const Color(0xFFE0E0E0);
+  static Color get borderStrong => _isDark ? const Color(0xFFE5E5E5) : const Color(0xFF1A1A1A);
+  static Color get ink => _isDark ? const Color(0xFFF5F5F5) : const Color(0xFF0A0A0A);
+  static Color get inkSecondary => _isDark ? const Color(0xFFB5B5B5) : const Color(0xFF595959);
+  static Color get inkMuted => _isDark ? const Color(0xFF7D7D7D) : const Color(0xFF8C8C8C);
+  static Color get inverseInk => _isDark ? const Color(0xFF0A0A0A) : const Color(0xFFFFFFFF);
 }
 
 class DashboardPage extends StatefulWidget {
-  const DashboardPage({super.key, this.apiClient, this.apiKeyStorage});
+  const DashboardPage({
+    super.key,
+    this.apiClient,
+    this.apiKeyStorage,
+    this.themeMode = ThemeMode.dark,
+    this.onThemeModeChanged,
+  });
 
   final StudioApiClient? apiClient;
   final ApiKeyStorage? apiKeyStorage;
+  final ThemeMode themeMode;
+  final ValueChanged<ThemeMode>? onThemeModeChanged;
 
   @override
   State<DashboardPage> createState() => _DashboardPageState();
@@ -42,19 +57,9 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _charDescController = TextEditingController();
   final TextEditingController _charVoiceController = TextEditingController();
 
-  final Map<ApiKeyProvider, TextEditingController> _keyControllers =
-      <ApiKeyProvider, TextEditingController>{
-    for (final provider in ApiKeyProvider.values)
-      provider: TextEditingController(),
+  Map<ApiKeyProvider, String> _apiKeys = <ApiKeyProvider, String>{
+    for (final provider in ApiKeyProvider.values) provider: '',
   };
-  final Map<ApiKeyProvider, bool> _keyVisible = <ApiKeyProvider, bool>{
-    for (final provider in ApiKeyProvider.values) provider: false,
-  };
-  bool _loadingKeys = true;
-  bool _savingKeys = false;
-  String? _keysFeedback;
-  String? _keysError;
-  Timer? _keysFeedbackTimer;
 
   final List<StudioProject> _projects = <StudioProject>[];
   String? _selectedProjectId;
@@ -111,24 +116,17 @@ class _DashboardPageState extends State<DashboardPage> {
     _keyStorage = widget.apiKeyStorage ?? ApiKeyStorage();
     _titleController.addListener(() => setState(() {}));
     _storyFilenameController.addListener(() => setState(() {}));
-    for (final controller in _keyControllers.values) {
-      controller.addListener(() => setState(() {}));
-    }
     _checkBackendHealth();
     _loadApiKeys();
   }
 
   @override
   void dispose() {
-    _keysFeedbackTimer?.cancel();
     _titleController.dispose();
     _storyFilenameController.dispose();
     _charNameController.dispose();
     _charDescController.dispose();
     _charVoiceController.dispose();
-    for (final controller in _keyControllers.values) {
-      controller.dispose();
-    }
     if (_ownsApiClient) {
       _api.dispose();
     }
@@ -138,22 +136,6 @@ class _DashboardPageState extends State<DashboardPage> {
   String _sceneKey(String projectId, int sceneNumber) =>
       '$projectId::$sceneNumber';
 
-  void _showKeysFeedback(String message) {
-    _keysFeedbackTimer?.cancel();
-    setState(() {
-      _keysFeedback = message;
-      _keysError = null;
-    });
-    _keysFeedbackTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _keysFeedback = null;
-      });
-    });
-  }
-
   Future<void> _loadApiKeys() async {
     try {
       final stored = await _keyStorage.loadAll();
@@ -161,85 +143,27 @@ class _DashboardPageState extends State<DashboardPage> {
         return;
       }
       setState(() {
-        for (final provider in ApiKeyProvider.values) {
-          _keyControllers[provider]!.text = stored[provider] ?? '';
-        }
-        _loadingKeys = false;
-        _keysError = null;
+        _apiKeys = stored;
       });
-    } catch (e) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _loadingKeys = false;
-        _keysError = 'Unable to load saved keys from secure storage.';
-      });
+    } catch (_) {
+      // Keep existing in-memory map if secure storage read fails.
     }
   }
 
-  Future<void> _saveApiKeys() async {
-    if (_savingKeys) {
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsPage(
+          themeMode: widget.themeMode,
+          onThemeModeChanged: widget.onThemeModeChanged ?? (_) {},
+          apiKeyStorage: _keyStorage,
+        ),
+      ),
+    );
+    if (!mounted) {
       return;
     }
-    setState(() {
-      _savingKeys = true;
-      _keysError = null;
-      _keysFeedback = null;
-    });
-    try {
-      final values = <ApiKeyProvider, String>{
-        for (final provider in ApiKeyProvider.values)
-          provider: _keyControllers[provider]!.text,
-      };
-      await _keyStorage.saveAll(values);
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _savingKeys = false;
-      });
-      _showKeysFeedback('Keys saved locally.');
-    } catch (e) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _savingKeys = false;
-        _keysError = 'Unable to save keys to secure storage.';
-      });
-    }
-  }
-
-  Future<void> _clearApiKey(ApiKeyProvider provider) async {
-    if (_savingKeys) {
-      return;
-    }
-    setState(() {
-      _savingKeys = true;
-      _keysError = null;
-      _keysFeedback = null;
-    });
-    try {
-      await _keyStorage.clearKey(provider);
-      if (!mounted) {
-        return;
-      }
-      _keyControllers[provider]!.clear();
-      setState(() {
-        _keyVisible[provider] = false;
-        _savingKeys = false;
-      });
-      _showKeysFeedback('${provider.label} cleared.');
-    } catch (e) {
-      if (!mounted) {
-        return;
-      }
-      setState(() {
-        _savingKeys = false;
-        _keysError = 'Unable to clear ${provider.label}.';
-      });
-    }
+    await _loadApiKeys();
   }
 
   StudioProject? get _selectedProject {
@@ -317,7 +241,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.renderSceneClip(
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
-        runwayKey: _keyControllers[ApiKeyProvider.runway]?.text,
+        runwayKey: _apiKeys[ApiKeyProvider.runway],
       );
       if (!mounted) {
         return;
@@ -798,7 +722,7 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.generateSceneAudio(
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
-        elevenLabsKey: _keyControllers[ApiKeyProvider.elevenLabs]?.text,
+        elevenLabsKey: _apiKeys[ApiKeyProvider.elevenLabs],
       );
       if (!mounted) {
         return;
@@ -904,8 +828,8 @@ class _DashboardPageState extends State<DashboardPage> {
       final result = await _api.splitStoryIntoScenes(
         projectId: project.id,
         filename: filename,
-        geminiKey: _keyControllers[ApiKeyProvider.gemini]?.text,
-        groqKey: _keyControllers[ApiKeyProvider.groq]?.text,
+        geminiKey: _apiKeys[ApiKeyProvider.gemini],
+        groqKey: _apiKeys[ApiKeyProvider.groq],
       );
       if (!mounted) {
         return;
@@ -1122,12 +1046,13 @@ class _DashboardPageState extends State<DashboardPage> {
 
   @override
   Widget build(BuildContext context) {
+    _Palette.sync(context);
     return Scaffold(
       backgroundColor: _Palette.bg,
       body: Column(
         children: <Widget>[
           _buildTopBar(),
-          const Divider(height: 1, thickness: 1, color: _Palette.border),
+          Divider(height: 1, thickness: 1, color: _Palette.border),
           Expanded(
             child: LayoutBuilder(
               builder: (context, constraints) {
@@ -1140,7 +1065,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         width: 320,
                         child: _buildSidebar(),
                       ),
-                      const VerticalDivider(
+                      VerticalDivider(
                         width: 1,
                         thickness: 1,
                         color: _Palette.border,
@@ -1194,7 +1119,7 @@ class _DashboardPageState extends State<DashboardPage> {
               borderRadius: BorderRadius.circular(4),
             ),
             alignment: Alignment.center,
-            child: const Text(
+            child: Text(
               'S',
               style: TextStyle(
                 color: _Palette.inverseInk,
@@ -1204,7 +1129,7 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
           ),
           const SizedBox(width: 12),
-          const Column(
+          Column(
             mainAxisAlignment: MainAxisAlignment.center,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
@@ -1270,7 +1195,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         : _ffmpegAvailable!
                             ? 'FFmpeg: Ready'
                             : 'FFmpeg: Missing',
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _Palette.ink,
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -1311,7 +1236,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   const SizedBox(width: 8),
                   Text(
                     'Backend: $statusLabel',
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _Palette.ink,
                       fontSize: 12,
                       fontWeight: FontWeight.w600,
@@ -1322,7 +1247,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   const SizedBox(width: 10),
                   Text(
                     'mode: $modeLabel',
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: _Palette.inkSecondary,
                       fontSize: 12,
                       fontFamily: 'monospace',
@@ -1337,7 +1262,7 @@ class _DashboardPageState extends State<DashboardPage> {
             onPressed: _checkingHealth ? null : _checkBackendHealth,
             tooltip: 'Refresh backend health',
             icon: _checkingHealth
-                ? const SizedBox(
+                ? SizedBox(
                     width: 16,
                     height: 16,
                     child: CircularProgressIndicator(
@@ -1346,6 +1271,13 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   )
                 : const Icon(Icons.refresh, size: 18),
+            color: _Palette.ink,
+          ),
+          const SizedBox(width: 4),
+          IconButton(
+            onPressed: _openSettings,
+            tooltip: 'Settings',
+            icon: const Icon(Icons.settings_outlined, size: 19),
             color: _Palette.ink,
           ),
         ],
@@ -1384,7 +1316,7 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          const Text(
+          Text(
             'NEW PROJECT',
             style: TextStyle(
               fontSize: 11,
@@ -1407,7 +1339,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 12),
           Row(
             children: <Widget>[
-              const Text(
+              Text(
                 'ID:',
                 style: TextStyle(
                   fontSize: 11,
@@ -1434,7 +1366,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 10),
           Row(
             children: <Widget>[
-              const Text(
+              Text(
                 'Style:',
                 style: TextStyle(
                   fontSize: 11,
@@ -1445,7 +1377,7 @@ class _DashboardPageState extends State<DashboardPage> {
               const SizedBox(width: 8),
               _buildTag(kFixedAnimeStyleTag, filled: false),
               const SizedBox(width: 6),
-              const Text(
+              Text(
                 '(fixed)',
                 style: TextStyle(fontSize: 11, color: _Palette.inkMuted),
               ),
@@ -1455,7 +1387,7 @@ class _DashboardPageState extends State<DashboardPage> {
           FilledButton.icon(
             onPressed: _creatingProject ? null : _createProject,
             icon: _creatingProject
-                ? const SizedBox(
+                ? SizedBox(
                     width: 14,
                     height: 14,
                     child: CircularProgressIndicator(
@@ -1474,7 +1406,7 @@ class _DashboardPageState extends State<DashboardPage> {
   Widget _buildProjectsListCard({required bool scrollable}) {
     final header = Row(
       children: <Widget>[
-        const Text(
+        Text(
           'SAVED PROJECTS',
           style: TextStyle(
             fontSize: 11,
@@ -1485,7 +1417,7 @@ class _DashboardPageState extends State<DashboardPage> {
         ),
         const Spacer(),
         if (_loadingProjects)
-          const SizedBox(
+          SizedBox(
             width: 12,
             height: 12,
             child: CircularProgressIndicator(
@@ -1496,7 +1428,7 @@ class _DashboardPageState extends State<DashboardPage> {
         else
           Text(
             '${_projects.length}',
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 11,
               fontWeight: FontWeight.w700,
               fontFamily: 'monospace',
@@ -1524,7 +1456,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   ? 'Loading saved projects...'
                   : _projectsLoadError ??
                       'No saved projects yet. Create one above to upload a story or comic pages.',
-              style: const TextStyle(fontSize: 12, color: _Palette.inkMuted),
+              style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
             ),
           ),
         ],
@@ -1568,7 +1500,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   fontSize: 11,
                   fontFamily: 'monospace',
                   color: isSelected
-                      ? const Color(0xFFBDBDBD)
+                      ? _Palette.inverseInk.withAlpha(185)
                       : _Palette.inkMuted,
                 ),
               ),
@@ -1586,7 +1518,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     style: TextStyle(
                       fontSize: 11,
                       color: isSelected
-                          ? const Color(0xFFD9D9D9)
+                          ? _Palette.inverseInk.withAlpha(210)
                           : _Palette.inkSecondary,
                     ),
                   ),
@@ -1662,8 +1594,6 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
         ],
-        const SizedBox(height: 20),
-        _buildApiKeysSettingsCard(),
       ],
     );
   }
@@ -1689,13 +1619,13 @@ class _DashboardPageState extends State<DashboardPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Icon(
+              Icon(
                 Icons.movie_outlined,
                 size: 16,
                 color: _Palette.inkSecondary,
               ),
               const SizedBox(width: 8),
-              const Text(
+              Text(
                 'EXPORT FINAL VIDEO',
                 style: TextStyle(
                   fontSize: 11,
@@ -1707,7 +1637,7 @@ class _DashboardPageState extends State<DashboardPage> {
               const SizedBox(width: 10),
               Text(
                 '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11,
                   fontFamily: 'monospace',
                   color: _Palette.inkMuted,
@@ -1717,7 +1647,7 @@ class _DashboardPageState extends State<DashboardPage> {
               FilledButton.icon(
                 onPressed: isExporting ? null : () => _exportFinalVideo(project),
                 icon: isExporting
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
@@ -1737,13 +1667,13 @@ class _DashboardPageState extends State<DashboardPage> {
             ],
           ),
           const SizedBox(height: 6),
-          const Text(
+          Text(
             'Concatenates all rendered MP4 scene clips (with narration audio when present) into exports/final.mp4.',
             style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
           ),
           if (isExporting) ...<Widget>[
             const SizedBox(height: 12),
-            const LinearProgressIndicator(
+            LinearProgressIndicator(
               minHeight: 2,
               color: _Palette.ink,
               backgroundColor: _Palette.subtle,
@@ -1761,7 +1691,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.error_outline,
                     size: 15,
                     color: _Palette.ink,
@@ -1770,7 +1700,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: SelectableText(
                       exportError,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         color: _Palette.inkSecondary,
                       ),
@@ -1817,7 +1747,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             if (exportOutcome.assembled)
                               Text(
                                 '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'} · ${formatBytes(exportOutcome.sizeBytes)}',
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 11,
                                   fontFamily: 'monospace',
                                   color: _Palette.inkSecondary,
@@ -1828,7 +1758,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         const SizedBox(height: 4),
                         SelectableText(
                           exportOutcome.message,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
                             color: _Palette.inkSecondary,
                           ),
@@ -1837,7 +1767,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           const SizedBox(height: 4),
                           SelectableText(
                             exportOutcome.details!,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11,
                               fontFamily: 'monospace',
                               color: _Palette.inkMuted,
@@ -1862,7 +1792,7 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               child: Row(
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.check_circle_outline,
                     size: 15,
                     color: _Palette.ink,
@@ -1874,7 +1804,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       children: <Widget>[
                         Text(
                           'Final video ready: $finalFilename',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
                             color: _Palette.ink,
@@ -1887,7 +1817,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             finalFilename,
                             version: exportVersion,
                           ),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
                             color: _Palette.inkSecondary,
@@ -1934,13 +1864,13 @@ class _DashboardPageState extends State<DashboardPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Icon(
+              Icon(
                 Icons.badge_outlined,
                 size: 16,
                 color: _Palette.inkSecondary,
               ),
               const SizedBox(width: 8),
-              const Text(
+              Text(
                 'CHARACTER SHEET',
                 style: TextStyle(
                   fontSize: 11,
@@ -1952,7 +1882,7 @@ class _DashboardPageState extends State<DashboardPage> {
               const Spacer(),
               Text(
                 '${project.characters.length}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                   fontFamily: 'monospace',
@@ -1962,7 +1892,7 @@ class _DashboardPageState extends State<DashboardPage> {
             ],
           ),
           const SizedBox(height: 6),
-          const Text(
+          Text(
             'Saved character descriptions are passed automatically into generated scene keyframes.',
             style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
           ),
@@ -2022,7 +1952,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   child: FilledButton.icon(
                     onPressed: _savingCharacter ? null : _addCharacter,
                     icon: _savingCharacter
-                        ? const SizedBox(
+                        ? SizedBox(
                             width: 14,
                             height: 14,
                             child: CircularProgressIndicator(
@@ -2041,7 +1971,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           if (_loadingCharacters) ...<Widget>[
             const SizedBox(height: 12),
-            const LinearProgressIndicator(
+            LinearProgressIndicator(
               minHeight: 2,
               color: _Palette.ink,
               backgroundColor: _Palette.subtle,
@@ -2059,7 +1989,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.error_outline,
                     size: 16,
                     color: _Palette.ink,
@@ -2068,7 +1998,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: SelectableText(
                       _charactersError!,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         color: _Palette.inkSecondary,
                       ),
@@ -2080,7 +2010,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ],
           const SizedBox(height: 14),
           if (!_loadingCharacters && project.characters.isEmpty)
-            const Text(
+            Text(
               'No characters added yet.',
               style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
             )
@@ -2123,7 +2053,7 @@ class _DashboardPageState extends State<DashboardPage> {
               character.name.isEmpty
                   ? '?'
                   : character.name.substring(0, 1).toUpperCase(),
-              style: const TextStyle(
+              style: TextStyle(
                 color: _Palette.inverseInk,
                 fontWeight: FontWeight.w700,
                 fontSize: 13,
@@ -2141,7 +2071,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       child: Text(
                         character.name,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 13,
                           fontWeight: FontWeight.w700,
                           color: _Palette.ink,
@@ -2158,7 +2088,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   const SizedBox(height: 4),
                   Text(
                     character.description,
-                    style: const TextStyle(
+                    style: TextStyle(
                       fontSize: 12,
                       color: _Palette.inkSecondary,
                     ),
@@ -2174,7 +2104,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 ? null
                 : () => _deleteCharacter(project, character),
             icon: isDeleting
-                ? const SizedBox(
+                ? SizedBox(
                     width: 14,
                     height: 14,
                     child: CircularProgressIndicator(
@@ -2213,13 +2143,13 @@ class _DashboardPageState extends State<DashboardPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Icon(
+              Icon(
                 Icons.view_agenda_outlined,
                 size: 16,
                 color: _Palette.inkSecondary,
               ),
               const SizedBox(width: 8),
-              const Text(
+              Text(
                 'STORYBOARD SCENES',
                 style: TextStyle(
                   fontSize: 11,
@@ -2232,7 +2162,7 @@ class _DashboardPageState extends State<DashboardPage> {
               if (project.scenes.isNotEmpty)
                 Text(
                   '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11,
                     fontFamily: 'monospace',
                     color: _Palette.inkMuted,
@@ -2249,7 +2179,7 @@ class _DashboardPageState extends State<DashboardPage> {
               FilledButton.icon(
                 onPressed: canGenerate ? _generateScenes : null,
                 icon: _generatingScenes
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
@@ -2271,7 +2201,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 child: TextField(
                   controller: _storyFilenameController,
                   enabled: !_generatingScenes,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     fontFamily: 'monospace',
                     color: _Palette.ink,
@@ -2286,14 +2216,14 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           if (activeFilename == null && project.scenes.isEmpty) ...<Widget>[
             const SizedBox(height: 8),
-            const Text(
+            Text(
               'Upload a .txt or .md story file above (or enter an already-uploaded filename) to enable Generate Scenes.',
               style: TextStyle(fontSize: 11, color: _Palette.inkMuted),
             ),
           ],
           if (_loadingScenes || _generatingScenes) ...<Widget>[
             const SizedBox(height: 12),
-            const LinearProgressIndicator(
+            LinearProgressIndicator(
               minHeight: 2,
               color: _Palette.ink,
               backgroundColor: _Palette.subtle,
@@ -2311,7 +2241,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.error_outline,
                     size: 16,
                     color: _Palette.ink,
@@ -2320,7 +2250,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: SelectableText(
                       _scenesError!,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         color: _Palette.inkSecondary,
                       ),
@@ -2339,7 +2269,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 border: Border.all(color: _Palette.border),
                 borderRadius: BorderRadius.circular(6),
               ),
-              child: const Text(
+              child: Text(
                 'No scenes generated for this project yet.',
                 style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
               ),
@@ -2398,7 +2328,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 ),
                 child: Text(
                   'SCENE $numberText',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 10,
                     fontWeight: FontWeight.w700,
                     letterSpacing: 0.8,
@@ -2412,7 +2342,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 child: Text(
                   scene.title,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                     color: _Palette.ink,
@@ -2432,7 +2362,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    const Icon(
+                    Icon(
                       Icons.schedule_outlined,
                       size: 12,
                       color: _Palette.inkSecondary,
@@ -2440,7 +2370,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     const SizedBox(width: 4),
                     Text(
                       '${scene.durationSeconds}s',
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.w600,
                         fontFamily: 'monospace',
@@ -2453,7 +2383,7 @@ class _DashboardPageState extends State<DashboardPage> {
             ],
           ),
           const SizedBox(height: 12),
-          const Text(
+          Text(
             'NARRATION',
             style: TextStyle(
               fontSize: 10,
@@ -2465,7 +2395,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 4),
           SelectableText(
             scene.narration,
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 13,
               height: 1.45,
               color: _Palette.ink,
@@ -2482,7 +2412,7 @@ class _DashboardPageState extends State<DashboardPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Text(
+                Text(
                   'VISUAL PROMPT',
                   style: TextStyle(
                     fontSize: 10,
@@ -2494,7 +2424,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(height: 4),
                 SelectableText(
                   scene.visualPrompt,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     height: 1.4,
                     fontFamily: 'monospace',
@@ -2515,7 +2445,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     ? null
                     : () => _generateKeyframe(project, scene),
                 icon: isGeneratingKeyframe
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
@@ -2537,7 +2467,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     ? null
                     : () => _uploadKeyframeImage(project, scene),
                 icon: isUploadingKeyframe
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
@@ -2555,7 +2485,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     ? null
                     : () => _generateSceneAudio(project, scene),
                 icon: isGeneratingAudio
-                    ? const SizedBox(
+                    ? SizedBox(
                         width: 14,
                         height: 14,
                         child: CircularProgressIndicator(
@@ -2581,7 +2511,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       ? null
                       : () => _renderSceneClip(project, scene),
                   icon: isRenderingClip
-                      ? const SizedBox(
+                      ? SizedBox(
                           width: 14,
                           height: 14,
                           child: CircularProgressIndicator(
@@ -2606,7 +2536,7 @@ class _DashboardPageState extends State<DashboardPage> {
             Text(
               'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 11,
                 fontFamily: 'monospace',
                 color: _Palette.inkMuted,
@@ -2624,7 +2554,7 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               child: Row(
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.volume_up_outlined,
                     size: 15,
                     color: _Palette.ink,
@@ -2642,7 +2572,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             Text(
                               'Audio ready: $audioFilename'
                               '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
                                 color: _Palette.ink,
@@ -2662,7 +2592,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             audioFilename,
                             version: audioVersion,
                           ),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
                             color: _Palette.inkSecondary,
@@ -2703,7 +2633,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.error_outline,
                     size: 15,
                     color: _Palette.ink,
@@ -2712,7 +2642,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: SelectableText(
                       audioError,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         color: _Palette.inkSecondary,
                       ),
@@ -2733,7 +2663,7 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               child: Row(
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.check_circle_outline,
                     size: 15,
                     color: _Palette.ink,
@@ -2745,7 +2675,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       children: <Widget>[
                         Text(
                           'Clip ready: $clipFilename',
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.w700,
                             color: _Palette.ink,
@@ -2754,7 +2684,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         const SizedBox(height: 2),
                         SelectableText(
                           _api.clipUrl(project.id, clipFilename),
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
                             color: _Palette.inkSecondary,
@@ -2791,7 +2721,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.error_outline,
                     size: 15,
                     color: _Palette.ink,
@@ -2800,7 +2730,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   Expanded(
                     child: SelectableText(
                       renderError,
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         color: _Palette.inkSecondary,
                       ),
@@ -2853,7 +2783,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         const SizedBox(height: 4),
                         SelectableText(
                           renderOutcome.message,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
                             color: _Palette.inkSecondary,
                           ),
@@ -2862,7 +2792,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           const SizedBox(height: 4),
                           SelectableText(
                             renderOutcome.details!,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11,
                               fontFamily: 'monospace',
                               color: _Palette.inkMuted,
@@ -2887,7 +2817,7 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               child: SelectableText(
                 keyframeError,
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 12,
                   color: _Palette.inkSecondary,
                 ),
@@ -2914,7 +2844,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             version: keyframeVersion,
                           ),
                           fit: BoxFit.contain,
-                          placeholderBuilder: (_) => const Center(
+                          placeholderBuilder: (_) => Center(
                             child: SizedBox(
                               width: 22,
                               height: 22,
@@ -2930,7 +2860,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               child: Text(
                                 'Unable to preview keyframe SVG.\n$error',
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
                                   fontFamily: 'monospace',
                                   color: _Palette.inverseInk,
@@ -2950,7 +2880,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             if (loadingProgress == null) {
                               return child;
                             }
-                            return const Center(
+                            return Center(
                               child: SizedBox(
                                 width: 22,
                                 height: 22,
@@ -2967,7 +2897,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               child: Text(
                                 'Unable to preview keyframe image.\n$error',
                                 textAlign: TextAlign.center,
-                                style: const TextStyle(
+                                style: TextStyle(
                                   fontSize: 12,
                                   fontFamily: 'monospace',
                                   color: _Palette.inverseInk,
@@ -2985,235 +2915,6 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _buildApiKeysSettingsCard() {
-    final configuredCount = _keyControllers.values
-        .where((controller) => controller.text.trim().isNotEmpty)
-        .length;
-
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: _Palette.surface,
-        border: Border.all(color: _Palette.border),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              const Icon(
-                Icons.key_outlined,
-                size: 16,
-                color: _Palette.inkSecondary,
-              ),
-              const SizedBox(width: 8),
-              const Text(
-                'SETTINGS — API KEYS (OPTIONAL)',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.2,
-                  color: _Palette.inkSecondary,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                '$configuredCount / ${ApiKeyProvider.values.length} set',
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: _Palette.inkMuted,
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          const Text(
-            'Leave empty to stay in Free / Mock mode.',
-            style: TextStyle(
-              fontSize: 12,
-              color: _Palette.inkMuted,
-            ),
-          ),
-          const SizedBox(height: 6),
-          Builder(
-            builder: (_) {
-              final activeNames = <String>[
-                if ((_keyControllers[ApiKeyProvider.gemini]?.text.trim() ?? '')
-                    .isNotEmpty)
-                  'Gemini',
-                if ((_keyControllers[ApiKeyProvider.groq]?.text.trim() ?? '')
-                    .isNotEmpty)
-                  'Groq',
-                if ((_keyControllers[ApiKeyProvider.runway]?.text.trim() ?? '')
-                    .isNotEmpty)
-                  'Runway',
-                if ((_keyControllers[ApiKeyProvider.elevenLabs]?.text.trim() ??
-                        '')
-                    .isNotEmpty)
-                  'ElevenLabs',
-              ];
-              final statusText = activeNames.isEmpty
-                  ? 'Running in Free / Mock mode'
-                  : 'Active AI keys: ${activeNames.join(', ')}';
-              return Text(
-                statusText,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  fontWeight: FontWeight.w600,
-                  color: activeNames.isEmpty
-                      ? _Palette.inkMuted
-                      : _Palette.ink,
-                ),
-              );
-            },
-          ),
-          const SizedBox(height: 16),
-          if (_loadingKeys)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: LinearProgressIndicator(
-                minHeight: 2,
-                color: _Palette.ink,
-                backgroundColor: _Palette.subtle,
-              ),
-            )
-          else ...<Widget>[
-            for (var i = 0; i < ApiKeyProvider.values.length; i++) ...<Widget>[
-              _buildApiKeyRow(ApiKeyProvider.values[i]),
-              if (i < ApiKeyProvider.values.length - 1)
-                const SizedBox(height: 10),
-            ],
-            const SizedBox(height: 16),
-            Row(
-              children: <Widget>[
-                FilledButton.icon(
-                  onPressed: _savingKeys ? null : _saveApiKeys,
-                  icon: _savingKeys
-                      ? const SizedBox(
-                          width: 14,
-                          height: 14,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: _Palette.inverseInk,
-                          ),
-                        )
-                      : const Icon(Icons.save_outlined, size: 16),
-                  label: Text(_savingKeys ? 'Saving...' : 'Save Keys'),
-                ),
-                const SizedBox(width: 12),
-                if (_keysFeedback != null)
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
-                      const Icon(
-                        Icons.check_rounded,
-                        size: 15,
-                        color: _Palette.ink,
-                      ),
-                      const SizedBox(width: 4),
-                      Text(
-                        _keysFeedback!,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: _Palette.ink,
-                        ),
-                      ),
-                    ],
-                  )
-                else if (_keysError != null)
-                  Expanded(
-                    child: Text(
-                      _keysError!,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: _Palette.ink,
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ],
-        ],
-      ),
-    );
-  }
-
-  Widget _buildApiKeyRow(ApiKeyProvider provider) {
-    final controller = _keyControllers[provider]!;
-    final isVisible = _keyVisible[provider] ?? false;
-    final hasValue = controller.text.isNotEmpty;
-
-    return Row(
-      children: <Widget>[
-        SizedBox(
-          width: 148,
-          child: Text(
-            provider.label,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: _Palette.ink,
-            ),
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: TextField(
-            controller: controller,
-            obscureText: !isVisible,
-            enableSuggestions: false,
-            autocorrect: false,
-            enabled: !_savingKeys,
-            style: const TextStyle(
-              fontSize: 12,
-              fontFamily: 'monospace',
-              color: _Palette.ink,
-            ),
-            decoration: InputDecoration(
-              hintText: 'Not configured',
-              suffixIcon: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: <Widget>[
-                  IconButton(
-                    tooltip: isVisible ? 'Hide key' : 'Show key',
-                    onPressed: () {
-                      setState(() {
-                        _keyVisible[provider] = !isVisible;
-                      });
-                    },
-                    icon: Icon(
-                      isVisible
-                          ? Icons.visibility_off_outlined
-                          : Icons.visibility_outlined,
-                      size: 16,
-                      color: _Palette.inkSecondary,
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Clear ${provider.label}',
-                    onPressed:
-                        (!hasValue || _savingKeys) ? null : () => _clearApiKey(provider),
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 16,
-                      color: hasValue ? _Palette.ink : _Palette.inkMuted,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
   Widget _buildOfflineBanner(HealthStatus health) {
     return Container(
       padding: const EdgeInsets.all(14),
@@ -3225,13 +2926,13 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Icon(Icons.error_outline, size: 18, color: _Palette.ink),
+          Icon(Icons.error_outline, size: 18, color: _Palette.ink),
           const SizedBox(width: 10),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
-                const Text(
+                Text(
                   'Backend is offline',
                   style: TextStyle(
                     fontSize: 13,
@@ -3243,7 +2944,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 Text(
                   health.errorMessage ??
                       'Could not connect to ${_api.baseUrl}/health.',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 12,
                     color: _Palette.inkSecondary,
                   ),
@@ -3251,7 +2952,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(height: 2),
                 Text(
                   'Last checked at ${formatClockTime(health.checkedAt)}',
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 11,
                     color: _Palette.inkMuted,
                     fontFamily: 'monospace',
@@ -3278,7 +2979,7 @@ class _DashboardPageState extends State<DashboardPage> {
         border: Border.all(color: _Palette.border),
         borderRadius: BorderRadius.circular(6),
       ),
-      child: const Column(
+      child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: <Widget>[
           Icon(Icons.folder_outlined, size: 36, color: _Palette.inkMuted),
@@ -3322,7 +3023,7 @@ class _DashboardPageState extends State<DashboardPage> {
               children: <Widget>[
                 Text(
                   project.title,
-                  style: const TextStyle(
+                  style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
                     color: _Palette.ink,
@@ -3347,7 +3048,7 @@ class _DashboardPageState extends State<DashboardPage> {
                       ),
                       child: Text(
                         'project_id: ${project.id}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
                           fontFamily: 'monospace',
                           color: _Palette.ink,
@@ -3363,7 +3064,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(width: 12),
           Text(
             'Created ${formatClockTime(project.createdAt)}',
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 11,
               fontFamily: 'monospace',
               color: _Palette.inkMuted,
@@ -3388,7 +3089,7 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          const Text(
+          Text(
             'UPLOAD SOURCE FILE',
             style: TextStyle(
               fontSize: 11,
@@ -3400,7 +3101,7 @@ class _DashboardPageState extends State<DashboardPage> {
           const SizedBox(height: 6),
           Text(
             'Stories (.txt, .md) or comic pages (.png, .jpg, .jpeg, .pdf)  →  POST $endpointText',
-            style: const TextStyle(
+            style: TextStyle(
               fontSize: 12,
               color: _Palette.inkMuted,
             ),
@@ -3415,7 +3116,7 @@ class _DashboardPageState extends State<DashboardPage> {
             ),
             child: Row(
               children: <Widget>[
-                const Icon(
+                Icon(
                   Icons.upload_file_outlined,
                   size: 22,
                   color: _Palette.ink,
@@ -3423,7 +3124,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: file == null
-                      ? const Text(
+                      ? Text(
                           'No file selected.',
                           style: TextStyle(
                             fontSize: 13,
@@ -3436,7 +3137,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             Text(
                               file.name,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 13,
                                 fontWeight: FontWeight.w600,
                                 color: _Palette.ink,
@@ -3446,7 +3147,7 @@ class _DashboardPageState extends State<DashboardPage> {
                             Text(
                               '${(file.extension ?? 'file').toUpperCase()}'
                               '${_selectedFileSize != null ? '  ·  ${formatBytes(_selectedFileSize!)}' : ''}',
-                              style: const TextStyle(
+                              style: TextStyle(
                                 fontSize: 11,
                                 fontFamily: 'monospace',
                                 color: _Palette.inkMuted,
@@ -3472,7 +3173,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           if (_isUploading) ...<Widget>[
             const SizedBox(height: 12),
-            const LinearProgressIndicator(
+            LinearProgressIndicator(
               minHeight: 2,
               color: _Palette.ink,
               backgroundColor: _Palette.subtle,
@@ -3490,7 +3191,7 @@ class _DashboardPageState extends State<DashboardPage> {
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
-                  const Icon(
+                  Icon(
                     Icons.close_rounded,
                     size: 16,
                     color: _Palette.ink,
@@ -3500,7 +3201,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        const Text(
+                        Text(
                           'Upload failed',
                           style: TextStyle(
                             fontSize: 12,
@@ -3511,7 +3212,7 @@ class _DashboardPageState extends State<DashboardPage> {
                         const SizedBox(height: 2),
                         SelectableText(
                           _uploadError!,
-                          style: const TextStyle(
+                          style: TextStyle(
                             fontSize: 12,
                             color: _Palette.inkSecondary,
                           ),
@@ -3543,7 +3244,7 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          const Row(
+          Row(
             children: <Widget>[
               Icon(Icons.check_rounded, size: 16, color: _Palette.ink),
               SizedBox(width: 6),
@@ -3580,7 +3281,7 @@ class _DashboardPageState extends State<DashboardPage> {
             width: 100,
             child: Text(
               key,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontFamily: 'monospace',
                 color: _Palette.inkMuted,
@@ -3590,7 +3291,7 @@ class _DashboardPageState extends State<DashboardPage> {
           Expanded(
             child: SelectableText(
               value,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 12,
                 fontFamily: 'monospace',
                 color: _Palette.ink,
@@ -3615,7 +3316,7 @@ class _DashboardPageState extends State<DashboardPage> {
         children: <Widget>[
           Row(
             children: <Widget>[
-              const Text(
+              Text(
                 'UPLOADED FILES',
                 style: TextStyle(
                   fontSize: 11,
@@ -3627,7 +3328,7 @@ class _DashboardPageState extends State<DashboardPage> {
               const Spacer(),
               Text(
                 '${project.uploads.length}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 11,
                   fontWeight: FontWeight.w700,
                   fontFamily: 'monospace',
@@ -3638,7 +3339,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           const SizedBox(height: 12),
           if (project.uploads.isEmpty)
-            const Text(
+            Text(
               'No files uploaded to this project yet.',
               style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
             )
@@ -3647,7 +3348,7 @@ class _DashboardPageState extends State<DashboardPage> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: project.uploads.length,
-              separatorBuilder: (_, _) => const Divider(
+              separatorBuilder: (_, _) => Divider(
                 height: 16,
                 thickness: 1,
                 color: _Palette.border,
@@ -3656,7 +3357,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 final item = project.uploads[index];
                 return Row(
                   children: <Widget>[
-                    const Icon(
+                    Icon(
                       Icons.description_outlined,
                       size: 18,
                       color: _Palette.inkSecondary,
@@ -3669,7 +3370,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           Text(
                             item.filename,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 13,
                               fontWeight: FontWeight.w600,
                               color: _Palette.ink,
@@ -3678,7 +3379,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           Text(
                             item.path,
                             overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
+                            style: TextStyle(
                               fontSize: 11,
                               fontFamily: 'monospace',
                               color: _Palette.inkMuted,
@@ -3690,7 +3391,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     const SizedBox(width: 12),
                     Text(
                       formatBytes(item.sizeBytes),
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 12,
                         fontFamily: 'monospace',
                         color: _Palette.inkSecondary,
@@ -3699,7 +3400,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     const SizedBox(width: 12),
                     Text(
                       formatClockTime(item.uploadedAt),
-                      style: const TextStyle(
+                      style: TextStyle(
                         fontSize: 11,
                         fontFamily: 'monospace',
                         color: _Palette.inkMuted,
