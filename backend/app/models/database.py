@@ -85,7 +85,9 @@ _SCENE_SELECT = """
         audio_duration_seconds,
         clip_duration_seconds,
         updated_at,
-        character_ids
+        character_ids,
+        review_status,
+        emotion
     FROM scenes
 """
 
@@ -105,7 +107,8 @@ _SHOT_SELECT = """
         dialogue_text,
         sfx_path,
         transition,
-        updated_at
+        updated_at,
+        review_status
     FROM shots
 """
 
@@ -267,6 +270,8 @@ def init_db() -> None:
         _ensure_column(conn, "scenes", "clip_duration_seconds", "REAL")
         _ensure_column(conn, "scenes", "updated_at", "TEXT")
         _ensure_column(conn, "scenes", "character_ids", "TEXT")
+        _ensure_column(conn, "scenes", "review_status", "TEXT NOT NULL DEFAULT 'draft'")
+        _ensure_column(conn, "scenes", "emotion", "TEXT")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_scenes_project_num
@@ -296,6 +301,8 @@ def init_db() -> None:
         _ensure_column(conn, "characters", "hair", "TEXT")
         _ensure_column(conn, "characters", "outfit", "TEXT")
         _ensure_column(conn, "characters", "art_style", "TEXT")
+        _ensure_column(conn, "characters", "accessories", "TEXT")
+        _ensure_column(conn, "characters", "personality", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS shots (
@@ -314,8 +321,62 @@ def init_db() -> None:
                 sfx_path TEXT,
                 transition TEXT NOT NULL DEFAULT 'cut',
                 updated_at TEXT,
+                review_status TEXT NOT NULL DEFAULT 'draft',
                 FOREIGN KEY(project_id) REFERENCES projects(project_id),
                 FOREIGN KEY(scene_id) REFERENCES scenes(id) ON DELETE CASCADE
+            )
+            """
+        )
+        _ensure_column(conn, "shots", "review_status", "TEXT NOT NULL DEFAULT 'draft'")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS document_pages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                source_filename TEXT NOT NULL,
+                page_number INTEGER NOT NULL,
+                page_type TEXT NOT NULL DEFAULT 'image',
+                image_path TEXT,
+                extracted_text TEXT NOT NULL DEFAULT '',
+                ocr_regions_json TEXT,
+                ocr_provider TEXT,
+                reading_order TEXT NOT NULL DEFAULT 'ltr',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_doc_pages_proj_file
+            ON document_pages(project_id, source_filename, page_number)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS story_analyses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                source_filename TEXT,
+                provider_used TEXT NOT NULL,
+                analysis_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS character_references (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                character_id INTEGER NOT NULL,
+                image_path TEXT NOT NULL,
+                label TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id),
+                FOREIGN KEY(character_id) REFERENCES characters(id) ON DELETE CASCADE
             )
             """
         )
@@ -705,7 +766,9 @@ _CHARACTER_SELECT = """
         height,
         hair,
         outfit,
-        art_style
+        art_style,
+        accessories,
+        personality
     FROM characters
 """
 
@@ -719,6 +782,8 @@ _CHARACTER_UPDATABLE_FIELDS = {
     "hair",
     "outfit",
     "art_style",
+    "accessories",
+    "personality",
 }
 
 
@@ -733,6 +798,8 @@ def add_character(
     hair: str | None = None,
     outfit: str | None = None,
     art_style: str | None = None,
+    accessories: str | None = None,
+    personality: str | None = None,
 ) -> dict[str, Any]:
     """Insert a character sheet record for a project."""
     with get_connection() as conn:
@@ -748,9 +815,11 @@ def add_character(
                 height,
                 hair,
                 outfit,
-                art_style
+                art_style,
+                accessories,
+                personality
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -763,6 +832,8 @@ def add_character(
                 hair,
                 outfit,
                 art_style,
+                accessories,
+                personality,
             ),
         )
         row = conn.execute(
@@ -899,6 +970,8 @@ _SCENE_UPDATABLE_FIELDS = {
     "camera_angle",
     "duration_seconds",
     "character_ids",
+    "review_status",
+    "emotion",
 }
 
 
@@ -1019,6 +1092,7 @@ _SHOT_UPDATABLE_FIELDS = {
     "dialogue_text",
     "transition",
     "sfx_path",
+    "review_status",
 }
 
 
@@ -1614,3 +1688,488 @@ def recover_interrupted_jobs() -> int:
             (now, now),
         )
         return cursor.rowcount
+
+
+# ---------------------------------------------------------------------------
+# Milestone C Helpers — Document Pages, OCR, Story Analyses, Multi-Ref Images
+# ---------------------------------------------------------------------------
+
+_DOC_PAGE_SELECT = """
+    SELECT
+        id,
+        project_id,
+        source_filename,
+        page_number,
+        page_type,
+        image_path,
+        extracted_text,
+        ocr_regions_json,
+        ocr_provider,
+        reading_order,
+        created_at,
+        updated_at
+    FROM document_pages
+"""
+
+
+def _normalize_doc_page(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    raw_regions = data.get("ocr_regions_json")
+    try:
+        data["ocr_regions"] = json.loads(raw_regions) if raw_regions else []
+    except (ValueError, TypeError):
+        data["ocr_regions"] = []
+    return data
+
+
+def replace_document_pages(
+    project_id: str,
+    source_filename: str,
+    pages: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    now = _now_iso()
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM document_pages WHERE project_id = ? AND source_filename = ?",
+            (project_id, source_filename),
+        )
+        for p in pages:
+            regions = p.get("ocr_regions")
+            conn.execute(
+                """
+                INSERT INTO document_pages (
+                    project_id, source_filename, page_number, page_type,
+                    image_path, extracted_text, ocr_regions_json, ocr_provider,
+                    reading_order, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    source_filename,
+                    int(p["page_number"]),
+                    str(p.get("page_type") or "image"),
+                    p.get("image_path"),
+                    str(p.get("extracted_text") or ""),
+                    json.dumps(regions) if regions is not None else None,
+                    p.get("ocr_provider"),
+                    str(p.get("reading_order") or "ltr"),
+                    now,
+                    now,
+                ),
+            )
+        rows = conn.execute(
+            f"{_DOC_PAGE_SELECT} WHERE project_id = ? AND source_filename = ? ORDER BY page_number ASC",
+            (project_id, source_filename),
+        ).fetchall()
+    return [_normalize_doc_page(r) for r in rows]
+
+
+def add_document_page(
+    project_id: str,
+    source_filename: str,
+    page_number: int,
+    page_type: str = "image",
+    image_path: str | None = None,
+    extracted_text: str = "",
+    reading_order: str = "ltr",
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO document_pages (
+                project_id, source_filename, page_number, page_type,
+                image_path, extracted_text, ocr_regions_json, ocr_provider,
+                reading_order, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)
+            """,
+            (
+                project_id,
+                source_filename,
+                int(page_number),
+                page_type,
+                image_path,
+                extracted_text,
+                reading_order,
+                now,
+                now,
+            ),
+        )
+        row = conn.execute(
+            f"{_DOC_PAGE_SELECT} WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return _normalize_doc_page(row)
+
+
+def list_document_pages(
+    project_id: str,
+    source_filename: str | None = None,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        if source_filename:
+            rows = conn.execute(
+                f"{_DOC_PAGE_SELECT} WHERE project_id = ? AND source_filename = ? ORDER BY page_number ASC",
+                (project_id, source_filename),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"{_DOC_PAGE_SELECT} WHERE project_id = ? ORDER BY source_filename ASC, page_number ASC",
+                (project_id,),
+            ).fetchall()
+    return [_normalize_doc_page(r) for r in rows]
+
+
+def get_document_page(project_id: str, page_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_DOC_PAGE_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, page_id),
+        ).fetchone()
+    return _normalize_doc_page(row) if row is not None else None
+
+
+def update_document_page(
+    project_id: str,
+    page_id: int,
+    *,
+    extracted_text: str | None = None,
+    ocr_regions: list[dict[str, Any]] | None = None,
+    ocr_provider: str | None = None,
+    reading_order: str | None = None,
+) -> dict[str, Any] | None:
+    now = _now_iso()
+    with get_connection() as conn:
+        existing = conn.execute(
+            f"{_DOC_PAGE_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, page_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        new_text = existing["extracted_text"] if extracted_text is None else extracted_text
+        new_regions = (
+            existing["ocr_regions_json"]
+            if ocr_regions is None
+            else json.dumps(ocr_regions)
+        )
+        new_provider = existing["ocr_provider"] if ocr_provider is None else ocr_provider
+        new_order = existing["reading_order"] if reading_order is None else reading_order
+        conn.execute(
+            """
+            UPDATE document_pages
+            SET extracted_text = ?,
+                ocr_regions_json = ?,
+                ocr_provider = ?,
+                reading_order = ?,
+                updated_at = ?
+            WHERE project_id = ? AND id = ?
+            """,
+            (new_text, new_regions, new_provider, new_order, now, project_id, page_id),
+        )
+        row = conn.execute(
+            f"{_DOC_PAGE_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, page_id),
+        ).fetchone()
+    return _normalize_doc_page(row) if row is not None else None
+
+
+def save_story_analysis(
+    project_id: str,
+    source_filename: str | None,
+    provider_used: str,
+    analysis: dict[str, Any],
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO story_analyses (
+                project_id, source_filename, provider_used, analysis_json, created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (project_id, source_filename, provider_used, json.dumps(analysis), now),
+        )
+        row = conn.execute(
+            "SELECT id, project_id, source_filename, provider_used, analysis_json, created_at "
+            "FROM story_analyses WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    data = dict(row)
+    data["analysis"] = json.loads(data["analysis_json"])
+    return data
+
+
+def get_latest_story_analysis(project_id: str) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, project_id, source_filename, provider_used, analysis_json, created_at "
+            "FROM story_analyses WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+            (project_id,),
+        ).fetchone()
+    if row is None:
+        return None
+    data = dict(row)
+    try:
+        data["analysis"] = json.loads(data["analysis_json"])
+    except (ValueError, TypeError):
+        data["analysis"] = {}
+    return data
+
+
+def add_character_reference(
+    project_id: str,
+    character_id: int,
+    image_path: str,
+    label: str | None = None,
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO character_references (
+                project_id, character_id, image_path, label, created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (project_id, character_id, image_path, label, now),
+        )
+        row = conn.execute(
+            "SELECT id, project_id, character_id, image_path, label, created_at "
+            "FROM character_references WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def list_character_references(
+    project_id: str,
+    character_id: int,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, project_id, character_id, image_path, label, created_at "
+            "FROM character_references WHERE project_id = ? AND character_id = ? "
+            "ORDER BY id ASC",
+            (project_id, character_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def delete_character_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT id, project_id, character_id, image_path, label, created_at "
+            "FROM character_references WHERE project_id = ? AND character_id = ? AND id = ?",
+            (project_id, character_id, ref_id),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM character_references WHERE project_id = ? AND character_id = ? AND id = ?",
+            (project_id, character_id, ref_id),
+        )
+    return dict(row)
+
+
+def set_scene_review_status(
+    project_id: str,
+    scene_number: int,
+    status: str,
+) -> dict[str, Any] | None:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE scenes SET review_status = ?, updated_at = ? WHERE project_id = ? AND scene_number = ?",
+            (status, now, project_id, scene_number),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? AND scene_number = ?",
+            (project_id, scene_number),
+        ).fetchone()
+    return _normalize_scene(row) if row is not None else None
+
+
+def set_shot_review_status(
+    project_id: str,
+    shot_id: int,
+    status: str,
+) -> dict[str, Any] | None:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            "UPDATE shots SET review_status = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+            (status, now, project_id, shot_id),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = conn.execute(
+            f"{_SHOT_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, shot_id),
+        ).fetchone()
+    return _normalize_shot(row) if row is not None else None
+
+
+def merge_adjacent_scenes(
+    project_id: str,
+    first_scene_number: int,
+) -> list[dict[str, Any]] | None:
+    """Merge scene N and N+1 into scene N, moving shots and renumbering remaining scenes."""
+    now = _now_iso()
+    with get_connection() as conn:
+        s1 = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? AND scene_number = ?",
+            (project_id, first_scene_number),
+        ).fetchone()
+        s2 = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? AND scene_number = ?",
+            (project_id, first_scene_number + 1),
+        ).fetchone()
+        if s1 is None or s2 is None:
+            return None
+
+        merged_narration = "\n".join(
+            part for part in (str(s1["narration"] or "").strip(), str(s2["narration"] or "").strip()) if part
+        )
+        merged_prompt = " | ".join(
+            part for part in (str(s1["visual_prompt"] or "").strip(), str(s2["visual_prompt"] or "").strip()) if part
+        )
+        merged_duration = max(1, min(60, int(s1["duration_seconds"] or 3) + int(s2["duration_seconds"] or 3)))
+        c1 = _parse_character_ids(s1["character_ids"]) or []
+        c2 = _parse_character_ids(s2["character_ids"]) or []
+        merged_chars = list(dict.fromkeys(c1 + c2)) if (c1 or c2) else None
+
+        # Re-home any shots from s2 onto s1, preserving shot order.
+        max_shot_row = conn.execute(
+            "SELECT COALESCE(MAX(shot_number), 0) AS m FROM shots WHERE scene_id = ?",
+            (s1["id"],),
+        ).fetchone()
+        offset = int(max_shot_row["m"] or 0)
+        s2_shots = conn.execute(
+            "SELECT id, shot_number FROM shots WHERE scene_id = ? ORDER BY shot_number ASC",
+            (s2["id"],),
+        ).fetchall()
+        for shot_row in s2_shots:
+            conn.execute(
+                "UPDATE shots SET scene_id = ?, shot_number = ?, updated_at = ? WHERE id = ?",
+                (s1["id"], offset + int(shot_row["shot_number"]), now, shot_row["id"]),
+            )
+
+        conn.execute(
+            """
+            UPDATE scenes
+            SET narration = ?,
+                visual_prompt = ?,
+                duration_seconds = ?,
+                character_ids = ?,
+                clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                merged_narration,
+                merged_prompt,
+                merged_duration,
+                _serialize_character_ids(merged_chars),
+                now,
+                s1["id"],
+            ),
+        )
+        conn.execute("DELETE FROM scenes WHERE id = ?", (s2["id"],))
+        # Compact scene numbers > first_scene_number + 1.
+        later_rows = conn.execute(
+            "SELECT id, scene_number FROM scenes WHERE project_id = ? AND scene_number > ? ORDER BY scene_number ASC",
+            (project_id, first_scene_number + 1),
+        ).fetchall()
+        for r in later_rows:
+            conn.execute(
+                "UPDATE scenes SET scene_number = ?, updated_at = ? WHERE id = ?",
+                (int(r["scene_number"]) - 1, now, r["id"]),
+            )
+        _mark_project_export_stale(conn, project_id)
+        rows = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? ORDER BY scene_number ASC",
+            (project_id,),
+        ).fetchall()
+    return [_normalize_scene(r) for r in rows]
+
+
+def split_scene_row(
+    project_id: str,
+    scene_number: int,
+    part_a_narration: str,
+    part_b_narration: str,
+    part_b_title: str,
+) -> list[dict[str, Any]] | None:
+    """Split a scene into two consecutive scenes N and N+1, shifting later scenes down."""
+    now = _now_iso()
+    with get_connection() as conn:
+        orig = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? AND scene_number = ?",
+            (project_id, scene_number),
+        ).fetchone()
+        if orig is None:
+            return None
+
+        total_dur = max(2, int(orig["duration_seconds"] or 4))
+        dur_a = max(1, total_dur // 2)
+        dur_b = max(1, total_dur - dur_a)
+
+        # Shift later scenes in descending order to avoid transient collisions.
+        later = conn.execute(
+            "SELECT id, scene_number FROM scenes WHERE project_id = ? AND scene_number > ? ORDER BY scene_number DESC",
+            (project_id, scene_number),
+        ).fetchall()
+        for r in later:
+            conn.execute(
+                "UPDATE scenes SET scene_number = ?, updated_at = ? WHERE id = ?",
+                (int(r["scene_number"]) + 1, now, r["id"]),
+            )
+
+        conn.execute(
+            """
+            UPDATE scenes
+            SET narration = ?,
+                duration_seconds = ?,
+                clip_stale = CASE WHEN clip_path IS NOT NULL AND clip_path != '' THEN 1 ELSE clip_stale END,
+                updated_at = ?
+            WHERE id = ?
+            """,
+            (part_a_narration, dur_a, now, orig["id"]),
+        )
+        conn.execute(
+            """
+            INSERT INTO scenes (
+                project_id, scene_number, title, narration, visual_prompt,
+                camera_angle, duration_seconds, keyframe_path, clip_path,
+                audio_path, clip_stale, updated_at, character_ids, review_status, emotion
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, 0, ?, ?, 'draft', ?)
+            """,
+            (
+                project_id,
+                scene_number + 1,
+                part_b_title,
+                part_b_narration,
+                orig["visual_prompt"],
+                orig["camera_angle"],
+                dur_b,
+                now,
+                orig["character_ids"],
+                orig["emotion"],
+            ),
+        )
+        _mark_project_export_stale(conn, project_id)
+        rows = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? ORDER BY scene_number ASC",
+            (project_id,),
+        ).fetchall()
+    return [_normalize_scene(r) for r in rows]

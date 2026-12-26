@@ -10,9 +10,11 @@ import 'api_client.dart';
 import 'models.dart';
 import 'services/api_key_storage.dart';
 import 'settings_page.dart';
+import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
 import 'widgets/readiness_card.dart';
 import 'widgets/shots_section.dart';
+import 'widgets/story_analysis_card.dart';
 import 'widgets/workflow_strip.dart';
 
 class _Palette {
@@ -1422,6 +1424,10 @@ class _DashboardPageState extends State<DashboardPage> {
     final hairCtrl = TextEditingController(text: character.hair ?? '');
     final outfitCtrl = TextEditingController(text: character.outfit ?? '');
     final styleCtrl = TextEditingController(text: character.artStyle ?? '');
+    final accessoriesCtrl =
+        TextEditingController(text: character.accessories ?? '');
+    final personalityCtrl =
+        TextEditingController(text: character.personality ?? '');
     String? selectedVoice = _ttsVoices.any((v) => v.id == character.voicePreset)
         ? character.voicePreset
         : null;
@@ -1466,6 +1472,12 @@ class _DashboardPageState extends State<DashboardPage> {
                   'art_style': styleCtrl.text.trim().isEmpty
                       ? null
                       : styleCtrl.text.trim(),
+                  'accessories': accessoriesCtrl.text.trim().isEmpty
+                      ? null
+                      : accessoriesCtrl.text.trim(),
+                  'personality': personalityCtrl.text.trim().isEmpty
+                      ? null
+                      : personalityCtrl.text.trim(),
                 };
 
                 try {
@@ -1741,6 +1753,32 @@ class _DashboardPageState extends State<DashboardPage> {
                             hintText: 'e.g. sharp anime cel shading',
                           ),
                         ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: accessoriesCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Accessories',
+                                  hintText: 'e.g. glasses, silver dagger',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: personalityCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Personality',
+                                  hintText: 'e.g. calm, analytical',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                         if (dialogError != null) ...<Widget>[
                           const SizedBox(height: 10),
                           SelectableText(
@@ -1794,6 +1832,8 @@ class _DashboardPageState extends State<DashboardPage> {
       hairCtrl.dispose();
       outfitCtrl.dispose();
       styleCtrl.dispose();
+      accessoriesCtrl.dispose();
+      personalityCtrl.dispose();
     }
   }
 
@@ -2936,6 +2976,37 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           const SizedBox(height: 20),
           _buildUploadCard(project),
+          const SizedBox(height: 20),
+          DocumentPanel(
+            api: _api,
+            project: project,
+            geminiKey: _apiKeys[ApiKeyProvider.gemini],
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onChanged: () {
+              _fetchProjectScenes(project.id);
+              _fetchProjectJobs(project.id);
+              _fetchReadiness(project.id);
+            },
+          ),
+          const SizedBox(height: 20),
+          StoryAnalysisCard(
+            api: _api,
+            projectId: project.id,
+            geminiKey: _apiKeys[ApiKeyProvider.gemini],
+            groqKey: _apiKeys[ApiKeyProvider.groq],
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onCharactersImported: () => _fetchProjectCharacters(project.id),
+          ),
           const SizedBox(height: 20),
           _buildCharacterSheetCard(project),
           const SizedBox(height: 20),
@@ -4230,6 +4301,148 @@ class _DashboardPageState extends State<DashboardPage> {
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
                   _buildTag(scene.cameraAngle, filled: false),
+                  _buildTag(
+                    scene.reviewStatus.toUpperCase(),
+                    filled: scene.reviewStatus == 'approved',
+                  ),
+                  IconButton(
+                    tooltip: 'Approve Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.reviewScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          status: 'approved',
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.check_circle_outline, size: 15),
+                    color: _Palette.ink,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Reject Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.reviewScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          status: 'rejected',
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.cancel_outlined, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Split Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updatedList = await _api.splitScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                        );
+                        if (!mounted) return;
+                        setState(() {
+                          project.scenes
+                            ..clear()
+                            ..addAll(updatedList);
+                          if (project.finalVideoPath != null) {
+                            project.exportStale = true;
+                          }
+                        });
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.call_split, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Merge with next scene',
+                    onPressed: project.scenes.indexOf(scene) <
+                            project.scenes.length - 1
+                        ? () async {
+                            try {
+                              final updatedList = await _api.mergeScenes(
+                                projectId: project.id,
+                                firstSceneNumber: scene.sceneNumber,
+                              );
+                              if (!mounted) return;
+                              setState(() {
+                                project.scenes
+                                  ..clear()
+                                  ..addAll(updatedList);
+                                if (project.finalVideoPath != null) {
+                                  project.exportStale = true;
+                                }
+                              });
+                            } on ApiException catch (e) {
+                              if (mounted) {
+                                setState(() => _scenesError = e.message);
+                              }
+                            }
+                          }
+                        : null,
+                    icon: const Icon(Icons.merge_type, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Regenerate description',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.regenerateScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          geminiKey: _apiKeys[ApiKeyProvider.gemini],
+                          groqKey: _apiKeys[ApiKeyProvider.groq],
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.autorenew, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
                   Container(
                     padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                     decoration: BoxDecoration(

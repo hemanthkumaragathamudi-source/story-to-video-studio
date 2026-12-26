@@ -15,6 +15,7 @@ SUPPORTED_JOB_TYPES = (
     "render_episode",
     "render_scene",
     "export_video",
+    "process_pdf",
 )
 
 

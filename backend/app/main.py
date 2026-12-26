@@ -21,27 +21,40 @@ from pydantic import BaseModel, Field
 from app.models.database import (
     DuplicateJobError,
     add_character,
+    add_character_reference,
     add_shot,
     append_scene,
     apply_scene_reorder,
     delete_character,
+    delete_character_reference,
     delete_scene,
     delete_shot,
     get_character,
+    get_document_page,
     get_job,
+    get_latest_story_analysis,
     get_project,
     get_scene,
     get_shot,
     init_db,
+    list_character_references,
     list_characters,
+    list_document_pages,
     list_jobs,
     list_project_shots,
     list_projects,
     list_scenes,
     list_shots,
+    merge_adjacent_scenes,
     reorder_shots,
+    replace_document_pages,
     replace_scenes,
+    save_story_analysis,
+    set_scene_review_status,
+    set_shot_review_status,
+    split_scene_row,
     update_character,
+    update_document_page,
     update_project_final_video,
     update_project_music,
     update_scene,
@@ -66,9 +79,22 @@ from app.providers.audio_provider import (
     synthesize_voice_preview,
 )
 from app.providers.image_provider import MockImageProvider
+from app.providers.ocr_provider import (
+    GeminiVisionOCRProvider,
+    ManualFallbackProvider,
+    RapidOCRProvider,
+    check_local_ocr_available,
+)
 from app.providers.runway_provider import RunwayVideoProvider
+from app.services.document_parser import (
+    extract_document_text,
+    validate_docx_bytes,
+    validate_pdf_bytes,
+)
 from app.services.job_manager import SUPPORTED_JOB_TYPES, job_manager
+from app.services.pdf_processor import check_pdf_capabilities, process_pdf_file
 from app.services.scene_splitter import split_story_with_ai
+from app.services.story_analyzer import analyze_story
 from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
     SUPPORTED_CAMERA_MOVEMENTS,
@@ -87,10 +113,10 @@ logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROJECTS_DIR = REPO_ROOT / "storage" / "projects"
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-STORY_EXTENSIONS = {".txt", ".md"}
+STORY_EXTENSIONS = {".txt", ".md", ".docx"}
 KEYFRAME_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg"}
 AUDIO_UPLOAD_EXTENSIONS = {".mp3", ".wav"}
-ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".png", ".jpg", ".jpeg", ".pdf"}
+ALLOWED_UPLOAD_EXTENSIONS = {".txt", ".md", ".docx", ".png", ".jpg", ".jpeg", ".pdf"}
 PREVIEW_EXTENSIONS = {".mp4", ".mp3", ".wav", ".png", ".jpg", ".jpeg", ".svg"}
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 JPEG_MAGIC = b"\xff\xd8\xff"
@@ -179,6 +205,8 @@ class CharacterCreateRequest(BaseModel):
     hair: str | None = None
     outfit: str | None = None
     art_style: str | None = None
+    accessories: str | None = None
+    personality: str | None = None
 
 
 class CharacterUpdateRequest(BaseModel):
@@ -191,6 +219,8 @@ class CharacterUpdateRequest(BaseModel):
     hair: str | None = None
     outfit: str | None = None
     art_style: str | None = None
+    accessories: str | None = None
+    personality: str | None = None
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -214,6 +244,8 @@ def _format_character_summary(char: dict[str, Any]) -> str:
         ("height", "height"),
         ("hair", "hair"),
         ("outfit", "outfit"),
+        ("accessories", "accessories"),
+        ("personality", "personality"),
         ("art_style", "style"),
     ):
         val = str(char.get(key) or "").strip()
@@ -356,6 +388,14 @@ async def upload_project_file(
         ok, reason = validate_image_bytes(data, ext)
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
+    elif ext == ".pdf":
+        ok, reason = validate_pdf_bytes(data)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+    elif ext == ".docx":
+        ok, reason = validate_docx_bytes(data)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
 
     with tempfile.NamedTemporaryFile(
         prefix=".upload_",
@@ -437,12 +477,9 @@ async def split_project_story(
         target_file = max(candidates, key=lambda p: p.stat().st_mtime)
 
     try:
-        story_text = target_file.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unable to decode '{target_file.name}' as UTF-8 text.",
-        ) from exc
+        story_text = await asyncio.to_thread(extract_document_text, target_file)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
         generated_scenes, provider_used = await asyncio.to_thread(
@@ -557,6 +594,8 @@ async def create_project_character(
         hair=_clean_optional_text(payload.hair),
         outfit=_clean_optional_text(payload.outfit),
         art_style=_clean_optional_text(payload.art_style),
+        accessories=_clean_optional_text(payload.accessories),
+        personality=_clean_optional_text(payload.personality),
     )
 
 
@@ -2753,6 +2792,47 @@ def _execute_background_job(
         progress_cb(total_steps, total_steps, "Episode build completed")
         return export_res
 
+    if job_type == "process_pdf":
+        filename = str(payload.get("filename") or "").strip()
+        safe_name = _validate_filename(filename)
+        project_dir = _resolve_project_dir(project_id)
+        pdf_path = (project_dir / safe_name).resolve()
+        pages_dir = (project_dir / "pages" / pdf_path.stem).resolve()
+        res = process_pdf_file(
+            pdf_path,
+            pages_dir,
+            progress_cb=progress_cb,
+            is_cancelled_cb=is_cancelled_cb,
+        )
+        if not res.get("processed"):
+            if res.get("status") == "cancelled":
+                return res
+            raise RuntimeError(str(res.get("message") or "PDF processing failed."))
+        saved_pages_input = []
+        for p in res.get("pages") or []:
+            raw_img = p.get("image_path")
+            rel_img = None
+            if raw_img:
+                img_path = Path(str(raw_img)).resolve()
+                if REPO_ROOT.resolve() in img_path.parents:
+                    rel_img = img_path.relative_to(REPO_ROOT).as_posix()
+            saved_pages_input.append(
+                {
+                    "page_number": p["page_number"],
+                    "page_type": p["page_type"],
+                    "extracted_text": p.get("extracted_text") or "",
+                    "image_path": rel_img,
+                }
+            )
+        replace_document_pages(project_id, safe_name, saved_pages_input)
+        return {
+            "status": res.get("status"),
+            "total_pages": res.get("total_pages", 0),
+            "scanned_pages": res.get("scanned_pages", 0),
+            "rendered_pages": res.get("rendered_pages", 0),
+            "message": res.get("message"),
+        }
+
     raise ValueError(f"Unhandled job_type: {job_type}")
 
 
@@ -2887,3 +2967,502 @@ async def open_project_preview(
         "path": target.relative_to(REPO_ROOT).as_posix(),
         "message": "os.startfile is unavailable on this platform.",
     }
+
+
+# ===========================================================================
+# Milestone C — Documents, PDF, Local OCR, Story Analysis, Multi-Ref, Review
+# ===========================================================================
+
+
+class PageOcrRequest(BaseModel):
+    reading_order: str = "ltr"
+    prefer_gemini: bool = False
+
+
+class PageUpdateRequest(BaseModel):
+    extracted_text: str | None = None
+    ocr_regions: list[dict[str, Any]] | None = None
+    reading_order: str | None = None
+
+
+class AnalyzeStoryRequest(BaseModel):
+    filename: str | None = None
+    text: str | None = None
+
+
+class SceneSplitRequest(BaseModel):
+    split_at_line: int | None = None
+
+
+class SceneMergeRequest(BaseModel):
+    first_scene_number: int = Field(..., ge=1)
+
+
+class ReviewStatusRequest(BaseModel):
+    status: str = Field(..., min_length=1)
+
+
+VALID_REVIEW_STATUSES = {"draft", "approved", "rejected"}
+VALID_READING_ORDERS = {"ltr", "rtl_vertical"}
+
+
+@app.get("/system/ocr")
+async def system_ocr_status() -> dict[str, Any]:
+    ocr_info = check_local_ocr_available()
+    pdf_info = check_pdf_capabilities()
+    return {**ocr_info, **pdf_info}
+
+
+@app.post("/projects/{project_id}/documents/{filename}/process", status_code=202)
+async def process_project_document(project_id: str, filename: str) -> Any:
+    project_dir = _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    safe_name = _validate_filename(filename)
+    doc_path = (project_dir / safe_name).resolve()
+    if project_dir not in doc_path.parents or not doc_path.is_file():
+        raise HTTPException(status_code=404, detail=f"Document '{safe_name}' not found.")
+    ext = doc_path.suffix.lower()
+    if ext == ".pdf":
+        try:
+            return job_manager.enqueue(
+                project_id=project_id,
+                job_type="process_pdf",
+                target_key=f"pdf_{safe_name}",
+                payload={"filename": safe_name},
+            )
+        except DuplicateJobError as exc:
+            return JSONResponse(
+                status_code=409,
+                content={"detail": str(exc), "existing_job": exc.existing_job},
+            )
+    if ext in STORY_EXTENSIONS:
+        try:
+            text = await asyncio.to_thread(extract_document_text, doc_path)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        pages = replace_document_pages(
+            project_id,
+            safe_name,
+            [{"page_number": 1, "page_type": "text", "extracted_text": text, "image_path": None}],
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "processed", "filename": safe_name, "pages": pages},
+        )
+    if ext in KEYFRAME_IMAGE_EXTENSIONS:
+        rel = doc_path.relative_to(REPO_ROOT).as_posix()
+        pages = replace_document_pages(
+            project_id,
+            safe_name,
+            [{"page_number": 1, "page_type": "image", "extracted_text": "", "image_path": rel}],
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "processed", "filename": safe_name, "pages": pages},
+        )
+    raise HTTPException(status_code=400, detail=f"Cannot process document type '{ext}'.")
+
+
+@app.get("/projects/{project_id}/pages")
+async def get_project_pages(
+    project_id: str,
+    filename: str | None = None,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_document_pages(project_id, source_filename=filename)
+
+
+@app.post("/projects/{project_id}/pages/{page_id}/ocr")
+async def run_page_ocr(
+    project_id: str,
+    page_id: int,
+    payload: PageOcrRequest = Body(default=PageOcrRequest()),
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    page = get_document_page(project_id, page_id)
+    if page is None:
+        raise HTTPException(status_code=404, detail=f"Page {page_id} not found.")
+    order = payload.reading_order.strip().lower()
+    if order not in VALID_READING_ORDERS:
+        raise HTTPException(status_code=400, detail="reading_order must be 'ltr' or 'rtl_vertical'.")
+    raw_img = page.get("image_path")
+    if not raw_img:
+        raise HTTPException(status_code=400, detail="Page has no image file to run OCR on.")
+    img_path = (REPO_ROOT.resolve() / str(raw_img)).resolve()
+    if project_dir not in img_path.parents or not img_path.is_file():
+        raise HTTPException(status_code=404, detail="Page image not found on disk.")
+    img_bytes = img_path.read_bytes()
+    mime = "image/png" if img_path.suffix.lower() == ".png" else "image/jpeg"
+    clean_gemini = (x_gemini_key or "").strip()
+
+    if payload.prefer_gemini and clean_gemini:
+        provider = GeminiVisionOCRProvider(
+            gemini_key=clean_gemini,
+            mime_type=mime,
+            known_characters=[c["name"] for c in list_characters(project_id) if c.get("name")],
+        )
+    elif check_local_ocr_available()["local_ocr_available"]:
+        provider = RapidOCRProvider()
+    elif clean_gemini:
+        provider = GeminiVisionOCRProvider(
+            gemini_key=clean_gemini,
+            mime_type=mime,
+            known_characters=[c["name"] for c in list_characters(project_id) if c.get("name")],
+        )
+    else:
+        provider = ManualFallbackProvider()
+
+    try:
+        ocr_res = await asyncio.to_thread(provider.extract_regions, img_bytes, order)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    updated = update_document_page(
+        project_id,
+        page_id,
+        extracted_text=ocr_res["full_text"] or page.get("extracted_text") or "",
+        ocr_regions=ocr_res["regions"],
+        ocr_provider=ocr_res["provider"],
+        reading_order=order,
+    )
+    return {"ocr": ocr_res, "page": updated}
+
+
+@app.patch("/projects/{project_id}/pages/{page_id}")
+async def patch_project_page(
+    project_id: str,
+    page_id: int,
+    payload: PageUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if payload.reading_order is not None and payload.reading_order not in VALID_READING_ORDERS:
+        raise HTTPException(status_code=400, detail="reading_order must be 'ltr' or 'rtl_vertical'.")
+    updated = update_document_page(
+        project_id,
+        page_id,
+        extracted_text=payload.extracted_text,
+        ocr_regions=payload.ocr_regions,
+        reading_order=payload.reading_order,
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Page {page_id} not found.")
+    return updated
+
+
+@app.post("/projects/{project_id}/pages/{page_id}/to-scene", status_code=201)
+async def convert_page_to_scene(project_id: str, page_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    page = get_document_page(project_id, page_id)
+    if page is None:
+        raise HTTPException(status_code=404, detail=f"Page {page_id} not found.")
+    existing = list_scenes(project_id)
+    next_num = max((int(s.get("scene_number") or 0) for s in existing), default=0) + 1
+
+    copied_kf_rel: str | None = None
+    raw_img = page.get("image_path")
+    if raw_img:
+        src = (REPO_ROOT.resolve() / str(raw_img)).resolve()
+        if project_dir in src.parents and src.is_file():
+            kf_dir = (project_dir / "keyframes").resolve()
+            kf_dir.mkdir(parents=True, exist_ok=True)
+            dst = (kf_dir / f"scene_{next_num}{src.suffix}").resolve()
+            shutil.copy2(src, dst)
+            copied_kf_rel = dst.relative_to(REPO_ROOT).as_posix()
+
+    text = str(page.get("extracted_text") or "").strip()
+    words = len(text.split())
+    duration = max(3, min(30, int((words / 2.5) + 0.999) if words else 5))
+    return append_scene(
+        project_id,
+        {
+            "scene_number": next_num,
+            "title": f"{page['source_filename']} p.{page['page_number']}",
+            "narration": text,
+            "visual_prompt": f"anime style, page {page['page_number']} from {page['source_filename']}",
+            "camera_angle": "medium shot",
+            "duration_seconds": duration,
+            "keyframe_path": copied_kf_rel,
+        },
+    )
+
+
+@app.post("/projects/{project_id}/analyze-story")
+async def run_story_analysis(
+    project_id: str,
+    payload: AnalyzeStoryRequest = Body(default=AnalyzeStoryRequest()),
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+
+    source_filename = payload.filename
+    text = (payload.text or "").strip()
+    if not text:
+        if source_filename:
+            safe_name = _validate_filename(source_filename)
+            target = (project_dir / safe_name).resolve()
+            if project_dir not in target.parents or not target.is_file():
+                raise HTTPException(status_code=404, detail=f"File '{safe_name}' not found.")
+            try:
+                text = await asyncio.to_thread(extract_document_text, target)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            source_filename = safe_name
+        else:
+            candidates = [
+                p for p in project_dir.iterdir()
+                if p.is_file() and p.suffix.lower() in STORY_EXTENSIONS
+            ] if project_dir.exists() else []
+            if candidates:
+                target = max(candidates, key=lambda p: p.stat().st_mtime)
+                text = await asyncio.to_thread(extract_document_text, target)
+                source_filename = target.name
+            else:
+                text = "\n\n".join(s.get("narration") or "" for s in list_scenes(project_id)).strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="No story text available to analyze.")
+
+    try:
+        analysis, provider_used = await asyncio.to_thread(
+            analyze_story,
+            text,
+            gemini_key=x_gemini_key,
+            groq_key=x_groq_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    return save_story_analysis(project_id, source_filename, provider_used, analysis)
+
+
+@app.get("/projects/{project_id}/story-analysis")
+async def fetch_story_analysis(project_id: str) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    latest = get_latest_story_analysis(project_id)
+    if latest is None:
+        raise HTTPException(status_code=404, detail="No story analysis found for this project.")
+    return latest
+
+
+@app.post("/projects/{project_id}/characters/import-from-analysis")
+async def import_characters_from_analysis(project_id: str) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    latest = get_latest_story_analysis(project_id)
+    if latest is None:
+        raise HTTPException(status_code=404, detail="Run story analysis first.")
+    existing_names = {str(c["name"]).strip().lower() for c in list_characters(project_id)}
+    detected = (latest.get("analysis") or {}).get("characters") or []
+    added: list[dict[str, Any]] = []
+    skipped = 0
+    for entry in detected:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name") or "").strip()
+        if not name or name.lower() in existing_names:
+            skipped += 1
+            continue
+        existing_names.add(name.lower())
+        char = add_character(
+            project_id=project_id,
+            name=name,
+            description=str(entry.get("description") or entry.get("appearance") or "").strip(),
+            personality=_clean_optional_text(entry.get("personality")),
+        )
+        added.append(char)
+    return {"added": added, "skipped": skipped}
+
+
+# --- Task C5: Character Multi-References ---
+
+
+@app.get("/projects/{project_id}/characters/{character_id}/references")
+async def get_character_references(project_id: str, character_id: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    return list_character_references(project_id, character_id)
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/references", status_code=201)
+async def upload_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    file: UploadFile = File(...),
+    label: str | None = Form(default=None),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_character(project_id, character_id) is None:
+            raise HTTPException(status_code=404, detail="Character not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded reference image must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
+        data = await file.read()
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        chars_dir = (project_dir / "characters").resolve()
+        chars_dir.mkdir(parents=True, exist_ok=True)
+        unique_name = f"char_{character_id}_{uuid.uuid4().hex[:8]}{ext}"
+        out_file = (chars_dir / unique_name).resolve()
+        _atomic_write_bytes(out_file, data, prefix=".cref_")
+        rel = out_file.relative_to(REPO_ROOT).as_posix()
+        return add_character_reference(project_id, character_id, rel, label=_clean_optional_text(label))
+    finally:
+        await file.close()
+
+
+@app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")
+async def remove_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    deleted = delete_character_reference(project_id, character_id, ref_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Reference image not found.")
+    raw = deleted.get("image_path")
+    if raw:
+        cand = (REPO_ROOT.resolve() / str(raw)).resolve()
+        if project_dir in cand.parents and cand.is_file():
+            try:
+                cand.unlink()
+            except OSError as exc:
+                logger.warning("Failed deleting character reference %s: %s", raw, exc)
+    return {"deleted": True, "ref_id": ref_id}
+
+
+# --- Task C6: Scene Split / Merge / Review / Regenerate ---
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/split")
+async def split_single_scene(
+    project_id: str,
+    scene_number: int,
+    payload: SceneSplitRequest = Body(default=SceneSplitRequest()),
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    orig = get_scene(project_id, scene_number)
+    if orig is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    lines = [ln for ln in str(orig.get("narration") or "").splitlines() if ln.strip()]
+    if len(lines) >= 2:
+        idx = payload.split_at_line if (payload.split_at_line and 1 <= payload.split_at_line < len(lines)) else len(lines) // 2
+        part_a = "\n".join(lines[:idx]).strip()
+        part_b = "\n".join(lines[idx:]).strip()
+    else:
+        words = str(orig.get("narration") or "").split()
+        if len(words) < 2:
+            raise HTTPException(status_code=400, detail="Scene narration is too short to split.")
+        mid = len(words) // 2
+        part_a = " ".join(words[:mid])
+        part_b = " ".join(words[mid:])
+
+    updated = split_scene_row(
+        project_id,
+        scene_number,
+        part_a_narration=part_a,
+        part_b_narration=part_b,
+        part_b_title=f"{orig['title']} (Part 2)",
+    )
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    return updated
+
+
+@app.post("/projects/{project_id}/scenes/merge")
+async def merge_two_scenes(
+    project_id: str,
+    payload: SceneMergeRequest,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    updated = merge_adjacent_scenes(project_id, payload.first_scene_number)
+    if updated is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Adjacent scenes {payload.first_scene_number} and {payload.first_scene_number + 1} not found.",
+        )
+    return updated
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/review")
+async def review_scene(
+    project_id: str,
+    scene_number: int,
+    payload: ReviewStatusRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    status = payload.status.strip().lower()
+    if status not in VALID_REVIEW_STATUSES:
+        raise HTTPException(status_code=400, detail="status must be draft, approved, or rejected.")
+    updated = set_scene_review_status(project_id, scene_number, status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    return updated
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/regenerate")
+async def regenerate_scene_description(
+    project_id: str,
+    scene_number: int,
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scene = get_scene(project_id, scene_number)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    narration = str(scene.get("narration") or scene.get("title") or "")
+    try:
+        regenerated, provider_used = await asyncio.to_thread(
+            split_story_with_ai,
+            narration,
+            style=project.get("style") or "anime",
+            gemini_key=x_gemini_key,
+            groq_key=x_groq_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    if not regenerated:
+        return {"provider_used": provider_used, "scene": scene}
+    first = regenerated[0]
+    updated = update_scene(
+        project_id,
+        scene_number,
+        title=first.get("title") or scene["title"],
+        visual_prompt=first.get("visual_prompt") or scene["visual_prompt"],
+        camera_angle=first.get("camera_angle") or scene["camera_angle"],
+    )
+    return {"provider_used": provider_used, "scene": updated or scene}
+
+
+@app.post("/projects/{project_id}/shots/{shot_id}/review")
+async def review_shot(
+    project_id: str,
+    shot_id: int,
+    payload: ReviewStatusRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    status = payload.status.strip().lower()
+    if status not in VALID_REVIEW_STATUSES:
+        raise HTTPException(status_code=400, detail="status must be draft, approved, or rejected.")
+    updated = set_shot_review_status(project_id, shot_id, status)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Shot {shot_id} not found.")
+    return updated

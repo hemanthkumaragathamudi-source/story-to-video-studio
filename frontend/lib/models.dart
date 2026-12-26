@@ -5,13 +5,14 @@ const String kFixedAnimeStyleTag = 'Anime';
 const List<String> kAllowedUploadExtensions = <String>[
   'txt',
   'md',
+  'docx',
   'png',
   'jpg',
   'jpeg',
   'pdf',
 ];
 
-const List<String> kStoryExtensions = <String>['txt', 'md'];
+const List<String> kStoryExtensions = <String>['txt', 'md', 'docx'];
 
 bool isStoryFilename(String filename) {
   final dot = filename.lastIndexOf('.');
@@ -83,6 +84,8 @@ class Character {
     this.hair,
     this.outfit,
     this.artStyle,
+    this.accessories,
+    this.personality,
   });
 
   final int id;
@@ -96,6 +99,8 @@ class Character {
   final String? hair;
   final String? outfit;
   final String? artStyle;
+  final String? accessories;
+  final String? personality;
 
   String? get referenceImageFilename {
     final raw = referenceImagePath?.trim();
@@ -112,6 +117,10 @@ class Character {
       if (height != null && height!.isNotEmpty) 'Height: $height',
       if (hair != null && hair!.isNotEmpty) 'Hair: $hair',
       if (outfit != null && outfit!.isNotEmpty) 'Outfit: $outfit',
+      if (accessories != null && accessories!.isNotEmpty)
+        'Accessories: $accessories',
+      if (personality != null && personality!.isNotEmpty)
+        'Personality: $personality',
       if (artStyle != null && artStyle!.isNotEmpty) 'Style: $artStyle',
     ];
     return parts.join(' • ');
@@ -142,6 +151,8 @@ class Character {
       hair: cleanOpt(json['hair']),
       outfit: cleanOpt(json['outfit']),
       artStyle: cleanOpt(json['art_style']),
+      accessories: cleanOpt(json['accessories']),
+      personality: cleanOpt(json['personality']),
     );
   }
 }
@@ -191,6 +202,8 @@ class Scene {
     this.clipDurationSeconds,
     this.updatedAt,
     this.characterIds,
+    this.reviewStatus = 'draft',
+    this.emotion,
   });
 
   final int? id;
@@ -209,6 +222,8 @@ class Scene {
   final double? clipDurationSeconds;
   final String? updatedAt;
   final List<int>? characterIds;
+  final String reviewStatus;
+  final String? emotion;
 
   double get effectiveDurationSeconds {
     var value = durationSeconds.toDouble();
@@ -290,6 +305,10 @@ class Scene {
               .map((e) => e is num ? e.toInt() : int.tryParse(e.toString()))
               .whereType<int>()
               .toList()
+          : null,
+      reviewStatus: (json['review_status'] ?? 'draft').toString(),
+      emotion: (json['emotion']?.toString().trim().isNotEmpty ?? false)
+          ? json['emotion'].toString().trim()
           : null,
     );
   }
@@ -1002,6 +1021,7 @@ class Shot {
     this.sfxPath,
     this.transition = 'cut',
     this.updatedAt,
+    this.reviewStatus = 'draft',
   });
 
   final int id;
@@ -1019,6 +1039,7 @@ class Shot {
   final String? sfxPath;
   final String transition;
   final String? updatedAt;
+  final String reviewStatus;
 
   String? _basename(String? raw) {
     final t = raw?.trim();
@@ -1063,6 +1084,7 @@ class Shot {
       sfxPath: optStr(json['sfx_path']),
       transition: (json['transition'] ?? 'cut').toString(),
       updatedAt: optStr(json['updated_at']),
+      reviewStatus: (json['review_status'] ?? 'draft').toString(),
     );
   }
 }
@@ -1251,6 +1273,174 @@ class ProjectReadiness {
               .map(SceneReadiness.fromJson)
               .toList()
           : const <SceneReadiness>[],
+    );
+  }
+}
+
+// ===========================================================================
+// Milestone C Models — Document Pages, OCR, Story Analysis, Multi-Ref Images
+// ===========================================================================
+
+@immutable
+class OcrCapabilities {
+  const OcrCapabilities({
+    this.localOcrAvailable = false,
+    this.engine,
+    this.pdfTextAvailable = false,
+    this.pdfRenderAvailable = false,
+  });
+
+  final bool localOcrAvailable;
+  final String? engine;
+  final bool pdfTextAvailable;
+  final bool pdfRenderAvailable;
+
+  factory OcrCapabilities.fromJson(Map<String, dynamic> json) {
+    final eng = json['engine']?.toString().trim();
+    return OcrCapabilities(
+      localOcrAvailable: json['local_ocr_available'] == true,
+      engine: (eng == null || eng.isEmpty) ? null : eng,
+      pdfTextAvailable: json['pdf_text_available'] == true,
+      pdfRenderAvailable: json['pdf_render_available'] == true,
+    );
+  }
+}
+
+@immutable
+class DocumentPage {
+  const DocumentPage({
+    required this.id,
+    required this.projectId,
+    required this.sourceFilename,
+    required this.pageNumber,
+    this.pageType = 'image',
+    this.imagePath,
+    this.extractedText = '',
+    this.ocrProvider,
+    this.readingOrder = 'ltr',
+    this.ocrRegions = const <Map<String, dynamic>>[],
+  });
+
+  final int id;
+  final String projectId;
+  final String sourceFilename;
+  final int pageNumber;
+  final String pageType;
+  final String? imagePath;
+  final String extractedText;
+  final String? ocrProvider;
+  final String readingOrder;
+  final List<Map<String, dynamic>> ocrRegions;
+
+  factory DocumentPage.fromJson(Map<String, dynamic> json) {
+    int parseInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    final rawImg = json['image_path']?.toString().trim();
+    final rawProv = json['ocr_provider']?.toString().trim();
+    final rawRegions = json['ocr_regions'];
+
+    return DocumentPage(
+      id: parseInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      sourceFilename: (json['source_filename'] ?? '').toString(),
+      pageNumber: parseInt(json['page_number'], fallback: 1),
+      pageType: (json['page_type'] ?? 'image').toString(),
+      imagePath: (rawImg == null || rawImg.isEmpty) ? null : rawImg,
+      extractedText: (json['extracted_text'] ?? '').toString(),
+      ocrProvider: (rawProv == null || rawProv.isEmpty) ? null : rawProv,
+      readingOrder: (json['reading_order'] ?? 'ltr').toString(),
+      ocrRegions: rawRegions is List
+          ? rawRegions.whereType<Map<String, dynamic>>().toList()
+          : const <Map<String, dynamic>>[],
+    );
+  }
+}
+
+@immutable
+class StoryAnalysisRecord {
+  const StoryAnalysisRecord({
+    required this.id,
+    required this.projectId,
+    required this.providerUsed,
+    this.sourceFilename,
+    this.plotSummary = '',
+    this.subplots = const <String>[],
+    this.characters = const <Map<String, dynamic>>[],
+    this.relationships = const <String>[],
+    this.locations = const <String>[],
+    this.events = const <String>[],
+    this.actions = const <String>[],
+    this.emotionalMoments = const <Map<String, dynamic>>[],
+  });
+
+  final int id;
+  final String projectId;
+  final String providerUsed;
+  final String? sourceFilename;
+  final String plotSummary;
+  final List<String> subplots;
+  final List<Map<String, dynamic>> characters;
+  final List<String> relationships;
+  final List<String> locations;
+  final List<String> events;
+  final List<String> actions;
+  final List<Map<String, dynamic>> emotionalMoments;
+
+  factory StoryAnalysisRecord.fromJson(Map<String, dynamic> json) {
+    final analysis = json['analysis'] is Map<String, dynamic>
+        ? json['analysis'] as Map<String, dynamic>
+        : const <String, dynamic>{};
+    List<String> strList(dynamic raw) => raw is List
+        ? raw.map((e) => e.toString()).where((e) => e.trim().isNotEmpty).toList()
+        : const <String>[];
+    List<Map<String, dynamic>> mapList(dynamic raw) => raw is List
+        ? raw.whereType<Map<String, dynamic>>().toList()
+        : const <Map<String, dynamic>>[];
+
+    return StoryAnalysisRecord(
+      id: json['id'] is num ? (json['id'] as num).toInt() : 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      providerUsed: (json['provider_used'] ?? 'rule_based').toString(),
+      sourceFilename: json['source_filename']?.toString(),
+      plotSummary: (analysis['plot_summary'] ?? '').toString(),
+      subplots: strList(analysis['subplots']),
+      characters: mapList(analysis['characters']),
+      relationships: strList(analysis['relationships']),
+      locations: strList(analysis['locations']),
+      events: strList(analysis['events']),
+      actions: strList(analysis['actions']),
+      emotionalMoments: mapList(analysis['emotional_moments']),
+    );
+  }
+}
+
+@immutable
+class CharacterReferenceItem {
+  const CharacterReferenceItem({
+    required this.id,
+    required this.projectId,
+    required this.characterId,
+    required this.imagePath,
+    this.label,
+  });
+
+  final int id;
+  final String projectId;
+  final int characterId;
+  final String imagePath;
+  final String? label;
+
+  factory CharacterReferenceItem.fromJson(Map<String, dynamic> json) {
+    return CharacterReferenceItem(
+      id: json['id'] is num ? (json['id'] as num).toInt() : 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      characterId:
+          json['character_id'] is num ? (json['character_id'] as num).toInt() : 0,
+      imagePath: (json['image_path'] ?? '').toString(),
+      label: json['label']?.toString(),
     );
   }
 }

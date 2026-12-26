@@ -326,6 +326,15 @@ class _ShotsSectionState extends State<ShotsSection> {
                               color: widget.secondaryColor,
                             ),
                           ),
+                        Text(
+                          shot.reviewStatus.toUpperCase(),
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            fontFamily: 'monospace',
+                            color: widget.inkColor,
+                          ),
+                        ),
                       ],
                     ),
                     if (shot.description.isNotEmpty) ...<Widget>[
@@ -419,6 +428,38 @@ class _ShotsSectionState extends State<ShotsSection> {
                             icon: const Icon(Icons.play_arrow, size: 14),
                             label: const Text('Preview'),
                           ),
+                        IconButton(
+                          tooltip: 'Approve shot',
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(
+                                    shot.id,
+                                    () => widget.api.reviewShot(
+                                      projectId: widget.projectId,
+                                      shotId: shot.id,
+                                      status: 'approved',
+                                    ),
+                                  ),
+                          icon: const Icon(Icons.check_circle_outline, size: 16),
+                          color: widget.inkColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        IconButton(
+                          tooltip: 'Reject shot',
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _runShotAction(
+                                    shot.id,
+                                    () => widget.api.reviewShot(
+                                      projectId: widget.projectId,
+                                      shotId: shot.id,
+                                      status: 'rejected',
+                                    ),
+                                  ),
+                          icon: const Icon(Icons.cancel_outlined, size: 16),
+                          color: widget.secondaryColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
                         IconButton(
                           tooltip: 'Delete shot',
                           onPressed: _busyIds.contains(shot.id)

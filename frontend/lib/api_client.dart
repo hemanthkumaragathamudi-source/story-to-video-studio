@@ -408,6 +408,8 @@ class StudioApiClient {
     String? hair,
     String? outfit,
     String? artStyle,
+    String? accessories,
+    String? personality,
   }) async {
     String? cleanOpt(String? v) {
       final t = v?.trim();
@@ -429,6 +431,8 @@ class StudioApiClient {
               'hair': cleanOpt(hair),
               'outfit': cleanOpt(outfit),
               'art_style': cleanOpt(artStyle),
+              'accessories': cleanOpt(accessories),
+              'personality': cleanOpt(personality),
             }),
           )
           .timeout(const Duration(seconds: 10));
@@ -1559,5 +1563,349 @@ class StudioApiClient {
         statusCode: response.statusCode,
       );
     }
+  }
+
+  // =========================================================================
+  // Milestone C API Methods — Documents, PDF, OCR, Story Analysis & Review
+  // =========================================================================
+
+  Future<OcrCapabilities> getOcrCapabilities() async {
+    final response = await _client
+        .get(_endpoint('/system/ocr'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to check OCR capabilities.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return OcrCapabilities.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<Map<String, dynamic>> processDocument({
+    required String projectId,
+    required String filename,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/documents/${Uri.encodeComponent(filename)}/process',
+          ),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to process document.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<List<DocumentPage>> listDocumentPages(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/pages'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load document pages.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(DocumentPage.fromJson)
+        .toList();
+  }
+
+  Future<DocumentPage> runPageOcr({
+    required String projectId,
+    required int pageId,
+    String readingOrder = 'ltr',
+    bool preferGemini = false,
+    String? geminiKey,
+  }) async {
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    if (geminiKey != null && geminiKey.trim().isNotEmpty) {
+      headers['X-Gemini-Key'] = geminiKey.trim();
+    }
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/pages/$pageId/ocr',
+          ),
+          headers: headers,
+          body: jsonEncode(<String, dynamic>{
+            'reading_order': readingOrder,
+            'prefer_gemini': preferGemini,
+          }),
+        )
+        .timeout(const Duration(seconds: 120));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to run OCR on page.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    return DocumentPage.fromJson(decoded['page'] as Map<String, dynamic>);
+  }
+
+  Future<DocumentPage> updateDocumentPage({
+    required String projectId,
+    required int pageId,
+    String? extractedText,
+    String? readingOrder,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/pages/$pageId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'extracted_text': ?extractedText,
+            'reading_order': ?readingOrder,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update page text.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return DocumentPage.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<Scene> convertPageToScene({
+    required String projectId,
+    required int pageId,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/pages/$pageId/to-scene',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to convert page to scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Scene.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<StoryAnalysisRecord> analyzeStory({
+    required String projectId,
+    String? filename,
+    String? geminiKey,
+    String? groqKey,
+  }) async {
+    final headers = <String, String>{'Content-Type': 'application/json'};
+    if (geminiKey != null && geminiKey.trim().isNotEmpty) {
+      headers['X-Gemini-Key'] = geminiKey.trim();
+    }
+    if (groqKey != null && groqKey.trim().isNotEmpty) {
+      headers['X-Groq-Key'] = groqKey.trim();
+    }
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/analyze-story',
+          ),
+          headers: headers,
+          body: jsonEncode(<String, dynamic>{'filename': ?filename}),
+        )
+        .timeout(const Duration(seconds: 90));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to analyze story.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StoryAnalysisRecord.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<StoryAnalysisRecord?> getStoryAnalysis(String projectId) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/story-analysis',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode == 404) {
+      return null;
+    }
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load story analysis.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StoryAnalysisRecord.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<int> importCharactersFromAnalysis(String projectId) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/import-from-analysis',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to import characters.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final added = decoded['added'];
+    return added is List ? added.length : 0;
+  }
+
+  Future<List<Scene>> splitScene({
+    required String projectId,
+    required int sceneNumber,
+    int? splitAtLine,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/split',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{'split_at_line': ?splitAtLine}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to split scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(Scene.fromJson)
+        .toList();
+  }
+
+  Future<List<Scene>> mergeScenes({
+    required String projectId,
+    required int firstSceneNumber,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/merge',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, int>{
+            'first_scene_number': firstSceneNumber,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to merge scenes.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as List<dynamic>;
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(Scene.fromJson)
+        .toList();
+  }
+
+  Future<Scene> reviewScene({
+    required String projectId,
+    required int sceneNumber,
+    required String status,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/review',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, String>{'status': status}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to review scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Scene.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
+  }
+
+  Future<Scene> regenerateScene({
+    required String projectId,
+    required int sceneNumber,
+    String? geminiKey,
+    String? groqKey,
+  }) async {
+    final headers = <String, String>{};
+    if (geminiKey != null && geminiKey.trim().isNotEmpty) {
+      headers['X-Gemini-Key'] = geminiKey.trim();
+    }
+    if (groqKey != null && groqKey.trim().isNotEmpty) {
+      headers['X-Groq-Key'] = groqKey.trim();
+    }
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/regenerate',
+          ),
+          headers: headers.isEmpty ? null : headers,
+        )
+        .timeout(const Duration(seconds: 60));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to regenerate scene.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    return Scene.fromJson(decoded['scene'] as Map<String, dynamic>);
+  }
+
+  Future<Shot> reviewShot({
+    required String projectId,
+    required int shotId,
+    required String status,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/shots/$shotId/review',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, String>{'status': status}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to review shot.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return Shot.fromJson(jsonDecode(response.body) as Map<String, dynamic>);
   }
 }

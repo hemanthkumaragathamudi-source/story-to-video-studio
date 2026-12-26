@@ -342,7 +342,7 @@ def split_story_with_ai(
     gemini_key: str | None = None,
     groq_key: str | None = None,
 ) -> tuple[list[dict], str]:
-    """Split story text using BYOK Gemini/Groq when provided, else rule-based splitter."""
+    """Split story text using BYOK Gemini/Groq when provided, else rule-based/script splitter."""
     clean_style = style.strip() or "anime"
     clean_gemini = (gemini_key or "").strip()
     clean_groq = (groq_key or "").strip()
@@ -351,4 +351,8 @@ def split_story_with_ai(
         return _call_gemini(text, clean_style, clean_gemini), "gemini"
     if clean_groq:
         return _call_groq(text, clean_style, clean_groq), "groq"
+    from app.services.document_parser import is_script_text, parse_script_into_scenes
+
+    if is_script_text(text):
+        return parse_script_into_scenes(text, style=clean_style), "script_parser"
     return split_story_into_scenes(text, style=clean_style), "rule_based"
