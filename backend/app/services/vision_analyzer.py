@@ -6,8 +6,8 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-GEMINI_MODEL = "gemini-2.5-flash"
-GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-helium")
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
 RETRYABLE_STATUS_CODES = {429, 503}
 MAX_ATTEMPTS_PER_MODEL = 2
 RETRY_BACKOFF_SECONDS = 1.0
@@ -186,7 +186,7 @@ def analyze_manhwa_panel(
                         continue
                     # Exhausted retries for this model; try next fallback model.
                     break
-                if exc.code == 404 and model_index > 0:
+                if exc.code == 404 and model_index < len(GEMINI_FALLBACK_MODELS) - 1:
                     last_error = redacted
                     break
                 raise ValueError(redacted) from exc
