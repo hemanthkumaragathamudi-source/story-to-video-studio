@@ -6,11 +6,11 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-GEMINI_MODEL = "gemini-helium"
-GEMINI_FALLBACK_MODELS = (GEMINI_MODEL, "gemini-2.5-flash", "gemini-2.0-flash")
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-helium")
 RETRYABLE_STATUS_CODES = {429, 503}
 MAX_ATTEMPTS_PER_MODEL = 2
-RETRY_BACKOFF_SECONDS = 2.0
+RETRY_BACKOFF_SECONDS = 1.0
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
@@ -170,7 +170,7 @@ def analyze_manhwa_panel(
             )
 
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                with urllib.request.urlopen(req, timeout=25) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as exc:
