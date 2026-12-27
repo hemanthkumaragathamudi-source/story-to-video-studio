@@ -1697,7 +1697,21 @@ async def analyze_project_panel(
                 known_characters=known_characters,
             )
         except ValueError as exc:
-            raise HTTPException(status_code=502, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=502,
+                detail=redact_secrets(str(exc), [clean_gemini_key]),
+            ) from exc
+
+        log_provider_usage(
+            project_id=project_id,
+            provider="gemini_vision",
+            domain="vision",
+            model="gemini_vision",
+            scene_number=next_scene_number,
+            duration_seconds=0.0,
+            estimated_cost_usd=0.0,
+            status="succeeded",
+        )
 
         keyframes_dir = (project_dir / "keyframes").resolve()
         if project_dir not in keyframes_dir.parents:
@@ -3462,7 +3476,21 @@ async def run_story_analysis(
             groq_key=x_groq_key,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=502,
+            detail=redact_secrets(str(exc), [x_gemini_key, x_groq_key]),
+        ) from exc
+
+    if provider_used in {"gemini", "groq"}:
+        log_provider_usage(
+            project_id=project_id,
+            provider=provider_used,
+            domain="llm",
+            model=provider_used,
+            duration_seconds=0.0,
+            estimated_cost_usd=0.0,
+            status="succeeded",
+        )
 
     return save_story_analysis(project_id, source_filename, provider_used, analysis)
 

@@ -1,10 +1,12 @@
 import asyncio
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from fastapi import UploadFile
 from fastapi.responses import JSONResponse
 
 from app import main
@@ -129,6 +131,93 @@ class TestCostAndOfflineH(unittest.TestCase):
         monthly = database.get_monthly_usage_summary()
         self.assertEqual(monthly["count"], 2)
         self.assertAlmostEqual(monthly["total_estimated_usd"], 0.30)
+
+    def test_panel_and_story_analysis_log_usage_without_leaking_keys(self) -> None:
+        kf_bytes = (self.tmp_dir / self.kf_rel).read_bytes()
+        upload = UploadFile(filename="panel.png", file=io.BytesIO(kf_bytes))
+        fake_panel_analysis = {
+            "title": "Hero Entrance",
+            "narration": "Silence falls.",
+            "dialogue": [{"speaker": "Kai", "line": "I am here."}],
+            "visual_prompt": "Anime hero silhouette",
+            "camera_angle": "low angle",
+            "duration_seconds": 5,
+            "detected_characters": ["Kai"],
+        }
+        vision_secret = "gm_secret_vision_key_12345"
+        llm_gemini_secret = "gm_secret_llm_key_67890"
+        llm_groq_secret = "gq_secret_llm_key_54321"
+
+        with mock.patch.object(main, "analyze_manhwa_panel", return_value=fake_panel_analysis):
+            panel_resp = asyncio.run(
+                main.analyze_project_panel(
+                    project_id="p1",
+                    file=upload,
+                    x_gemini_key=vision_secret,
+                )
+            )
+        self.assertEqual(panel_resp["provider_used"], "gemini_vision")
+        self.assertNotIn(vision_secret, json.dumps(panel_resp))
+
+        with mock.patch.object(
+            main,
+            "analyze_story",
+            return_value=({"characters": [], "locations": [], "emotions": []}, "gemini"),
+        ):
+            gem_resp = asyncio.run(
+                main.run_story_analysis(
+                    project_id="p1",
+                    payload=main.AnalyzeStoryRequest(text="Kai enters the hall."),
+                    x_gemini_key=llm_gemini_secret,
+                    x_groq_key=None,
+                )
+            )
+        self.assertNotIn(llm_gemini_secret, json.dumps(gem_resp))
+
+        with mock.patch.object(
+            main,
+            "analyze_story",
+            return_value=({"characters": [], "locations": [], "emotions": []}, "groq"),
+        ):
+            groq_resp = asyncio.run(
+                main.run_story_analysis(
+                    project_id="p1",
+                    payload=main.AnalyzeStoryRequest(text="Kai enters the hall."),
+                    x_gemini_key=None,
+                    x_groq_key=llm_groq_secret,
+                )
+            )
+        self.assertNotIn(llm_groq_secret, json.dumps(groq_resp))
+
+        with mock.patch.object(
+            main,
+            "analyze_story",
+            return_value=({"characters": [], "locations": [], "emotions": []}, "rule_based"),
+        ):
+            asyncio.run(
+                main.run_story_analysis(
+                    project_id="p1",
+                    payload=main.AnalyzeStoryRequest(text="Kai enters the hall."),
+                    x_gemini_key=None,
+                    x_groq_key=None,
+                )
+            )
+
+        summary = database.get_provider_usage_summary("p1")
+        self.assertEqual(summary["count"], 3)
+        pairs = {(row["provider"], row["domain"]) for row in summary["entries"]}
+        self.assertEqual(
+            pairs,
+            {
+                ("gemini_vision", "vision"),
+                ("gemini", "llm"),
+                ("groq", "llm"),
+            },
+        )
+        serialized = json.dumps(summary)
+        self.assertNotIn(vision_secret, serialized)
+        self.assertNotIn(llm_gemini_secret, serialized)
+        self.assertNotIn(llm_groq_secret, serialized)
 
 
 if __name__ == "__main__":
