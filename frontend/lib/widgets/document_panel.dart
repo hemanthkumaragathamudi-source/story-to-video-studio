@@ -69,9 +69,12 @@ class _DocumentPanelState extends State<DocumentPanel> {
         _caps = results[1] as OcrCapabilities;
         _loading = false;
       });
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
-        setState(() => _loading = false);
+        setState(() {
+          _loading = false;
+          _message = 'Could not load document pages: $e';
+        });
       }
     }
   }

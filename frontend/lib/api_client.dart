@@ -2537,4 +2537,115 @@ class StudioApiClient {
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }
+
+  // =========================================================================
+  // Milestone G API Helpers — Shot Reorder & Multi-Reference Character Images
+  // =========================================================================
+
+  Future<List<Shot>> reorderShots({
+    required String projectId,
+    required int sceneNumber,
+    required List<int> shotIds,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/shots/reorder',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{'shot_ids': shotIds}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to reorder shots.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /shots/reorder.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(Shot.fromJson)
+        .toList();
+  }
+
+  Future<List<CharacterReferenceItem>> listCharacterReferences({
+    required String projectId,
+    required int characterId,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load character references.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /references.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(CharacterReferenceItem.fromJson)
+        .toList();
+  }
+
+  Future<CharacterReferenceItem> addCharacterReference({
+    required String projectId,
+    required int characterId,
+    required String filePath,
+    String? label,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint(
+        '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references',
+      ),
+    );
+    if (label != null && label.trim().isNotEmpty) {
+      request.fields['label'] = label.trim();
+    }
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload reference image.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CharacterReferenceItem.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteCharacterReference({
+    required String projectId,
+    required int characterId,
+    required int refId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references/$refId',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete reference image.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
 }

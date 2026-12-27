@@ -12,6 +12,8 @@ import 'services/api_key_storage.dart';
 import 'settings_page.dart';
 import 'widgets/assets_panel.dart';
 import 'widgets/audio_studio_panel.dart';
+import 'widgets/character_refs_strip.dart';
+import 'widgets/confirm_dialog.dart';
 import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
 import 'widgets/production_mode_bar.dart';
@@ -72,6 +74,11 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _charHairController = TextEditingController();
   final TextEditingController _charOutfitController = TextEditingController();
   final TextEditingController _charArtStyleController = TextEditingController();
+  final TextEditingController _charVoiceRateController =
+      TextEditingController(text: '+0%');
+  final TextEditingController _charVoicePitchController =
+      TextEditingController(text: '+0Hz');
+  String _charVoiceProvider = 'edge_tts';
 
   Map<ApiKeyProvider, String> _apiKeys = <ApiKeyProvider, String>{
     for (final provider in ApiKeyProvider.values) provider: '',
@@ -168,6 +175,8 @@ class _DashboardPageState extends State<DashboardPage> {
     _charHairController.dispose();
     _charOutfitController.dispose();
     _charArtStyleController.dispose();
+    _charVoiceRateController.dispose();
+    _charVoicePitchController.dispose();
     if (_ownsApiClient) {
       _api.dispose();
     }
@@ -976,7 +985,131 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
+  void _showSnack(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
+  Future<void> _openExportsFolder(StudioProject project) async {
+    final targetDir = project.exportOutputDir?.trim().isNotEmpty == true
+        ? project.exportOutputDir!.trim()
+        : '${Directory.current.parent.path}${Platform.pathSeparator}storage'
+            '${Platform.pathSeparator}projects${Platform.pathSeparator}${project.id}'
+            '${Platform.pathSeparator}exports';
+    if (Platform.isWindows) {
+      try {
+        final d = Directory(targetDir);
+        if (!d.existsSync()) {
+          _showSnack('Exports folder does not exist yet. Export a video first.');
+          return;
+        }
+        await Process.start('explorer.exe', <String>[d.path]);
+      } catch (e) {
+        _showSnack('Unable to open folder: $e');
+      }
+    } else {
+      _showSnack('Folder: $targetDir');
+    }
+  }
+
+  Future<void> _openSceneVfxDialog(StudioProject project, Scene scene) async {
+    final selected = Set<String>.from(scene.effects.keys);
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: _Palette.surface,
+          title: Text('Scene ${scene.sceneNumber} VFX'),
+          content: SizedBox(
+            width: 420,
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                for (final fx in kVfxKeys)
+                  FilterChip(
+                    label: Text(fx, style: const TextStyle(fontSize: 11)),
+                    selected: selected.contains(fx),
+                    onSelected: (on) {
+                      setDialog(() {
+                        if (on) {
+                          selected.add(fx);
+                        } else {
+                          selected.remove(fx);
+                        }
+                      });
+                    },
+                    selectedColor: _Palette.ink,
+                    labelStyle: TextStyle(
+                      color: selected.contains(fx)
+                          ? _Palette.surface
+                          : _Palette.ink,
+                    ),
+                    backgroundColor: _Palette.subtle,
+                    side: BorderSide(color: _Palette.border),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save VFX'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      try {
+        final upd = await _api.updateScene(
+          projectId: project.id,
+          sceneNumber: scene.sceneNumber,
+          updates: <String, dynamic>{
+            'effects': <String, bool>{for (final fx in selected) fx: true},
+          },
+        );
+        if (mounted) {
+          setState(() {
+            final idx =
+                project.scenes.indexWhere((s) => s.sceneNumber == upd.sceneNumber);
+            if (idx >= 0) {
+              project.scenes[idx] = upd;
+            }
+          });
+          _showSnack('Updated VFX for Scene ${scene.sceneNumber}.');
+        }
+      } catch (e) {
+        _showSnack('Failed saving VFX: $e');
+      }
+    }
+  }
+
   Future<void> _removeProjectMusic(StudioProject project) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Remove Background Music',
+      message:
+          'Remove "${project.musicFilename ?? 'background music'}" from this project?',
+      confirmLabel: 'Remove',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
     try {
       final updated = await _api.removeProjectMusic(project.id);
       if (!mounted) {
@@ -987,6 +1120,7 @@ class _DashboardPageState extends State<DashboardPage> {
         project.exportStale = updated.exportStale;
       });
       await _fetchReadiness(project.id);
+      _showSnack('Background music removed.');
     } on ApiException catch (e) {
       if (mounted) {
         setState(() => _exportErrors[project.id] = e.message);
@@ -1326,6 +1460,9 @@ class _DashboardPageState extends State<DashboardPage> {
         name: name,
         description: description,
         voicePreset: voicePreset.isEmpty ? null : voicePreset,
+        voiceRate: _charVoiceRateController.text.trim(),
+        voicePitch: _charVoicePitchController.text.trim(),
+        voiceProvider: _charVoiceProvider,
         bodyType: _charBodyTypeController.text.trim(),
         height: _charHeightController.text.trim(),
         hair: _charHairController.text.trim(),
@@ -1343,6 +1480,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _charNameController.clear();
         _charDescController.clear();
         _charVoiceController.clear();
+        _charVoiceRateController.text = '+0%';
+        _charVoicePitchController.text = '+0Hz';
+        _charVoiceProvider = 'edge_tts';
         _charBodyTypeController.clear();
         _charHeightController.clear();
         _charHairController.clear();
@@ -1371,6 +1511,15 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _deleteCharacter(StudioProject project, Character character) async {
     if (_deletingCharacterIds.contains(character.id)) {
+      return;
+    }
+
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete Character',
+      message: 'Remove "${character.name}" and its reference data from this project?',
+    );
+    if (!confirmed || !mounted) {
       return;
     }
 
@@ -1932,6 +2081,17 @@ class _DashboardPageState extends State<DashboardPage> {
                               ),
                             ),
                           ],
+                        ),
+                        const SizedBox(height: 12),
+                        CharacterRefsStrip(
+                          api: _api,
+                          projectId: project.id,
+                          characterId: character.id,
+                          borderColor: _Palette.border,
+                          subtleColor: _Palette.subtle,
+                          inkColor: _Palette.ink,
+                          secondaryColor: _Palette.inkSecondary,
+                          mutedColor: _Palette.inkMuted,
                         ),
                         if (dialogError != null) ...<Widget>[
                           const SizedBox(height: 10),
@@ -3606,6 +3766,11 @@ class _DashboardPageState extends State<DashboardPage> {
                   icon: const Icon(Icons.verified_outlined, size: 15),
                   label: const Text('Validate MP4'),
                 ),
+              OutlinedButton.icon(
+                onPressed: () => _openExportsFolder(project),
+                icon: const Icon(Icons.folder_outlined, size: 15),
+                label: const Text('Open Exports Folder'),
+              ),
             ],
           ),
           if (project.lastExportValidation != null) ...<Widget>[
@@ -4128,6 +4293,58 @@ class _DashboardPageState extends State<DashboardPage> {
                           labelText: 'Art style',
                           hintText: 'e.g. anime cel shading',
                         ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _charVoiceRateController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice rate',
+                          hintText: '+0%',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _charVoicePitchController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice pitch',
+                          hintText: '+0Hz',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 145,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _charVoiceProvider,
+                        isExpanded: true,
+                        dropdownColor: _Palette.surface,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice provider',
+                        ),
+                        items: kVoiceProviders
+                            .map(
+                              (p) => DropdownMenuItem<String>(
+                                value: p,
+                                child: Text(
+                                  p,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: _savingCharacter
+                            ? null
+                            : (v) {
+                                if (v != null) {
+                                  setState(() => _charVoiceProvider = v);
+                                }
+                              },
                       ),
                     ),
                   ],
@@ -4985,6 +5202,17 @@ class _DashboardPageState extends State<DashboardPage> {
                         _openAddOrEditSceneDialog(project, existing: scene),
                     icon: const Icon(Icons.edit_outlined, size: 16),
                     color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Scene ${scene.sceneNumber} VFX',
+                    onPressed: () => _openSceneVfxDialog(project, scene),
+                    icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
+                    color: scene.effects.isNotEmpty
+                        ? _Palette.ink
+                        : _Palette.inkSecondary,
                     visualDensity: VisualDensity.compact,
                     padding: EdgeInsets.zero,
                     constraints: const BoxConstraints(minWidth: 28, minHeight: 28),

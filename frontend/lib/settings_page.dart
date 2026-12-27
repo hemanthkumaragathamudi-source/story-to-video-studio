@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'services/api_key_storage.dart';
+import 'widgets/confirm_dialog.dart';
 
 class _SettingsColors {
   const _SettingsColors({
@@ -90,6 +91,19 @@ class _SettingsPageState extends State<SettingsPage> {
   String? _keysFeedback;
   String? _keysError;
   Timer? _feedbackTimer;
+  Map<ApiKeyProvider, String> _savedSnapshot = <ApiKeyProvider, String>{};
+
+  bool get _hasUnsavedChanges {
+    if (_loadingKeys) {
+      return false;
+    }
+    for (final provider in ApiKeyProvider.values) {
+      if (_keyControllers[provider]!.text != (_savedSnapshot[provider] ?? '')) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   @override
   void initState() {
@@ -135,7 +149,9 @@ class _SettingsPageState extends State<SettingsPage> {
       }
       setState(() {
         for (final provider in ApiKeyProvider.values) {
-          _keyControllers[provider]!.text = stored[provider] ?? '';
+          final val = stored[provider] ?? '';
+          _keyControllers[provider]!.text = val;
+          _savedSnapshot[provider] = val;
         }
         _loadingKeys = false;
         _keysError = null;
@@ -170,6 +186,7 @@ class _SettingsPageState extends State<SettingsPage> {
         return;
       }
       setState(() {
+        _savedSnapshot = Map<ApiKeyProvider, String>.from(values);
         _savingKeys = false;
       });
       _showFeedback('Keys saved locally.');
@@ -200,6 +217,7 @@ class _SettingsPageState extends State<SettingsPage> {
       }
       _keyControllers[provider]!.clear();
       setState(() {
+        _savedSnapshot[provider] = '';
         _keyVisible[provider] = false;
         _savingKeys = false;
       });
@@ -229,31 +247,50 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final c = _SettingsColors.of(context);
 
-    return Scaffold(
-      backgroundColor: c.bg,
-      body: Column(
-        children: <Widget>[
-          _buildHeader(c),
-          Divider(height: 1, thickness: 1, color: c.border),
-          Expanded(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(28),
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 760),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: <Widget>[
-                      _buildAppearanceCard(c),
-                      const SizedBox(height: 20),
-                      _buildApiKeysCard(c),
-                    ],
+    return PopScope(
+      canPop: !_hasUnsavedChanges,
+      onPopInvokedWithResult: (didPop, _) async {
+        if (didPop) {
+          return;
+        }
+        final discard = await showConfirmDialog(
+          context,
+          title: 'Unsaved API Key Changes',
+          message:
+              'You have unsaved changes to your API keys. Leave without saving?',
+          confirmLabel: 'Discard',
+          cancelLabel: 'Stay',
+        );
+        if (discard && context.mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: c.bg,
+        body: Column(
+          children: <Widget>[
+            _buildHeader(c),
+            Divider(height: 1, thickness: 1, color: c.border),
+            Expanded(
+              child: SingleChildScrollView(
+                padding: const EdgeInsets.all(28),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 760),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: <Widget>[
+                        _buildAppearanceCard(c),
+                        const SizedBox(height: 20),
+                        _buildApiKeysCard(c),
+                      ],
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -267,7 +304,7 @@ class _SettingsPageState extends State<SettingsPage> {
         children: <Widget>[
           IconButton(
             tooltip: 'Back to dashboard',
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(context).maybePop(),
             icon: const Icon(Icons.arrow_back, size: 20),
             color: c.ink,
           ),

@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../models.dart';
 
-class JobsPanel extends StatelessWidget {
+class JobsPanel extends StatefulWidget {
   const JobsPanel({
     super.key,
     required this.jobs,
@@ -28,6 +28,13 @@ class JobsPanel extends StatelessWidget {
   final void Function(String jobId) onRetry;
   final VoidCallback onRefresh;
 
+  @override
+  State<JobsPanel> createState() => _JobsPanelState();
+}
+
+class _JobsPanelState extends State<JobsPanel> {
+  bool _showAll = false;
+
   String _friendlyType(String raw) {
     switch (raw) {
       case 'generate_audio_batch':
@@ -42,6 +49,8 @@ class JobsPanel extends StatelessWidget {
         return 'Render Scene';
       case 'export_video':
         return 'Export Video';
+      case 'process_pdf':
+        return 'Process PDF';
       default:
         return raw;
     }
@@ -49,13 +58,15 @@ class JobsPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final jobs = widget.jobs;
     final activeCount = jobs.where((j) => j.isActive).length;
+    final visibleJobs = _showAll ? jobs : jobs.take(6).toList();
 
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
-        color: surfaceColor,
-        border: Border.all(color: borderColor),
+        color: widget.surfaceColor,
+        border: Border.all(color: widget.borderColor),
         borderRadius: BorderRadius.circular(6),
       ),
       child: Column(
@@ -71,14 +82,18 @@ class JobsPanel extends StatelessWidget {
                 spacing: 8,
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: <Widget>[
-                  Icon(Icons.work_outline, size: 16, color: secondaryColor),
+                  Icon(
+                    Icons.work_outline,
+                    size: 16,
+                    color: widget.secondaryColor,
+                  ),
                   Text(
                     'BACKGROUND JOBS',
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
                       letterSpacing: 1.2,
-                      color: secondaryColor,
+                      color: widget.secondaryColor,
                     ),
                   ),
                   Text(
@@ -88,16 +103,16 @@ class JobsPanel extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 11,
                       fontFamily: 'monospace',
-                      color: mutedColor,
+                      color: widget.mutedColor,
                     ),
                   ),
                 ],
               ),
               IconButton(
                 tooltip: 'Refresh jobs',
-                onPressed: onRefresh,
+                onPressed: widget.onRefresh,
                 icon: const Icon(Icons.refresh, size: 16),
-                color: secondaryColor,
+                color: widget.secondaryColor,
                 visualDensity: VisualDensity.compact,
               ),
             ],
@@ -106,17 +121,17 @@ class JobsPanel extends StatelessWidget {
             const SizedBox(height: 6),
             Text(
               'No background jobs yet. Use batch actions or Build Full Episode to queue work.',
-              style: TextStyle(fontSize: 12, color: mutedColor),
+              style: TextStyle(fontSize: 12, color: widget.mutedColor),
             ),
           ] else ...<Widget>[
             const SizedBox(height: 8),
-            for (final job in jobs.take(6)) ...<Widget>[
+            for (final job in visibleJobs) ...<Widget>[
               Container(
                 margin: const EdgeInsets.only(bottom: 8),
                 padding: const EdgeInsets.all(10),
                 decoration: BoxDecoration(
-                  color: subtleColor,
-                  border: Border.all(color: borderColor),
+                  color: widget.subtleColor,
+                  border: Border.all(color: widget.borderColor),
                   borderRadius: BorderRadius.circular(4),
                 ),
                 child: Column(
@@ -137,7 +152,7 @@ class JobsPanel extends StatelessWidget {
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
-                                color: inkColor,
+                                color: widget.inkColor,
                               ),
                             ),
                             Container(
@@ -146,7 +161,7 @@ class JobsPanel extends StatelessWidget {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                border: Border.all(color: borderColor),
+                                border: Border.all(color: widget.borderColor),
                                 borderRadius: BorderRadius.circular(4),
                               ),
                               child: Text(
@@ -155,7 +170,7 @@ class JobsPanel extends StatelessWidget {
                                   fontSize: 10,
                                   fontWeight: FontWeight.w700,
                                   fontFamily: 'monospace',
-                                  color: inkColor,
+                                  color: widget.inkColor,
                                 ),
                               ),
                             ),
@@ -165,7 +180,7 @@ class JobsPanel extends StatelessWidget {
                                 style: TextStyle(
                                   fontSize: 10,
                                   fontFamily: 'monospace',
-                                  color: mutedColor,
+                                  color: widget.mutedColor,
                                 ),
                               ),
                           ],
@@ -177,14 +192,16 @@ class JobsPanel extends StatelessWidget {
                               OutlinedButton(
                                 onPressed: job.cancelRequested
                                     ? null
-                                    : () => onCancel(job.jobId),
+                                    : () => widget.onCancel(job.jobId),
                                 child: Text(
-                                  job.cancelRequested ? 'Cancelling...' : 'Cancel',
+                                  job.cancelRequested
+                                      ? 'Cancelling...'
+                                      : 'Cancel',
                                 ),
                               ),
                             if (job.canRetry)
                               OutlinedButton(
-                                onPressed: () => onRetry(job.jobId),
+                                onPressed: () => widget.onRetry(job.jobId),
                                 child: const Text('Retry'),
                               ),
                           ],
@@ -197,7 +214,7 @@ class JobsPanel extends StatelessWidget {
                       style: TextStyle(
                         fontSize: 11,
                         fontFamily: 'monospace',
-                        color: secondaryColor,
+                        color: widget.secondaryColor,
                       ),
                     ),
                     if (job.isActive) ...<Widget>[
@@ -207,21 +224,33 @@ class JobsPanel extends StatelessWidget {
                             ? job.progressCurrent / job.progressTotal
                             : null,
                         minHeight: 3,
-                        color: inkColor,
-                        backgroundColor: surfaceColor,
+                        color: widget.inkColor,
+                        backgroundColor: widget.surfaceColor,
                       ),
                     ],
                     if (job.errorMessage != null) ...<Widget>[
                       const SizedBox(height: 4),
                       SelectableText(
                         job.errorMessage!,
-                        style: TextStyle(fontSize: 11, color: inkColor),
+                        style: TextStyle(fontSize: 11, color: widget.inkColor),
                       ),
                     ],
                   ],
                 ),
               ),
             ],
+            if (jobs.length > 6)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: TextButton(
+                  onPressed: () => setState(() => _showAll = !_showAll),
+                  child: Text(
+                    _showAll
+                        ? 'Show Recent (6)'
+                        : 'Show All Jobs (${jobs.length})',
+                  ),
+                ),
+              ),
           ],
         ],
       ),

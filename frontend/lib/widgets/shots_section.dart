@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import 'confirm_dialog.dart';
 
 class ShotsSection extends StatefulWidget {
   const ShotsSection({
@@ -243,6 +244,213 @@ class _ShotsSectionState extends State<ShotsSection> {
     durCtrl.dispose();
   }
 
+  Future<void> _moveShot(int index, int delta) async {
+    final targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= _shots.length) {
+      return;
+    }
+    final reordered = List<Shot>.from(_shots);
+    final moved = reordered.removeAt(index);
+    reordered.insert(targetIndex, moved);
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final updated = await widget.api.reorderShots(
+        projectId: widget.projectId,
+        sceneNumber: widget.sceneNumber,
+        shotIds: reordered.map((s) => s.id).toList(),
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _shots = updated;
+        _loading = false;
+      });
+      widget.onChanged();
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _error = e.toString();
+          _loading = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _editShotDialog(Shot shot) async {
+    final descCtrl = TextEditingController(text: shot.description);
+    final dialogueCtrl = TextEditingController(text: shot.dialogueText ?? '');
+    final durCtrl =
+        TextEditingController(text: shot.durationSeconds.toStringAsFixed(1));
+    String movement = kCameraMovements.contains(shot.cameraMovement)
+        ? shot.cameraMovement
+        : 'zoom_in';
+    String transition =
+        kShotTransitions.contains(shot.transition) ? shot.transition : 'cut';
+    final selectedVfx = Set<String>.from(shot.effects.keys);
+
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: widget.surfaceColor,
+          title: Text('Edit Shot ${shot.shotNumber}'),
+          content: SizedBox(
+            width: 460,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  TextField(
+                    controller: descCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Shot description',
+                    ),
+                    maxLines: 2,
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: dialogueCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'Dialogue (optional)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: durCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'Duration (seconds)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: movement,
+                    isExpanded: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Camera movement',
+                    ),
+                    items: kCameraMovements
+                        .map(
+                          (m) => DropdownMenuItem<String>(
+                            value: m,
+                            child: Text(m),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setDialog(() => movement = v);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  DropdownButtonFormField<String>(
+                    initialValue: transition,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: 'Transition'),
+                    items: kShotTransitions
+                        .map(
+                          (t) => DropdownMenuItem<String>(
+                            value: t,
+                            child: Text(t),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) {
+                        setDialog(() => transition = v);
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    'ANIME / MANHWA VFX',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 0.9,
+                      color: widget.secondaryColor,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      for (final fx in kVfxKeys)
+                        FilterChip(
+                          label: Text(fx, style: const TextStyle(fontSize: 10)),
+                          selected: selectedVfx.contains(fx),
+                          onSelected: (on) {
+                            setDialog(() {
+                              if (on) {
+                                selectedVfx.add(fx);
+                              } else {
+                                selectedVfx.remove(fx);
+                              }
+                            });
+                          },
+                          selectedColor: widget.inkColor,
+                          labelStyle: TextStyle(
+                            color: selectedVfx.contains(fx)
+                                ? widget.surfaceColor
+                                : widget.inkColor,
+                          ),
+                          backgroundColor: widget.subtleColor,
+                          side: BorderSide(color: widget.borderColor),
+                          visualDensity: VisualDensity.compact,
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save Shot'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (saved == true && mounted) {
+      await _runShotAction(
+        shot.id,
+        () => widget.api.updateShot(
+          projectId: widget.projectId,
+          shotId: shot.id,
+          updates: <String, dynamic>{
+            'description': descCtrl.text.trim(),
+            'dialogue_text': dialogueCtrl.text.trim().isEmpty
+                ? null
+                : dialogueCtrl.text.trim(),
+            'duration_seconds':
+                double.tryParse(durCtrl.text.trim()) ?? shot.durationSeconds,
+            'camera_movement': movement,
+            'transition': transition,
+            'effects': <String, bool>{for (final fx in selectedVfx) fx: true},
+          },
+        ),
+      );
+    }
+
+    descCtrl.dispose();
+    dialogueCtrl.dispose();
+    durCtrl.dispose();
+  }
+
   Future<void> _runShotAction(int shotId, Future<void> Function() action) async {
     setState(() {
       _busyIds.add(shotId);
@@ -333,8 +541,10 @@ class _ShotsSectionState extends State<ShotsSection> {
                 'No shots yet. Rendering uses the scene keyframe directly until shots are added.',
                 style: TextStyle(fontSize: 11, color: widget.mutedColor),
               ),
-            for (final shot in _shots) ...<Widget>[
-              Container(
+            for (var shotIdx = 0; shotIdx < _shots.length; shotIdx++) ...<Widget>[
+              Builder(builder: (_) {
+                final shot = _shots[shotIdx];
+                return Container(
                 margin: const EdgeInsets.only(top: 6),
                 padding: const EdgeInsets.all(8),
                 decoration: BoxDecoration(
@@ -516,6 +726,33 @@ class _ShotsSectionState extends State<ShotsSection> {
                             label: const Text('Preview'),
                           ),
                         IconButton(
+                          tooltip: 'Move shot up',
+                          onPressed: (shotIdx == 0 || _loading)
+                              ? null
+                              : () => _moveShot(shotIdx, -1),
+                          icon: const Icon(Icons.arrow_upward, size: 15),
+                          color: widget.secondaryColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        IconButton(
+                          tooltip: 'Move shot down',
+                          onPressed: (shotIdx == _shots.length - 1 || _loading)
+                              ? null
+                              : () => _moveShot(shotIdx, 1),
+                          icon: const Icon(Icons.arrow_downward, size: 15),
+                          color: widget.secondaryColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        IconButton(
+                          tooltip: 'Edit shot & VFX',
+                          onPressed: _busyIds.contains(shot.id)
+                              ? null
+                              : () => _editShotDialog(shot),
+                          icon: const Icon(Icons.edit_outlined, size: 16),
+                          color: widget.inkColor,
+                          visualDensity: VisualDensity.compact,
+                        ),
+                        IconButton(
                           tooltip: 'Approve shot',
                           onPressed: _busyIds.contains(shot.id)
                               ? null
@@ -551,13 +788,24 @@ class _ShotsSectionState extends State<ShotsSection> {
                           tooltip: 'Delete shot',
                           onPressed: _busyIds.contains(shot.id)
                               ? null
-                              : () => _runShotAction(
+                              : () async {
+                                  final ok = await showConfirmDialog(
+                                    context,
+                                    title: 'Delete Shot',
+                                    message:
+                                        'Remove Shot ${shot.shotNumber} and its local media files?',
+                                  );
+                                  if (!ok || !mounted) {
+                                    return;
+                                  }
+                                  await _runShotAction(
                                     shot.id,
                                     () => widget.api.deleteShot(
                                       projectId: widget.projectId,
                                       shotId: shot.id,
                                     ),
-                                  ),
+                                  );
+                                },
                           icon: const Icon(Icons.delete_outline, size: 16),
                           color: widget.secondaryColor,
                           visualDensity: VisualDensity.compact,
@@ -566,7 +814,8 @@ class _ShotsSectionState extends State<ShotsSection> {
                     ),
                   ],
                 ),
-              ),
+              );
+              }),
             ],
           ],
         ],

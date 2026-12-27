@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import 'confirm_dialog.dart';
 
 class AudioStudioPanel extends StatefulWidget {
   const AudioStudioPanel({
@@ -120,6 +121,23 @@ class _AudioStudioPanelState extends State<AudioStudioPanel> {
         setState(() => _error = e.toString());
       }
     }
+  }
+
+  bool get _hasUnsavedMusicChanges {
+    final p = widget.project;
+    final start = double.tryParse(_startCtrl.text.trim()) ?? 0.0;
+    final endRaw = _endCtrl.text.trim();
+    final end = endRaw.isEmpty ? null : double.tryParse(endRaw);
+    final fi = double.tryParse(_fadeInCtrl.text.trim()) ?? 0.5;
+    final fo = double.tryParse(_fadeOutCtrl.text.trim()) ?? 1.5;
+    return (_volume - p.musicVolume).abs() > 0.005 ||
+        (_duckAmount - p.musicDuckAmount).abs() > 0.005 ||
+        _loop != p.musicLoop ||
+        _duckingEnabled != p.musicDuckingEnabled ||
+        (start - p.musicStartSec).abs() > 0.01 ||
+        end != p.musicEndSec ||
+        (fi - p.musicFadeInSec).abs() > 0.01 ||
+        (fo - p.musicFadeOutSec).abs() > 0.01;
   }
 
   Future<void> _saveMusicSettings() async {
@@ -511,6 +529,26 @@ class _AudioStudioPanelState extends State<AudioStudioPanel> {
                     color: widget.mutedColor,
                   ),
                 ),
+                if (_hasUnsavedMusicChanges)
+                  Container(
+                    margin: const EdgeInsets.only(left: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: widget.inkColor),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(
+                      'Unsaved',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: widget.inkColor,
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -741,6 +779,15 @@ class _AudioStudioPanelState extends State<AudioStudioPanel> {
                       IconButton(
                         tooltip: 'Delete SFX',
                         onPressed: () async {
+                          final ok = await showConfirmDialog(
+                            context,
+                            title: 'Delete SFX Event',
+                            message:
+                                'Remove "${ev.label ?? ev.originalFilename ?? ev.filename}" from Scene ${ev.sceneNumber}?',
+                          );
+                          if (!ok || !mounted) {
+                            return;
+                          }
                           await widget.api.deleteSfxEvent(
                             projectId: widget.project.id,
                             sfxId: ev.id,
@@ -821,6 +868,15 @@ class _AudioStudioPanelState extends State<AudioStudioPanel> {
                     IconButton(
                       tooltip: 'Delete license record',
                       onPressed: () async {
+                        final ok = await showConfirmDialog(
+                          context,
+                          title: 'Delete License Record',
+                          message:
+                              'Remove license record for "${lic.originalFilename ?? lic.filePath ?? '(asset)'}"?',
+                        );
+                        if (!ok || !mounted) {
+                          return;
+                        }
                         await widget.api.deleteAudioLicense(
                           projectId: widget.project.id,
                           licenseId: lic.id,

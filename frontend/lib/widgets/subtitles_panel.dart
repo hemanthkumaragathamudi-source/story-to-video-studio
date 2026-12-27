@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import 'confirm_dialog.dart';
 
 class SubtitlesPanel extends StatefulWidget {
   const SubtitlesPanel({
@@ -35,9 +36,12 @@ class SubtitlesPanel extends StatefulWidget {
 class _SubtitlesPanelState extends State<SubtitlesPanel> {
   bool _expanded = false;
   bool _busy = false;
+  bool _showAllCues = false;
   String? _status;
   String? _error;
   List<SubtitleCue> _cues = <SubtitleCue>[];
+  Map<String, String> _speakerColors = <String, String>{};
+  bool _styleDirty = false;
 
   late TextEditingController _fontCtrl;
   late TextEditingController _sizeCtrl;
@@ -71,6 +75,18 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
     if (!const <String>['bottom', 'middle', 'top'].contains(_position)) {
       _position = 'bottom';
     }
+    _speakerColors = <String, String>{};
+    final rawColors = s['speaker_colors'];
+    if (rawColors is Map) {
+      rawColors.forEach((k, v) {
+        final name = k.toString().trim();
+        final color = v.toString().trim();
+        if (name.isNotEmpty && color.isNotEmpty) {
+          _speakerColors[name] = color;
+        }
+      });
+    }
+    _styleDirty = false;
   }
 
   @override
@@ -173,12 +189,16 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
             'box_enabled': _boxEnabled,
             'include_speaker_prefix': _speakerPrefix,
             'position': _position,
+            'speaker_colors': _speakerColors,
           },
         },
       );
       widget.onProjectUpdated(updated);
       if (mounted) {
-        setState(() => _status = 'Subtitle styling saved.');
+        setState(() {
+          _styleDirty = false;
+          _status = 'Subtitle styling saved.';
+        });
       }
     } catch (e) {
       if (mounted) {
@@ -347,6 +367,26 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
                     color: widget.secondaryColor,
                   ),
                 ),
+                if (_styleDirty)
+                  Container(
+                    margin: const EdgeInsets.only(left: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: widget.inkColor),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(
+                      'Unsaved',
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        color: widget.inkColor,
+                      ),
+                    ),
+                  ),
                 const Spacer(),
                 OutlinedButton.icon(
                   onPressed: _busy ? null : _autoGenerate,
@@ -367,6 +407,7 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
                   width: 120,
                   child: TextField(
                     controller: _fontCtrl,
+                    onChanged: (_) => setState(() => _styleDirty = true),
                     decoration: const InputDecoration(
                       labelText: 'Font',
                       isDense: true,
@@ -515,8 +556,92 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
                 ),
               )
             else ...<Widget>[
-              const SizedBox(height: 8),
-              for (final cue in _cues.take(40))
+              const SizedBox(height: 10),
+              Builder(builder: (_) {
+                final speakers = <String>{
+                  ..._cues
+                      .map((c) => c.speaker?.trim() ?? '')
+                      .where((s) => s.isNotEmpty),
+                  ..._speakerColors.keys,
+                }.toList()
+                  ..sort();
+                if (speakers.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'PER-SPEAKER ASS COLORS',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.9,
+                        color: widget.secondaryColor,
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: <Widget>[
+                        for (final spk in speakers)
+                          SizedBox(
+                            width: 150,
+                            child: TextFormField(
+                              key: ValueKey<String>(
+                                'spk-color-${widget.project.id}-$spk-${_speakerColors[spk] ?? ''}',
+                              ),
+                              initialValue: _speakerColors[spk] ?? '#FFFFFF',
+                              decoration: InputDecoration(
+                                labelText: spk,
+                                hintText: '#RRGGBB',
+                                isDense: true,
+                              ),
+                              onChanged: (v) {
+                                _speakerColors[spk] = v.trim();
+                                if (!_styleDirty) {
+                                  setState(() => _styleDirty = true);
+                                }
+                              },
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                );
+              }),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Text(
+                    _showAllCues || _cues.length <= 40
+                        ? 'Showing ${_cues.length} of ${_cues.length} cue(s)'
+                        : 'Showing 40 of ${_cues.length} cues',
+                    style: TextStyle(
+                      fontSize: 10,
+                      fontFamily: 'monospace',
+                      color: widget.mutedColor,
+                    ),
+                  ),
+                  if (_cues.length > 40)
+                    TextButton(
+                      onPressed: () =>
+                          setState(() => _showAllCues = !_showAllCues),
+                      child: Text(
+                        _showAllCues
+                            ? 'Show First 40'
+                            : 'Show All (${_cues.length})',
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              for (final cue
+                  in (_showAllCues ? _cues : _cues.take(40)))
                 Container(
                   margin: const EdgeInsets.only(top: 5),
                   padding: const EdgeInsets.symmetric(
@@ -553,6 +678,15 @@ class _SubtitlesPanelState extends State<SubtitlesPanel> {
                       IconButton(
                         tooltip: 'Delete cue',
                         onPressed: () async {
+                          final ok = await showConfirmDialog(
+                            context,
+                            title: 'Delete Subtitle Cue',
+                            message:
+                                'Remove cue "${cue.text}" from Scene ${cue.sceneNumber}?',
+                          );
+                          if (!ok || !mounted) {
+                            return;
+                          }
                           await widget.api.deleteSubtitleCue(
                             projectId: widget.project.id,
                             cueId: cue.id,

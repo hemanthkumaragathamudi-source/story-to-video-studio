@@ -4,6 +4,7 @@ import 'package:flutter_svg/flutter_svg.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import 'confirm_dialog.dart';
 
 class AssetsPanel extends StatefulWidget {
   const AssetsPanel({
@@ -190,6 +191,14 @@ class _AssetsPanelState extends State<AssetsPanel> {
   }
 
   Future<void> _deleteAsset(ImageAsset asset) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete Image Asset',
+      message: 'Remove "${asset.label ?? asset.originalFilename}" from the asset library?',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
     try {
       await widget.api.deleteAsset(
         projectId: widget.projectId,

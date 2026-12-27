@@ -72,8 +72,10 @@ class _ProductionModeBarState extends State<ProductionModeBar> {
         _usage = results[1] as UsageSummary;
         _error = null;
       });
-    } catch (_) {
-      // Keep UI quiet when backend metrics endpoint is temporarily unreachable.
+    } catch (e) {
+      if (mounted) {
+        setState(() => _error = 'Cost/usage metrics unavailable: $e');
+      }
     }
   }
 

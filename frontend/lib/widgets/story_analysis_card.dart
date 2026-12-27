@@ -60,8 +60,10 @@ class _StoryAnalysisCardState extends State<StoryAnalysisCard> {
       if (mounted) {
         setState(() => _record = latest);
       }
-    } catch (_) {
-      // Non-fatal.
+    } catch (e) {
+      if (mounted) {
+        setState(() => _status = 'Unable to load saved story analysis: $e');
+      }
     }
   }
 
