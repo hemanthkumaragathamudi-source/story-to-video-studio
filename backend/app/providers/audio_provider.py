@@ -1,6 +1,8 @@
 import asyncio
 import json
+import logging
 import math
+import os
 import re
 import shutil
 import struct
@@ -13,9 +15,18 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
-DIALOGUE_LINE_RE = re.compile(r"^\s*([A-Za-z][A-Za-z0-9 _'-]{0,28}):\s+(.+?)\s*$")
+from app.services.video_assembler import probe_media_duration
+
+logger = logging.getLogger(__name__)
+
+# Support Unicode character names while avoiding digits/URLs (requires whitespace after ':').
+DIALOGUE_LINE_RE = re.compile(
+    r"^\s*([^\W\d_][\w '\-]{0,28}):\s+(.+?)\s*$",
+    re.UNICODE,
+)
 INLINE_DIALOGUE_SPLIT_RE = re.compile(
-    r"(?<=[.!?])\s+(?=[A-Z][A-Za-z0-9 _'-]{0,24}:\s+)"
+    r"(?<=[.!?])\s+(?=[^\W\d_][\w '\-]{0,24}:\s+)",
+    re.UNICODE,
 )
 
 DEFAULT_ELEVENLABS_VOICE_ID = "21m00Tcm4TlvDq8ikWAM"
@@ -83,8 +94,40 @@ def _redact(message: str, secret: str) -> str:
     return message.replace(secret, "[REDACTED]")
 
 
+_RATE_RE = re.compile(r"^([+-]?\d{1,3})%?$")
+_PITCH_RE = re.compile(r"^([+-]?\d{1,3})(?:hz)?$", re.IGNORECASE)
+
+
+def normalize_voice_rate(raw: str | None) -> str:
+    """Validate and clamp speaking rate to edge-tts range (-50%..+50%)."""
+    text = (raw or "").strip()
+    if not text:
+        return "+0%"
+    match = _RATE_RE.match(text)
+    if not match:
+        return "+0%"
+    val = max(-50, min(50, int(match.group(1))))
+    return f"{val:+d}%"
+
+
+def normalize_voice_pitch(raw: str | None) -> str:
+    """Validate and clamp pitch shift to edge-tts range (-30Hz..+30Hz)."""
+    text = (raw or "").strip()
+    if not text:
+        return "+0Hz"
+    match = _PITCH_RE.match(text)
+    if not match:
+        return "+0Hz"
+    val = max(-30, min(30, int(match.group(1))))
+    return f"{val:+d}Hz"
+
+
 class AudioProvider(ABC):
     """Abstract base class for scene narration audio providers."""
+
+    provider_id: str = "base"
+    is_paid: bool = False
+    is_local: bool = False
 
     @abstractmethod
     def generate_narration(
@@ -92,6 +135,8 @@ class AudioProvider(ABC):
         text: str,
         output_path: str,
         voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
     ) -> dict[str, Any]:
         """Generate narration audio for text and save it to output_path."""
         raise NotImplementedError
@@ -100,11 +145,17 @@ class AudioProvider(ABC):
 class MockAudioProvider(AudioProvider):
     """Zero-cost local provider generating a tiny valid WAV placeholder file."""
 
+    provider_id = "mock"
+    is_paid = False
+    is_local = True
+
     def generate_narration(
         self,
         text: str,
         output_path: str,
         voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
     ) -> dict[str, Any]:
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -154,6 +205,10 @@ class MockAudioProvider(AudioProvider):
 class ElevenLabsAudioProvider(AudioProvider):
     """BYOK ElevenLabs REST TTS provider (never logs or echoes the API key)."""
 
+    provider_id = "elevenlabs"
+    is_paid = True
+    is_local = False
+
     def __init__(self, api_key: str) -> None:
         cleaned = (api_key or "").strip()
         if not cleaned:
@@ -171,6 +226,8 @@ class ElevenLabsAudioProvider(AudioProvider):
         text: str,
         output_path: str,
         voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
     ) -> dict[str, Any]:
         clean_text = (text or "").strip()
         if not clean_text:
@@ -222,6 +279,7 @@ class ElevenLabsAudioProvider(AudioProvider):
 
         target.write_bytes(audio_bytes)
         size_bytes = target.stat().st_size
+        duration_seconds = probe_media_duration(target)
 
         return {
             "status": "generated",
@@ -229,6 +287,7 @@ class ElevenLabsAudioProvider(AudioProvider):
             "output_path": str(target),
             "voice_preset": (voice_preset or "").strip() or "default",
             "voice_id": voice_id,
+            "duration_seconds": duration_seconds,
             "size_bytes": size_bytes,
             "message": "Generated narration audio via ElevenLabs TTS.",
         }
@@ -236,6 +295,10 @@ class ElevenLabsAudioProvider(AudioProvider):
 
 class EdgeTTSAudioProvider(AudioProvider):
     """Free neural TTS provider backed by edge-tts (no API key required)."""
+
+    provider_id = "edge_tts"
+    is_paid = False
+    is_local = False
 
     def _resolve_voice(self, voice_preset: str | None) -> str:
         candidate = (voice_preset or "").strip()
@@ -248,6 +311,8 @@ class EdgeTTSAudioProvider(AudioProvider):
         text: str,
         output_path: str,
         voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
     ) -> dict[str, Any]:
         clean_text = (text or "").strip()
         if not clean_text:
@@ -261,9 +326,16 @@ class EdgeTTSAudioProvider(AudioProvider):
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         voice = self._resolve_voice(voice_preset)
+        clean_rate = normalize_voice_rate(rate)
+        clean_pitch = normalize_voice_pitch(pitch)
 
         try:
-            communicator = edge_tts.Communicate(clean_text, voice)
+            communicator = edge_tts.Communicate(
+                clean_text,
+                voice,
+                rate=clean_rate,
+                pitch=clean_pitch,
+            )
             await asyncio.wait_for(communicator.save(str(target)), timeout=45.0)
         except Exception as exc:
             if target.exists() and target.stat().st_size == 0:
@@ -276,13 +348,17 @@ class EdgeTTSAudioProvider(AudioProvider):
             raise RuntimeError("edge-tts returned empty audio output.")
 
         size_bytes = target.stat().st_size
+        duration_seconds = probe_media_duration(target)
         return {
             "status": "generated",
             "provider": "edge_tts",
             "output_path": str(target),
             "voice_preset": voice,
+            "voice_rate": clean_rate,
+            "voice_pitch": clean_pitch,
+            "duration_seconds": duration_seconds,
             "size_bytes": size_bytes,
-            "message": f"Generated neural narration audio via edge-tts ({voice}).",
+            "message": f"Generated neural narration audio via edge-tts ({voice}, {clean_rate}, {clean_pitch}).",
         }
 
     def generate_narration(
@@ -290,14 +366,197 @@ class EdgeTTSAudioProvider(AudioProvider):
         text: str,
         output_path: str,
         voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
     ) -> dict[str, Any]:
         return asyncio.run(
             self.generate_narration_async(
                 text=text,
                 output_path=output_path,
                 voice_preset=voice_preset,
+                rate=rate,
+                pitch=pitch,
             )
         )
+
+
+class PiperTTSAudioProvider(AudioProvider):
+    """Optional offline local neural TTS via piper-tts (lazy-imported)."""
+
+    provider_id = "piper"
+    is_paid = False
+    is_local = True
+
+    def __init__(self, model_path: str | None = None) -> None:
+        self.model_path = (model_path or os.environ.get("PIPER_MODEL_PATH") or "").strip()
+
+    @staticmethod
+    def is_installed() -> bool:
+        try:
+            import importlib.util
+
+            return importlib.util.find_spec("piper") is not None
+        except Exception:
+            return False
+
+    def generate_narration(
+        self,
+        text: str,
+        output_path: str,
+        voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> dict[str, Any]:
+        try:
+            from piper import PiperVoice  # type: ignore[import-not-found]
+        except ImportError as exc:
+            raise RuntimeError(
+                "Optional package 'piper-tts' is not installed. "
+                "Install it manually or use 'edge_tts' / 'mock'."
+            ) from exc
+        if not self.model_path or not Path(self.model_path).is_file():
+            raise RuntimeError(
+                "Piper ONNX model file not found. Set PIPER_MODEL_PATH to a downloaded .onnx voice model."
+            )
+        target = Path(output_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        voice = PiperVoice.load(self.model_path)
+        with wave.open(str(target), "wb") as wav_file:
+            voice.synthesize(text, wav_file)
+        dur = probe_media_duration(target)
+        return {
+            "status": "generated",
+            "provider": "piper",
+            "output_path": str(target),
+            "voice_preset": voice_preset or Path(self.model_path).stem,
+            "duration_seconds": dur,
+            "size_bytes": target.stat().st_size,
+            "message": "Generated offline neural narration via Piper TTS.",
+        }
+
+
+class KokoroONNXAudioProvider(AudioProvider):
+    """Optional offline local neural TTS via kokoro-onnx (lazy-imported)."""
+
+    provider_id = "kokoro_onnx"
+    is_paid = False
+    is_local = True
+
+    def __init__(self, model_path: str | None = None, voices_path: str | None = None) -> None:
+        self.model_path = (model_path or os.environ.get("KOKORO_MODEL_PATH") or "").strip()
+        self.voices_path = (voices_path or os.environ.get("KOKORO_VOICES_PATH") or "").strip()
+
+    @staticmethod
+    def is_installed() -> bool:
+        try:
+            import importlib.util
+
+            return importlib.util.find_spec("kokoro_onnx") is not None
+        except Exception:
+            return False
+
+    def generate_narration(
+        self,
+        text: str,
+        output_path: str,
+        voice_preset: str | None = None,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> dict[str, Any]:
+        try:
+            import kokoro_onnx  # type: ignore[import-not-found]  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Optional package 'kokoro-onnx' is not installed. "
+                "Install it manually or use 'edge_tts' / 'mock'."
+            ) from exc
+        if not self.model_path or not Path(self.model_path).is_file():
+            raise RuntimeError(
+                "Kokoro ONNX model file not found. Set KOKORO_MODEL_PATH and KOKORO_VOICES_PATH."
+            )
+        raise RuntimeError(
+            "Kokoro ONNX synthesis requires downloaded model & voices files configured via environment variables."
+        )
+
+
+AUDIO_PROVIDER_REGISTRY: dict[str, type[AudioProvider]] = {
+    "edge_tts": EdgeTTSAudioProvider,
+    "mock": MockAudioProvider,
+    "elevenlabs": ElevenLabsAudioProvider,
+    "piper": PiperTTSAudioProvider,
+    "kokoro_onnx": KokoroONNXAudioProvider,
+}
+
+
+def get_audio_provider(provider_id: str, api_key: str | None = None) -> AudioProvider:
+    key = (provider_id or "edge_tts").strip().lower()
+    cls = AUDIO_PROVIDER_REGISTRY.get(key)
+    if cls is None:
+        raise ValueError(
+            f"Unknown audio provider '{provider_id}'. Allowed: {', '.join(sorted(AUDIO_PROVIDER_REGISTRY))}."
+        )
+    if key == "elevenlabs":
+        return ElevenLabsAudioProvider(api_key=api_key or "")
+    return cls()
+
+
+def _is_module_installed(module_name: str) -> bool:
+    import importlib.util
+
+    try:
+        return importlib.util.find_spec(module_name) is not None
+    except Exception:
+        return False
+
+
+def list_audio_providers() -> list[dict[str, Any]]:
+    return [
+        {
+            "provider_id": "edge_tts",
+            "label": "Edge TTS (Free Online Neural)",
+            "installed": _is_module_installed("edge_tts"),
+            "is_paid": False,
+            "is_local": False,
+            "is_default": True,
+            "supports_rate_pitch": True,
+        },
+        {
+            "provider_id": "mock",
+            "label": "Mock WAV Placeholder (Offline)",
+            "installed": True,
+            "is_paid": False,
+            "is_local": True,
+            "is_default": False,
+            "supports_rate_pitch": False,
+        },
+        {
+            "provider_id": "elevenlabs",
+            "label": "ElevenLabs (BYOK Paid API)",
+            "installed": True,
+            "is_paid": True,
+            "is_local": False,
+            "is_default": False,
+            "supports_rate_pitch": False,
+        },
+        {
+            "provider_id": "piper",
+            "label": "Piper TTS (Optional Local ONNX)",
+            "installed": PiperTTSAudioProvider.is_installed(),
+            "is_paid": False,
+            "is_local": True,
+            "is_default": False,
+            "supports_rate_pitch": False,
+        },
+        {
+            "provider_id": "kokoro_onnx",
+            "label": "Kokoro ONNX (Optional Local ONNX)",
+            "installed": KokoroONNXAudioProvider.is_installed(),
+            "is_paid": False,
+            "is_local": True,
+            "is_default": False,
+            "supports_rate_pitch": False,
+        },
+    ]
 
 
 def parse_dialogue_lines(text: str) -> list[dict[str, str | None]]:
@@ -324,39 +583,81 @@ def parse_dialogue_lines(text: str) -> list[dict[str, str | None]]:
     return segments
 
 
+def resolve_voice_profile_for_speaker(
+    speaker: str | None,
+    characters: list[dict[str, Any]],
+    default_voice: str = DEFAULT_EDGE_TTS_VOICE,
+    allowed_character_ids: list[int] | None = None,
+) -> dict[str, str]:
+    """Resolve full character voice profile (preset, rate, pitch, language, provider)."""
+    def _from_char(char: dict[str, Any] | None) -> dict[str, str]:
+        if char is None:
+            return {
+                "voice_preset": default_voice,
+                "rate": "+0%",
+                "pitch": "+0Hz",
+                "language": "en-US",
+                "provider": "edge_tts",
+            }
+        preset = str(char.get("voice_preset") or "").strip() or default_voice
+        return {
+            "voice_preset": preset,
+            "rate": normalize_voice_rate(char.get("voice_rate")),
+            "pitch": normalize_voice_pitch(char.get("voice_pitch")),
+            "language": str(char.get("voice_language") or "en-US").strip() or "en-US",
+            "provider": str(char.get("voice_provider") or "edge_tts").strip().lower() or "edge_tts",
+        }
+
+    if speaker and speaker.strip():
+        target = speaker.strip().lower()
+        for char in characters:
+            if str(char.get("name") or "").strip().lower() == target:
+                return _from_char(char)
+        return _from_char(None)
+
+    # Narrator fallback: honor scene.character_ids when supplied.
+    pool = characters
+    if allowed_character_ids:
+        id_set = {int(cid) for cid in allowed_character_ids}
+        scoped = [c for c in characters if c.get("id") in id_set]
+        if scoped:
+            pool = scoped
+    for char in pool:
+        if str(char.get("voice_preset") or "").strip():
+            return _from_char(char)
+    return _from_char(None)
+
+
 def resolve_voice_for_speaker(
     speaker: str | None,
     characters: list[dict[str, Any]],
     default_voice: str = DEFAULT_EDGE_TTS_VOICE,
 ) -> str:
     """Resolve a character's voice_preset case-insensitively, with clean fallbacks."""
-    if speaker and speaker.strip():
-        target = speaker.strip().lower()
-        for char in characters:
-            char_name = str(char.get("name") or "").strip().lower()
-            preset = str(char.get("voice_preset") or "").strip()
-            if char_name == target and preset:
-                return preset
-        return default_voice
-
-    for char in characters:
-        preset = str(char.get("voice_preset") or "").strip()
-        if preset:
-            return preset
-    return default_voice
+    return resolve_voice_profile_for_speaker(
+        speaker=speaker,
+        characters=characters,
+        default_voice=default_voice,
+    )["voice_preset"]
 
 
 def _escape_concat_path(path: Path) -> str:
     return path.resolve().as_posix().replace("'", "'\\''")
 
 
-def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
+def concat_audio_segments(
+    segment_paths: list[str],
+    output_path: str,
+    pause_seconds: float = 0.25,
+) -> bool:
     """Normalize and concatenate .mp3/.wav line segments into a 48kHz stereo MP3.
 
-    Never uses shell=True and cleans up all temporary files afterward.
+    Optionally inserts a short silent MP3 pause between speaker lines (never
+    before the first or after the last). Never uses shell=True and writes atomically.
     """
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
+        logger.warning("Cannot concatenate audio segments: ffmpeg is not on PATH.")
         return False
 
     valid_inputs = [
@@ -365,12 +666,15 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
         if p and Path(p).is_file() and Path(p).stat().st_size > 0
     ]
     if not valid_inputs:
+        logger.warning("Cannot concatenate audio segments: no non-empty input segments.")
         return False
 
     target = Path(output_path)
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=".audio_concat_", dir=str(target.parent)))
+    tmp_target = tmp_dir / "concat_output.mp3"
     normalized_segments: list[Path] = []
+    clamped_pause = max(0.0, min(5.0, float(pause_seconds)))
 
     try:
         for index, source in enumerate(valid_inputs, start=1):
@@ -399,16 +703,69 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
                     check=False,
                     timeout=60,
                 )
-            except (subprocess.TimeoutExpired, OSError):
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning("Audio normalization failed for %s: %s", source.name, exc)
                 return False
 
             if res.returncode != 0 or not norm_file.is_file() or norm_file.stat().st_size == 0:
+                logger.warning("Audio normalization exited %s for %s", res.returncode, source.name)
                 return False
             normalized_segments.append(norm_file)
 
+        pause_file: Path | None = None
+        if clamped_pause > 0.0 and len(normalized_segments) > 1:
+            candidate_pause = tmp_dir / "pause.mp3"
+            pause_cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t",
+                f"{clamped_pause:.3f}",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "128k",
+                str(candidate_pause),
+            ]
+            try:
+                pause_res = subprocess.run(
+                    pause_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if (
+                    pause_res.returncode == 0
+                    and candidate_pause.is_file()
+                    and candidate_pause.stat().st_size > 0
+                ):
+                    pause_file = candidate_pause
+                else:
+                    logger.warning(
+                        "Failed generating %.2fs inter-line pause (exit %s); continuing without pause.",
+                        clamped_pause,
+                        pause_res.returncode,
+                    )
+            except (subprocess.TimeoutExpired, OSError) as exc:
+                logger.warning("Failed generating inter-line pause: %s", exc)
+
+        concat_entries: list[Path] = []
+        for idx, seg in enumerate(normalized_segments):
+            if idx > 0 and pause_file is not None:
+                concat_entries.append(pause_file)
+            concat_entries.append(seg)
+
         concat_list = tmp_dir / "concat.txt"
         concat_list.write_text(
-            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in normalized_segments),
+            "".join(f"file '{_escape_concat_path(seg)}'\n" for seg in concat_entries),
             encoding="utf-8",
         )
 
@@ -429,7 +786,7 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
             "libmp3lame",
             "-b:a",
             "128k",
-            str(target),
+            str(tmp_target),
         ]
         try:
             final_res = subprocess.run(
@@ -439,14 +796,19 @@ def concat_audio_segments(segment_paths: list[str], output_path: str) -> bool:
                 check=False,
                 timeout=60,
             )
-        except (subprocess.TimeoutExpired, OSError):
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            logger.warning("Audio concat failed: %s", exc)
             return False
 
-        if final_res.returncode == 0 and target.is_file() and target.stat().st_size > 0:
+        if final_res.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 0:
+            try:
+                os.replace(tmp_target, target)
+            except PermissionError as exc:
+                logger.warning("Audio output file locked (%s): %s", target.name, exc)
+                return False
             return True
 
-        if target.exists() and target.stat().st_size == 0:
-            target.unlink()
+        logger.warning("Audio concat exited with code %s", final_res.returncode)
         return False
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -498,8 +860,11 @@ async def list_all_edge_voices() -> list[dict[str, str]]:
             parsed.sort(key=lambda v: (v["locale"], v["label"]))
             _ALL_EDGE_VOICES_CACHE = parsed
             return list(parsed)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning(
+            "Unable to fetch full edge-tts voice list (%s); falling back to curated voices.",
+            exc,
+        )
 
     return [
         {
@@ -513,18 +878,36 @@ async def list_all_edge_voices() -> list[dict[str, str]]:
 async def synthesize_voice_preview(
     voice_preset: str,
     sample_text: str | None = None,
+    *,
+    rate: str = "+0%",
+    pitch: str = "+0Hz",
+    provider_id: str = "edge_tts",
 ) -> bytes:
-    """Synthesize a short MP3 voice preview into memory and clean up temp files."""
+    """Synthesize a short MP3/WAV voice preview into memory and clean up temp files."""
     text = (sample_text or "").strip() or DEFAULT_PREVIEW_SAMPLE_TEXT
-    # Keep preview samples short (~3 seconds).
     text = text[:200]
+    prov = (provider_id or "edge_tts").strip().lower()
 
-    provider = EdgeTTSAudioProvider()
     with tempfile.TemporaryDirectory(prefix="tts_preview_") as tmp_dir:
-        out_file = Path(tmp_dir) / "preview.mp3"
-        await provider.generate_narration_async(
+        if prov == "edge_tts":
+            out_file = Path(tmp_dir) / "preview.mp3"
+            provider = EdgeTTSAudioProvider()
+            await provider.generate_narration_async(
+                text=text,
+                output_path=str(out_file),
+                voice_preset=voice_preset,
+                rate=rate,
+                pitch=pitch,
+            )
+            return out_file.read_bytes()
+        out_file = Path(tmp_dir) / "preview.wav"
+        provider_obj = get_audio_provider(prov)
+        await asyncio.to_thread(
+            provider_obj.generate_narration,
             text=text,
             output_path=str(out_file),
             voice_preset=voice_preset,
+            rate=rate,
+            pitch=pitch,
         )
         return out_file.read_bytes()

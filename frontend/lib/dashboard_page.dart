@@ -10,6 +10,18 @@ import 'api_client.dart';
 import 'models.dart';
 import 'services/api_key_storage.dart';
 import 'settings_page.dart';
+import 'widgets/assets_panel.dart';
+import 'widgets/audio_studio_panel.dart';
+import 'widgets/character_refs_strip.dart';
+import 'widgets/confirm_dialog.dart';
+import 'widgets/document_panel.dart';
+import 'widgets/jobs_panel.dart';
+import 'widgets/production_mode_bar.dart';
+import 'widgets/readiness_card.dart';
+import 'widgets/shots_section.dart';
+import 'widgets/story_analysis_card.dart';
+import 'widgets/subtitles_panel.dart';
+import 'widgets/workflow_strip.dart';
 
 class _Palette {
   static bool _isDark = true;
@@ -62,6 +74,11 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _charHairController = TextEditingController();
   final TextEditingController _charOutfitController = TextEditingController();
   final TextEditingController _charArtStyleController = TextEditingController();
+  final TextEditingController _charVoiceRateController =
+      TextEditingController(text: '+0%');
+  final TextEditingController _charVoicePitchController =
+      TextEditingController(text: '+0Hz');
+  String _charVoiceProvider = 'edge_tts';
 
   Map<ApiKeyProvider, String> _apiKeys = <ApiKeyProvider, String>{
     for (final provider in ApiKeyProvider.values) provider: '',
@@ -94,6 +111,7 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _showAllEnglishVoices = false;
   bool _loadingVoices = false;
   bool _previewingVoice = false;
+  Process? _activePreviewProcess;
   String? _selectedVoiceId;
 
   final Set<String> _generatingKeyframeKeys = <String>{};
@@ -109,11 +127,16 @@ class _DashboardPageState extends State<DashboardPage> {
   final Set<String> _renderingClipKeys = <String>{};
   final Map<String, RenderInfo> _renderOutcomes = <String, RenderInfo>{};
   final Map<String, String> _renderErrors = <String, String>{};
+  final Map<String, int> _clipVersions = <String, int>{};
 
   final Set<String> _exportingProjectIds = <String>{};
   final Map<String, ExportInfo> _exportOutcomes = <String, ExportInfo>{};
   final Map<String, String> _exportErrors = <String, String>{};
   final Map<String, int> _exportVersions = <String, int>{};
+
+  Timer? _jobsPollTimer;
+  List<StudioJob> _projectJobs = <StudioJob>[];
+  ProjectReadiness? _readiness;
 
   bool? _ffmpegAvailable;
 
@@ -141,6 +164,7 @@ class _DashboardPageState extends State<DashboardPage> {
 
   @override
   void dispose() {
+    _jobsPollTimer?.cancel();
     _titleController.dispose();
     _storyFilenameController.dispose();
     _charNameController.dispose();
@@ -151,6 +175,8 @@ class _DashboardPageState extends State<DashboardPage> {
     _charHairController.dispose();
     _charOutfitController.dispose();
     _charArtStyleController.dispose();
+    _charVoiceRateController.dispose();
+    _charVoicePitchController.dispose();
     if (_ownsApiClient) {
       _api.dispose();
     }
@@ -289,6 +315,9 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _previewSelectedVoice(
     String? voiceId, {
+    String rate = '+0%',
+    String pitch = '+0Hz',
+    String provider = 'edge_tts',
     void Function(String?)? onError,
     void Function(bool)? onBusy,
   }) async {
@@ -306,17 +335,27 @@ class _DashboardPageState extends State<DashboardPage> {
     }
 
     try {
-      final bytes = await _api.previewVoice(targetVoice);
+      final bytes = await _api.previewVoice(
+        targetVoice,
+        rate: rate,
+        pitch: pitch,
+        provider: provider,
+      );
       if (!mounted) {
         return;
       }
+      final ext = provider == 'edge_tts' ? 'mp3' : 'wav';
       final tempFile = File(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}s2v_voice_preview.mp3',
+        '${Directory.systemTemp.path}${Platform.pathSeparator}s2v_voice_preview.$ext',
       );
       await tempFile.writeAsBytes(bytes, flush: true);
 
       if (Platform.isWindows) {
-        await Process.start(
+        try {
+          _activePreviewProcess?.kill();
+        } catch (_) {}
+        // Wait for natural media duration (up to 30s) instead of cutting off at 6s.
+        _activePreviewProcess = await Process.start(
           'powershell',
           <String>[
             '-NoProfile',
@@ -327,7 +366,12 @@ class _DashboardPageState extends State<DashboardPage> {
                 r'$p = New-Object System.Windows.Media.MediaPlayer; '
                 r'$p.Open([uri]::new($env:S2V_PREVIEW_PATH)); '
                 r'$p.Play(); '
-                'Start-Sleep -Seconds 6; '
+                r'$elapsed = 0; '
+                r'while ($elapsed -lt 30) { '
+                r'Start-Sleep -Milliseconds 250; '
+                r'$elapsed += 0.25; '
+                r'if ($p.NaturalDuration.HasTimeSpan -and $p.Position -ge $p.NaturalDuration.TimeSpan) { break } '
+                r'} '
                 r'$p.Close()',
           ],
           environment: <String, String>{
@@ -434,12 +478,16 @@ class _DashboardPageState extends State<DashboardPage> {
 
       setState(() {
         project.scenes.removeWhere((s) => s.sceneNumber == scene.sceneNumber);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _deletingSceneKeys.remove(key);
         _keyframeErrors.remove(key);
         _audioErrors.remove(key);
         _audioOutcomes.remove(key);
         _renderErrors.remove(key);
         _renderOutcomes.remove(key);
+        _clipVersions.remove(key);
       });
     } on ApiException catch (e) {
       if (!mounted) {
@@ -488,7 +536,11 @@ class _DashboardPageState extends State<DashboardPage> {
     }
   }
 
-  Future<void> _renderSceneClip(StudioProject project, Scene scene) async {
+  Future<void> _renderSceneClip(
+    StudioProject project,
+    Scene scene, {
+    bool confirmPaid = false,
+  }) async {
     final key = _sceneKey(project.id, scene.sceneNumber);
     if (_renderingClipKeys.contains(key)) {
       return;
@@ -505,6 +557,7 @@ class _DashboardPageState extends State<DashboardPage> {
         projectId: project.id,
         sceneNumber: scene.sceneNumber,
         runwayKey: _apiKeys[ApiKeyProvider.runway],
+        confirmPaid: confirmPaid,
       );
       if (!mounted) {
         return;
@@ -517,6 +570,10 @@ class _DashboardPageState extends State<DashboardPage> {
         if (idx >= 0) {
           project.scenes[idx] = result.scene;
         }
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+        _clipVersions[key] = DateTime.now().millisecondsSinceEpoch;
       }
 
       setState(() {
@@ -529,6 +586,56 @@ class _DashboardPageState extends State<DashboardPage> {
       });
     } on ApiException catch (e) {
       if (!mounted) {
+        return;
+      }
+      if (e.isApprovalRequired && !confirmPaid) {
+        setState(() => _renderingClipKeys.remove(key));
+        final estUsd = (e.estimate?['estimated_usd'] as num?)?.toDouble() ?? 0.0;
+        final provider = (e.estimate?['provider'] ?? 'runway').toString();
+        final dur = (e.estimate?['duration_seconds'] ?? scene.durationSeconds).toString();
+        final approved = await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            backgroundColor: _Palette.surface,
+            title: const Text('Confirm Paid Video Render'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                Text(
+                  'Scene ${scene.sceneNumber} (${dur}s) will call paid provider "$provider".',
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Estimated cost: \$${estUsd.toStringAsFixed(2)} USD',
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w700,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Estimated only — verify actual billing in your provider dashboard. '
+                  'Switch to Free Local mode for \$0.00 FFmpeg rendering.',
+                  style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
+                ),
+              ],
+            ),
+            actions: <Widget>[
+              OutlinedButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('Approve & Render'),
+              ),
+            ],
+          ),
+        );
+        if (approved == true && mounted) {
+          await _renderSceneClip(project, scene, confirmPaid: true);
+        }
         return;
       }
       setState(() {
@@ -566,6 +673,10 @@ class _DashboardPageState extends State<DashboardPage> {
       if (result.export.assembled) {
         project.finalVideoPath =
             result.project.finalVideoPath ?? result.export.outputPath;
+        project.exportStale = result.project.exportStale;
+        project.exportUpdatedAt = result.project.exportUpdatedAt;
+        project.lastExportValidation =
+            result.validation ?? result.project.lastExportValidation;
       }
 
       setState(() {
@@ -669,18 +780,606 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _selectProject(StudioProject project) async {
+    _jobsPollTimer?.cancel();
     setState(() {
       _selectedProjectId = project.id;
       _lastUploadResult = null;
       _uploadError = null;
       _scenesError = null;
       _charactersError = null;
+      _projectJobs = <StudioJob>[];
+      _readiness = null;
       _storyFilenameController.text = project.latestStoryFilename ?? '';
     });
     await Future.wait<void>(<Future<void>>[
       _fetchProjectScenes(project.id),
       _fetchProjectCharacters(project.id),
+      _fetchProjectJobs(project.id),
+      _fetchReadiness(project.id),
+      _fetchPersistedUploads(project),
     ]);
+  }
+
+  Future<void> _fetchPersistedUploads(StudioProject project) async {
+    try {
+      final uploads = await _api.listUploads(project.id);
+      if (!mounted || _selectedProjectId != project.id) {
+        return;
+      }
+      setState(() {
+        project.uploads
+          ..clear()
+          ..addAll(uploads);
+        if (_storyFilenameController.text.trim().isEmpty &&
+            project.latestStoryFilename != null) {
+          _storyFilenameController.text = project.latestStoryFilename!;
+        }
+      });
+    } catch (_) {
+      // Non-fatal; keep existing in-memory upload history.
+    }
+  }
+
+  void _syncJobsPolling(String projectId) {
+    final hasActive = _projectJobs.any((j) => j.isActive);
+    if (hasActive && _jobsPollTimer == null) {
+      _jobsPollTimer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) {
+          if (!mounted || _selectedProjectId != projectId) {
+            _jobsPollTimer?.cancel();
+            _jobsPollTimer = null;
+            return;
+          }
+          _fetchProjectJobs(projectId, fromPoll: true);
+        },
+      );
+    } else if (!hasActive && _jobsPollTimer != null) {
+      _jobsPollTimer?.cancel();
+      _jobsPollTimer = null;
+    }
+  }
+
+  Future<void> _fetchProjectJobs(
+    String projectId, {
+    bool fromPoll = false,
+  }) async {
+    try {
+      final hadActive = _projectJobs.any((j) => j.isActive);
+      final jobs = await _api.listJobs(projectId);
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _projectJobs = jobs;
+      });
+      _syncJobsPolling(projectId);
+      final nowHasActive = jobs.any((j) => j.isActive);
+      if (fromPoll && hadActive && !nowHasActive) {
+        await Future.wait<void>(<Future<void>>[
+          _fetchProjectScenes(projectId),
+          _loadProjects(),
+          _fetchReadiness(projectId),
+        ]);
+      }
+    } catch (_) {
+      _jobsPollTimer?.cancel();
+      _jobsPollTimer = null;
+    }
+  }
+
+  Future<void> _fetchReadiness(String projectId) async {
+    try {
+      final data = await _api.getReadiness(projectId);
+      if (!mounted || _selectedProjectId != projectId) {
+        return;
+      }
+      setState(() {
+        _readiness = data;
+      });
+    } catch (_) {
+      // Non-fatal.
+    }
+  }
+
+  Future<void> _enqueueBatchJob(StudioProject project, String jobType) async {
+    setState(() {
+      _scenesError = null;
+    });
+    try {
+      await _api.enqueueJob(
+        projectId: project.id,
+        jobType: jobType,
+        replaceSvg: jobType == 'generate_keyframes_batch',
+        elevenLabsKey: _apiKeys[ApiKeyProvider.elevenLabs],
+        runwayKey: _apiKeys[ApiKeyProvider.runway],
+      );
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() {
+          _scenesError = e.message;
+        });
+      }
+    }
+  }
+
+  Future<void> _cancelJob(String jobId) async {
+    final project = _selectedProject;
+    if (project == null) {
+      return;
+    }
+    try {
+      await _api.cancelJob(jobId);
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _retryJob(String jobId) async {
+    final project = _selectedProject;
+    if (project == null) {
+      return;
+    }
+    try {
+      await _api.retryJob(
+        jobId,
+        elevenLabsKey: _apiKeys[ApiKeyProvider.elevenLabs],
+        runwayKey: _apiKeys[ApiKeyProvider.runway],
+      );
+      await _fetchProjectJobs(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _openLocalPreview(
+    StudioProject project,
+    String relativePath,
+  ) async {
+    try {
+      await _api.openPreview(
+        projectId: project.id,
+        relativePath: relativePath,
+      );
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _uploadProjectMusic(StudioProject project) async {
+    try {
+      final picked = await FilePicker.pickFile(
+        dialogTitle: 'Select background music (.mp3, .wav)',
+        type: FileType.custom,
+        allowedExtensions: const <String>['mp3', 'wav'],
+      );
+      final filePath = picked?.path;
+      if (filePath == null || filePath.isEmpty || !mounted) {
+        return;
+      }
+      final updated = await _api.uploadProjectMusic(
+        projectId: project.id,
+        filePath: filePath,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.musicPath = updated.musicPath;
+        project.musicVolume = updated.musicVolume;
+        project.exportStale = updated.exportStale;
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _exportErrors[project.id] = e.message);
+      }
+    }
+  }
+
+  void _showSnack(String message) {
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: const Duration(seconds: 3),
+        ),
+      );
+  }
+
+  Future<void> _openExportsFolder(StudioProject project) async {
+    final targetDir = project.exportOutputDir?.trim().isNotEmpty == true
+        ? project.exportOutputDir!.trim()
+        : '${Directory.current.parent.path}${Platform.pathSeparator}storage'
+            '${Platform.pathSeparator}projects${Platform.pathSeparator}${project.id}'
+            '${Platform.pathSeparator}exports';
+    if (Platform.isWindows) {
+      try {
+        final d = Directory(targetDir);
+        if (!d.existsSync()) {
+          _showSnack('Exports folder does not exist yet. Export a video first.');
+          return;
+        }
+        await Process.start('explorer.exe', <String>[d.path]);
+      } catch (e) {
+        _showSnack('Unable to open folder: $e');
+      }
+    } else {
+      _showSnack('Folder: $targetDir');
+    }
+  }
+
+  Future<void> _openSceneVfxDialog(StudioProject project, Scene scene) async {
+    final selected = Set<String>.from(scene.effects.keys);
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: _Palette.surface,
+          title: Text('Scene ${scene.sceneNumber} VFX'),
+          content: SizedBox(
+            width: 420,
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: <Widget>[
+                for (final fx in kVfxKeys)
+                  FilterChip(
+                    label: Text(fx, style: const TextStyle(fontSize: 11)),
+                    selected: selected.contains(fx),
+                    onSelected: (on) {
+                      setDialog(() {
+                        if (on) {
+                          selected.add(fx);
+                        } else {
+                          selected.remove(fx);
+                        }
+                      });
+                    },
+                    selectedColor: _Palette.ink,
+                    labelStyle: TextStyle(
+                      color: selected.contains(fx)
+                          ? _Palette.surface
+                          : _Palette.ink,
+                    ),
+                    backgroundColor: _Palette.subtle,
+                    side: BorderSide(color: _Palette.border),
+                    visualDensity: VisualDensity.compact,
+                  ),
+              ],
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('Save VFX'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      try {
+        final upd = await _api.updateScene(
+          projectId: project.id,
+          sceneNumber: scene.sceneNumber,
+          updates: <String, dynamic>{
+            'effects': <String, bool>{for (final fx in selected) fx: true},
+          },
+        );
+        if (mounted) {
+          setState(() {
+            final idx =
+                project.scenes.indexWhere((s) => s.sceneNumber == upd.sceneNumber);
+            if (idx >= 0) {
+              project.scenes[idx] = upd;
+            }
+          });
+          _showSnack('Updated VFX for Scene ${scene.sceneNumber}.');
+        }
+      } catch (e) {
+        _showSnack('Failed saving VFX: $e');
+      }
+    }
+  }
+
+  Future<void> _removeProjectMusic(StudioProject project) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Remove Background Music',
+      message:
+          'Remove "${project.musicFilename ?? 'background music'}" from this project?',
+      confirmLabel: 'Remove',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    try {
+      final updated = await _api.removeProjectMusic(project.id);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.musicPath = updated.musicPath;
+        project.exportStale = updated.exportStale;
+      });
+      await _fetchReadiness(project.id);
+      _showSnack('Background music removed.');
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _exportErrors[project.id] = e.message);
+      }
+    }
+  }
+
+  Future<void> _openAddOrEditSceneDialog(
+    StudioProject project, {
+    Scene? existing,
+  }) async {
+    final titleCtrl = TextEditingController(text: existing?.title ?? '');
+    final narrationCtrl = TextEditingController(text: existing?.narration ?? '');
+    final promptCtrl = TextEditingController(text: existing?.visualPrompt ?? '');
+    final angleCtrl = TextEditingController(
+      text: existing?.cameraAngle ?? 'medium shot',
+    );
+    final durCtrl = TextEditingController(
+      text: (existing?.durationSeconds ?? 5).toString(),
+    );
+    final selectedCharIds = <int>{
+      ...(existing?.characterIds ?? const <int>[]),
+    };
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialog) => AlertDialog(
+          backgroundColor: _Palette.surface,
+          title: Text(
+            existing == null
+                ? 'Add Scene'
+                : 'Edit Scene ${existing.sceneNumber}',
+          ),
+          content: SizedBox(
+            width: 500,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  TextField(
+                    controller: titleCtrl,
+                    decoration: const InputDecoration(labelText: 'Scene title'),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: narrationCtrl,
+                    maxLines: 3,
+                    decoration: const InputDecoration(
+                      labelText: 'Narration / Dialogue (Speaker: line)',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextField(
+                    controller: promptCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(labelText: 'Visual prompt'),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: TextField(
+                          controller: angleCtrl,
+                          decoration:
+                              const InputDecoration(labelText: 'Camera angle'),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      SizedBox(
+                        width: 120,
+                        child: TextField(
+                          controller: durCtrl,
+                          keyboardType: TextInputType.number,
+                          decoration:
+                              const InputDecoration(labelText: 'Duration (s)'),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (project.characters.isNotEmpty) ...<Widget>[
+                    const SizedBox(height: 10),
+                    Text(
+                      'Assigned Characters (empty = all)',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: _Palette.inkSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      children: project.characters.map((c) {
+                        final selected = selectedCharIds.contains(c.id);
+                        return FilterChip(
+                          label: Text(c.name),
+                          selected: selected,
+                          onSelected: (v) {
+                            setDialog(() {
+                              if (v) {
+                                selectedCharIds.add(c.id);
+                              } else {
+                                selectedCharIds.remove(c.id);
+                              }
+                            });
+                          },
+                        );
+                      }).toList(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          actions: <Widget>[
+            OutlinedButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: Text(existing == null ? 'Add Scene' : 'Save'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed == true && mounted) {
+      final title = titleCtrl.text.trim();
+      final dur = (int.tryParse(durCtrl.text.trim()) ?? 5).clamp(1, 60);
+      if (title.isEmpty) {
+        setState(() => _scenesError = 'Scene title must not be empty.');
+      } else {
+        try {
+          if (existing == null) {
+            final created = await _api.createScene(
+              projectId: project.id,
+              title: title,
+              narration: narrationCtrl.text.trim(),
+              visualPrompt: promptCtrl.text.trim(),
+              cameraAngle: angleCtrl.text.trim().isEmpty
+                  ? 'medium shot'
+                  : angleCtrl.text.trim(),
+              durationSeconds: dur,
+              characterIds: selectedCharIds.isEmpty
+                  ? null
+                  : selectedCharIds.toList(),
+            );
+            setState(() {
+              project.scenes.add(created);
+              if (project.finalVideoPath != null) {
+                project.exportStale = true;
+              }
+            });
+          } else {
+            final updated = await _api.updateScene(
+              projectId: project.id,
+              sceneNumber: existing.sceneNumber,
+              updates: <String, dynamic>{
+                'title': title,
+                'narration': narrationCtrl.text.trim(),
+                'visual_prompt': promptCtrl.text.trim(),
+                'camera_angle': angleCtrl.text.trim().isEmpty
+                    ? 'medium shot'
+                    : angleCtrl.text.trim(),
+                'duration_seconds': dur,
+                'character_ids': selectedCharIds.isEmpty
+                    ? null
+                    : selectedCharIds.toList(),
+              },
+            );
+            final idx = project.scenes
+                .indexWhere((s) => s.sceneNumber == updated.sceneNumber);
+            if (idx >= 0) {
+              setState(() {
+                project.scenes[idx] = updated;
+                if (project.finalVideoPath != null) {
+                  project.exportStale = true;
+                }
+              });
+            }
+          }
+          await _fetchReadiness(project.id);
+        } on ApiException catch (e) {
+          if (mounted) {
+            setState(() => _scenesError = e.message);
+          }
+        }
+      }
+    }
+
+    titleCtrl.dispose();
+    narrationCtrl.dispose();
+    promptCtrl.dispose();
+    angleCtrl.dispose();
+    durCtrl.dispose();
+  }
+
+  Future<void> _duplicateScene(StudioProject project, Scene scene) async {
+    try {
+      final copy = await _api.duplicateScene(
+        projectId: project.id,
+        sceneNumber: scene.sceneNumber,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.scenes.add(copy);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
+  }
+
+  Future<void> _moveScene(
+    StudioProject project,
+    int index,
+    int delta,
+  ) async {
+    final targetIndex = index + delta;
+    if (targetIndex < 0 || targetIndex >= project.scenes.length) {
+      return;
+    }
+    final order = project.scenes.map((s) => s.sceneNumber).toList();
+    final moved = order.removeAt(index);
+    order.insert(targetIndex, moved);
+    try {
+      final updated = await _api.reorderScenes(
+        projectId: project.id,
+        sceneNumbers: order,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        project.scenes
+          ..clear()
+          ..addAll(updated);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
+      });
+      await _fetchReadiness(project.id);
+    } on ApiException catch (e) {
+      if (mounted) {
+        setState(() => _scenesError = e.message);
+      }
+    }
   }
 
   Future<void> _fetchProjectCharacters(String projectId) async {
@@ -761,6 +1460,9 @@ class _DashboardPageState extends State<DashboardPage> {
         name: name,
         description: description,
         voicePreset: voicePreset.isEmpty ? null : voicePreset,
+        voiceRate: _charVoiceRateController.text.trim(),
+        voicePitch: _charVoicePitchController.text.trim(),
+        voiceProvider: _charVoiceProvider,
         bodyType: _charBodyTypeController.text.trim(),
         height: _charHeightController.text.trim(),
         hair: _charHairController.text.trim(),
@@ -778,6 +1480,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _charNameController.clear();
         _charDescController.clear();
         _charVoiceController.clear();
+        _charVoiceRateController.text = '+0%';
+        _charVoicePitchController.text = '+0Hz';
+        _charVoiceProvider = 'edge_tts';
         _charBodyTypeController.clear();
         _charHeightController.clear();
         _charHairController.clear();
@@ -806,6 +1511,15 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _deleteCharacter(StudioProject project, Character character) async {
     if (_deletingCharacterIds.contains(character.id)) {
+      return;
+    }
+
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Delete Character',
+      message: 'Remove "${character.name}" and its reference data from this project?',
+    );
+    if (!confirmed || !mounted) {
       return;
     }
 
@@ -934,11 +1648,21 @@ class _DashboardPageState extends State<DashboardPage> {
   ) async {
     final descCtrl = TextEditingController(text: character.description);
     final voiceCtrl = TextEditingController(text: character.voicePreset ?? '');
+    final voiceRateCtrl = TextEditingController(text: character.voiceRate);
+    final voicePitchCtrl = TextEditingController(text: character.voicePitch);
+    String selectedVoiceProvider =
+        kVoiceProviders.contains(character.voiceProvider)
+            ? character.voiceProvider
+            : 'edge_tts';
     final bodyCtrl = TextEditingController(text: character.bodyType ?? '');
     final heightCtrl = TextEditingController(text: character.height ?? '');
     final hairCtrl = TextEditingController(text: character.hair ?? '');
     final outfitCtrl = TextEditingController(text: character.outfit ?? '');
     final styleCtrl = TextEditingController(text: character.artStyle ?? '');
+    final accessoriesCtrl =
+        TextEditingController(text: character.accessories ?? '');
+    final personalityCtrl =
+        TextEditingController(text: character.personality ?? '');
     String? selectedVoice = _ttsVoices.any((v) => v.id == character.voicePreset)
         ? character.voicePreset
         : null;
@@ -969,6 +1693,13 @@ class _DashboardPageState extends State<DashboardPage> {
                   'voice_preset': (voiceValue == null || voiceValue.isEmpty)
                       ? null
                       : voiceValue,
+                  'voice_rate': voiceRateCtrl.text.trim().isEmpty
+                      ? '+0%'
+                      : voiceRateCtrl.text.trim(),
+                  'voice_pitch': voicePitchCtrl.text.trim().isEmpty
+                      ? '+0Hz'
+                      : voicePitchCtrl.text.trim(),
+                  'voice_provider': selectedVoiceProvider,
                   'body_type': bodyCtrl.text.trim().isEmpty
                       ? null
                       : bodyCtrl.text.trim(),
@@ -983,6 +1714,12 @@ class _DashboardPageState extends State<DashboardPage> {
                   'art_style': styleCtrl.text.trim().isEmpty
                       ? null
                       : styleCtrl.text.trim(),
+                  'accessories': accessoriesCtrl.text.trim().isEmpty
+                      ? null
+                      : accessoriesCtrl.text.trim(),
+                  'personality': personalityCtrl.text.trim().isEmpty
+                      ? null
+                      : personalityCtrl.text.trim(),
                 };
 
                 try {
@@ -1153,6 +1890,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                           : voiceCtrl.text.trim();
                                       _previewSelectedVoice(
                                         chosen,
+                                        rate: voiceRateCtrl.text.trim(),
+                                        pitch: voicePitchCtrl.text.trim(),
+                                        provider: selectedVoiceProvider,
                                         onBusy: (busy) {
                                           if (dialogContext.mounted) {
                                             setDialogState(() {
@@ -1193,6 +1933,64 @@ class _DashboardPageState extends State<DashboardPage> {
                                   : const Icon(Icons.play_arrow_rounded, size: 17),
                               label: Text(
                                 previewingInDialog ? 'Loading...' : 'Preview',
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: voiceRateCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice rate',
+                                  hintText: '+0% (-50..+50%)',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: voicePitchCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice pitch',
+                                  hintText: '+0Hz (-30..+30Hz)',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                initialValue: selectedVoiceProvider,
+                                isExpanded: true,
+                                dropdownColor: _Palette.surface,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice provider',
+                                ),
+                                items: kVoiceProviders
+                                    .map(
+                                      (p) => DropdownMenuItem<String>(
+                                        value: p,
+                                        child: Text(
+                                          p,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 11),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                                onChanged: saving
+                                    ? null
+                                    : (v) {
+                                        if (v != null) {
+                                          setDialogState(
+                                            () => selectedVoiceProvider = v,
+                                          );
+                                        }
+                                      },
                               ),
                             ),
                           ],
@@ -1258,6 +2056,43 @@ class _DashboardPageState extends State<DashboardPage> {
                             hintText: 'e.g. sharp anime cel shading',
                           ),
                         ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: accessoriesCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Accessories',
+                                  hintText: 'e.g. glasses, silver dagger',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: personalityCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Personality',
+                                  hintText: 'e.g. calm, analytical',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                        CharacterRefsStrip(
+                          api: _api,
+                          projectId: project.id,
+                          characterId: character.id,
+                          borderColor: _Palette.border,
+                          subtleColor: _Palette.subtle,
+                          inkColor: _Palette.ink,
+                          secondaryColor: _Palette.inkSecondary,
+                          mutedColor: _Palette.inkMuted,
+                        ),
                         if (dialogError != null) ...<Widget>[
                           const SizedBox(height: 10),
                           SelectableText(
@@ -1293,19 +2128,28 @@ class _DashboardPageState extends State<DashboardPage> {
         final idx =
             project.characters.indexWhere((c) => c.id == savedCharacter.id);
         if (idx >= 0) {
+          final previousVoice = (project.characters[idx].voicePreset ?? '').trim();
+          final updatedVoice = (savedCharacter.voicePreset ?? '').trim();
           setState(() {
             project.characters[idx] = savedCharacter;
+            if (previousVoice != updatedVoice && project.finalVideoPath != null) {
+              project.exportStale = true;
+            }
           });
         }
       }
     } finally {
       descCtrl.dispose();
       voiceCtrl.dispose();
+      voiceRateCtrl.dispose();
+      voicePitchCtrl.dispose();
       bodyCtrl.dispose();
       heightCtrl.dispose();
       hairCtrl.dispose();
       outfitCtrl.dispose();
       styleCtrl.dispose();
+      accessoriesCtrl.dispose();
+      personalityCtrl.dispose();
     }
   }
 
@@ -1339,6 +2183,11 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _generatingKeyframeKeys.remove(key);
         _keyframeErrors.remove(key);
+        _renderOutcomes.remove(key);
+        _renderErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1425,6 +2274,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _keyframeErrors.remove(key);
         _renderOutcomes.remove(key);
         _renderErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1478,6 +2330,9 @@ class _DashboardPageState extends State<DashboardPage> {
         _generatingAudioKeys.remove(key);
         _audioOutcomes[key] = result.audio;
         _audioErrors.remove(key);
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _audioVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
     } on ApiException catch (e) {
@@ -1578,6 +2433,9 @@ class _DashboardPageState extends State<DashboardPage> {
         ..clear()
         ..addAll(result.scenes);
       project.lastSplitFilename = result.filename;
+      if (project.finalVideoPath != null) {
+        project.exportStale = true;
+      }
       if (result.providerUsed != null && result.providerUsed!.isNotEmpty) {
         _splitProviders[project.id] = result.providerUsed!;
       }
@@ -1694,6 +2552,9 @@ class _DashboardPageState extends State<DashboardPage> {
       setState(() {
         _analyzingPanel = false;
         _scenesError = null;
+        if (project.finalVideoPath != null) {
+          project.exportStale = true;
+        }
         _lastPanelResults[project.id] = result;
         _keyframeVersions[key] = DateTime.now().millisecondsSinceEpoch;
       });
@@ -2421,14 +3282,138 @@ class _DashboardPageState extends State<DashboardPage> {
           _buildEmptyWorkspace()
         else ...<Widget>[
           _buildProjectHeaderCard(project),
+          const SizedBox(height: 16),
+          WorkflowStrip(
+            project: project,
+            surfaceColor: _Palette.surface,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            mutedColor: _Palette.inkMuted,
+          ),
           const SizedBox(height: 20),
           _buildUploadCard(project),
           const SizedBox(height: 20),
+          DocumentPanel(
+            api: _api,
+            project: project,
+            geminiKey: _apiKeys[ApiKeyProvider.gemini],
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onChanged: () {
+              _fetchProjectScenes(project.id);
+              _fetchProjectJobs(project.id);
+              _fetchReadiness(project.id);
+            },
+          ),
+          const SizedBox(height: 20),
+          StoryAnalysisCard(
+            api: _api,
+            projectId: project.id,
+            geminiKey: _apiKeys[ApiKeyProvider.gemini],
+            groqKey: _apiKeys[ApiKeyProvider.groq],
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onCharactersImported: () => _fetchProjectCharacters(project.id),
+          ),
+          const SizedBox(height: 20),
           _buildCharacterSheetCard(project),
           const SizedBox(height: 20),
-          _buildExportCard(project),
-          const SizedBox(height: 20),
+          ProductionModeBar(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.productionMode = updated.productionMode;
+                project.aspectRatio = updated.aspectRatio;
+                project.offlineMode = updated.offlineMode;
+                project.budgetLimitUsd = updated.budgetLimitUsd;
+                project.budgetWarnUsd = updated.budgetWarnUsd;
+              });
+            },
+          ),
+          AssetsPanel(
+            api: _api,
+            projectId: project.id,
+            scenes: project.scenes,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onAssigned: () => _fetchProjectScenes(project.id),
+          ),
+          const SizedBox(height: 8),
           _buildStoryboardCard(project),
+          const SizedBox(height: 20),
+          JobsPanel(
+            jobs: _projectJobs,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onCancel: _cancelJob,
+            onRetry: _retryJob,
+            onRefresh: () => _fetchProjectJobs(project.id),
+          ),
+          const SizedBox(height: 20),
+          AudioStudioPanel(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.musicVolume = updated.musicVolume;
+                project.musicStartSec = updated.musicStartSec;
+                project.musicEndSec = updated.musicEndSec;
+                project.musicFadeInSec = updated.musicFadeInSec;
+                project.musicFadeOutSec = updated.musicFadeOutSec;
+                project.musicLoop = updated.musicLoop;
+                project.musicDuckingEnabled = updated.musicDuckingEnabled;
+                project.musicDuckAmount = updated.musicDuckAmount;
+                project.exportStale = updated.exportStale;
+              });
+            },
+          ),
+          SubtitlesPanel(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.subtitleStyle = updated.subtitleStyle;
+                project.subtitleMode = updated.subtitleMode;
+                project.exportStale = updated.exportStale;
+              });
+            },
+          ),
+          _buildExportCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
         ],
@@ -2444,6 +3429,9 @@ class _DashboardPageState extends State<DashboardPage> {
     final exportVersion = _exportVersions[project.id];
     final renderedClipsCount =
         project.scenes.where((s) => s.clipFilename != null).length;
+    final staleClipsCount = project.scenes
+        .where((s) => s.clipFilename != null && s.clipStale)
+        .length;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -2455,33 +3443,44 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Icon(
-                Icons.movie_outlined,
-                size: 16,
-                color: _Palette.inkSecondary,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Icon(
+                    Icons.movie_outlined,
+                    size: 16,
+                    color: _Palette.inkSecondary,
+                  ),
+                  Text(
+                    'EXPORT FINAL VIDEO',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: 1.2,
+                      color: _Palette.inkSecondary,
+                    ),
+                  ),
+                  Text(
+                    '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready'
+                    '${staleClipsCount > 0 ? ' ($staleClipsCount outdated)' : ''}',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontFamily: 'monospace',
+                      color: _Palette.inkMuted,
+                    ),
+                  ),
+                  if (project.exportStale && finalFilename != null)
+                    _buildTag('OUTDATED', filled: true),
+                ],
               ),
-              const SizedBox(width: 8),
-              Text(
-                'EXPORT FINAL VIDEO',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 1.2,
-                  color: _Palette.inkSecondary,
-                ),
-              ),
-              const SizedBox(width: 10),
-              Text(
-                '$renderedClipsCount / ${project.scenes.length} clip${project.scenes.length == 1 ? '' : 's'} ready',
-                style: TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: _Palette.inkMuted,
-                ),
-              ),
-              const Spacer(),
               FilledButton.icon(
                 onPressed: isExporting ? null : () => _exportFinalVideo(project),
                 icon: isExporting
@@ -2509,6 +3508,300 @@ class _DashboardPageState extends State<DashboardPage> {
             'Concatenates all rendered MP4 scene clips (with narration audio when present) into exports/final.mp4.',
             style: TextStyle(fontSize: 12, color: _Palette.inkMuted),
           ),
+          const SizedBox(height: 12),
+          ReadinessCard(
+            readiness: _readiness,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onRefresh: () => _fetchReadiness(project.id),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              OutlinedButton.icon(
+                onPressed: () => _uploadProjectMusic(project),
+                icon: const Icon(Icons.music_note_outlined, size: 15),
+                label: Text(
+                  project.musicFilename == null
+                      ? 'Add Music'
+                      : 'Replace Music (${project.musicFilename})',
+                ),
+              ),
+              if (project.musicFilename != null)
+                OutlinedButton.icon(
+                  onPressed: () => _removeProjectMusic(project),
+                  icon: const Icon(Icons.close, size: 15),
+                  label: const Text('Remove Music'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              SizedBox(
+                width: 118,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kExportResolutions.contains(project.exportResolution)
+                      ? project.exportResolution
+                      : '1280x720',
+                  decoration: const InputDecoration(
+                    labelText: 'Resolution',
+                    isDense: true,
+                  ),
+                  items: kExportResolutions
+                      .map(
+                        (r) => DropdownMenuItem<String>(
+                          value: r,
+                          child: Text(r, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_resolution': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportResolution = upd.exportResolution;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 78,
+                child: DropdownButtonFormField<int>(
+                  initialValue: kExportFpsOptions.contains(project.exportFps)
+                      ? project.exportFps
+                      : 24,
+                  decoration: const InputDecoration(
+                    labelText: 'FPS',
+                    isDense: true,
+                  ),
+                  items: kExportFpsOptions
+                      .map(
+                        (f) => DropdownMenuItem<int>(
+                          value: f,
+                          child: Text('$f', style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_fps': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportFps = upd.exportFps;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 78,
+                child: DropdownButtonFormField<int>(
+                  initialValue: const <int>[18, 21, 23, 26, 28].contains(project.exportCrf)
+                      ? project.exportCrf
+                      : 23,
+                  decoration: const InputDecoration(
+                    labelText: 'CRF',
+                    isDense: true,
+                  ),
+                  items: const <int>[18, 21, 23, 26, 28]
+                      .map(
+                        (c) => DropdownMenuItem<int>(
+                          value: c,
+                          child: Text('$c', style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_crf': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportCrf = upd.exportCrf;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 90,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kExportAudioBitrates.contains(project.exportAudioBitrate)
+                      ? project.exportAudioBitrate
+                      : '128k',
+                  decoration: const InputDecoration(
+                    labelText: 'Audio',
+                    isDense: true,
+                  ),
+                  items: kExportAudioBitrates
+                      .map(
+                        (b) => DropdownMenuItem<String>(
+                          value: b,
+                          child: Text(b, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_audio_bitrate': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportAudioBitrate = upd.exportAudioBitrate;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 112,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kSubtitleModes.contains(project.subtitleMode)
+                      ? project.subtitleMode
+                      : 'none',
+                  decoration: const InputDecoration(
+                    labelText: 'Subtitles',
+                    isDense: true,
+                  ),
+                  items: kSubtitleModes
+                      .map(
+                        (m) => DropdownMenuItem<String>(
+                          value: m,
+                          child: Text(m, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'subtitle_mode': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.subtitleMode = upd.subtitleMode;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final dirUri = await FilePicker.pickDirectory();
+                  final dir = dirUri != null && dirUri.isScheme('file')
+                      ? dirUri.toFilePath()
+                      : dirUri?.path;
+                  if (dir == null || dir.isEmpty || !mounted) return;
+                  try {
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_output_dir': dir},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportOutputDir = upd.exportOutputDir;
+                      });
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() => _exportErrors[project.id] = e.toString());
+                    }
+                  }
+                },
+                icon: const Icon(Icons.folder_open_outlined, size: 15),
+                label: Text(
+                  project.exportOutputDir == null
+                      ? 'Output Folder'
+                      : 'Output Set',
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _enqueueBatchJob(project, 'export_video'),
+                icon: const Icon(Icons.playlist_play, size: 15),
+                label: const Text('Export via Queue'),
+              ),
+              if (finalFilename != null)
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final report = await _api.validateExport(
+                        projectId: project.id,
+                      );
+                      if (mounted) {
+                        setState(() {
+                          project.lastExportValidation = report;
+                        });
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        setState(() => _exportErrors[project.id] = e.toString());
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.verified_outlined, size: 15),
+                  label: const Text('Validate MP4'),
+                ),
+              OutlinedButton.icon(
+                onPressed: () => _openExportsFolder(project),
+                icon: const Icon(Icons.folder_outlined, size: 15),
+                label: const Text('Open Exports Folder'),
+              ),
+            ],
+          ),
+          if (project.lastExportValidation != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(
+                  color: project.lastExportValidation!.passed
+                      ? _Palette.borderStrong
+                      : _Palette.ink,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                'Validation: ${project.lastExportValidation!.passed ? "PASSED" : "FAILED"}'
+                ' · decode: ${project.lastExportValidation!.decodeCheck}'
+                '${project.lastExportValidation!.avDriftSeconds != null ? ' · drift: ${project.lastExportValidation!.avDriftSeconds!.toStringAsFixed(2)}s' : ''}'
+                '${project.lastExportValidation!.warnings.isNotEmpty ? ' · ${project.lastExportValidation!.warnings.length} warning(s)' : ''}',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: _Palette.ink,
+                ),
+              ),
+            ),
+          ],
           if (isExporting) ...<Widget>[
             const SizedBox(height: 12),
             LinearProgressIndicator(
@@ -2584,7 +3877,9 @@ class _DashboardPageState extends State<DashboardPage> {
                             _buildTag(exportOutcome.status, filled: false),
                             if (exportOutcome.assembled)
                               Text(
-                                '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'} · ${formatBytes(exportOutcome.sizeBytes)}',
+                                '${exportOutcome.scenesIncluded} scene${exportOutcome.scenesIncluded == 1 ? '' : 's'}'
+                                '${exportOutcome.durationSeconds != null ? ' · ${exportOutcome.durationSeconds!.toStringAsFixed(1)}s' : ''}'
+                                ' · ${formatBytes(exportOutcome.sizeBytes)}',
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontFamily: 'monospace',
@@ -2601,6 +3896,17 @@ class _DashboardPageState extends State<DashboardPage> {
                             color: _Palette.inkSecondary,
                           ),
                         ),
+                        if (exportOutcome.skippedScenes.isNotEmpty) ...<Widget>[
+                          const SizedBox(height: 4),
+                          SelectableText(
+                            'Skipped: ${exportOutcome.skippedScenes.map((s) => 'Scene ${s.sceneNumber} (${s.reason})').join('; ')}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontFamily: 'monospace',
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
                         if (exportOutcome.details != null) ...<Widget>[
                           const SizedBox(height: 4),
                           SelectableText(
@@ -2640,14 +3946,35 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          'Final video ready: $finalFilename',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: _Palette.ink,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              project.exportStale
+                                  ? 'Previous export: $finalFilename'
+                                  : 'Final video ready: $finalFilename',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            if (project.exportStale)
+                              _buildTag('OUTDATED', filled: true),
+                          ],
                         ),
+                        if (project.exportStale) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Project changed since last export — re-export recommended.',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkSecondary,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
                           _api.exportUrl(
@@ -2663,6 +3990,15 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Open export preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      project.finalVideoPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 17),
+                    color: _Palette.ink,
                   ),
                   IconButton(
                     tooltip: 'Copy export URL',
@@ -2962,6 +4298,58 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       ),
                     ),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _charVoiceRateController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice rate',
+                          hintText: '+0%',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 110,
+                      child: TextField(
+                        controller: _charVoicePitchController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice pitch',
+                          hintText: '+0Hz',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 145,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _charVoiceProvider,
+                        isExpanded: true,
+                        dropdownColor: _Palette.surface,
+                        decoration: const InputDecoration(
+                          labelText: 'Voice provider',
+                        ),
+                        items: kVoiceProviders
+                            .map(
+                              (p) => DropdownMenuItem<String>(
+                                value: p,
+                                child: Text(
+                                  p,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: _savingCharacter
+                            ? null
+                            : (v) {
+                                if (v != null) {
+                                  setState(() => _charVoiceProvider = v);
+                                }
+                              },
+                      ),
+                    ),
                   ],
                 ),
                 const SizedBox(height: 12),
@@ -3240,6 +4628,8 @@ class _DashboardPageState extends State<DashboardPage> {
       0,
       (sum, scene) => sum + scene.durationSeconds,
     );
+    final syncedTotalSeconds = project.totalEffectiveDurationSeconds;
+    final hasDurationDiff = (syncedTotalSeconds - totalSeconds).abs() > 0.2;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -3272,7 +4662,9 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
               if (project.scenes.isNotEmpty)
                 Text(
-                  '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
+                  hasDurationDiff
+                      ? '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s planned · ${syncedTotalSeconds.toStringAsFixed(1)}s synced'
+                      : '${project.scenes.length} scene${project.scenes.length == 1 ? '' : 's'} · ${totalSeconds}s total',
                   style: TextStyle(
                     fontSize: 11,
                     fontFamily: 'monospace',
@@ -3330,6 +4722,39 @@ class _DashboardPageState extends State<DashboardPage> {
                       ? 'Analyzing Panel...'
                       : 'Analyze Manhwa Panel',
                 ),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _openAddOrEditSceneDialog(project),
+                icon: const Icon(Icons.add, size: 16),
+                label: const Text('Add Scene'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'generate_keyframes_batch'),
+                icon: const Icon(Icons.collections_outlined, size: 15),
+                label: const Text('Batch Keyframes'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'generate_audio_batch'),
+                icon: const Icon(Icons.spatial_audio_off_outlined, size: 15),
+                label: const Text('Batch Audio'),
+              ),
+              OutlinedButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'render_scenes_batch'),
+                icon: const Icon(Icons.video_library_outlined, size: 15),
+                label: const Text('Render All'),
+              ),
+              FilledButton.icon(
+                onPressed: project.scenes.isEmpty
+                    ? null
+                    : () => _enqueueBatchJob(project, 'render_episode'),
+                icon: const Icon(Icons.play_circle_outline, size: 16),
+                label: const Text('Build Full Episode'),
               ),
             ],
           ),
@@ -3512,6 +4937,14 @@ class _DashboardPageState extends State<DashboardPage> {
     final renderOutcome = _renderOutcomes[key];
     final renderError = _renderErrors[key];
     final clipFilename = scene.clipFilename;
+    final clipVersion = _clipVersions[key];
+    final audioDuration = scene.audioDurationSeconds ?? audioOutcome?.durationSeconds;
+    final clipDuration = scene.clipDurationSeconds;
+    final displayDuration = (audioDuration != null && audioDuration > scene.durationSeconds + 0.1)
+        ? '${scene.durationSeconds}s / ${audioDuration.toStringAsFixed(1)}s audio'
+        : clipDuration != null && (clipDuration - scene.durationSeconds).abs() > 0.2
+            ? '${clipDuration.toStringAsFixed(1)}s'
+            : '${scene.durationSeconds}s';
 
     return Container(
       padding: const EdgeInsets.all(16),
@@ -3523,88 +4956,300 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          Row(
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: <Widget>[
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _Palette.ink,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Text(
-                  'SCENE $numberText',
-                  style: TextStyle(
-                    fontSize: 10,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 0.8,
-                    fontFamily: 'monospace',
-                    color: _Palette.inverseInk,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  scene.title,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: _Palette.ink,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              _buildTag(scene.cameraAngle, filled: false),
-              const SizedBox(width: 8),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                decoration: BoxDecoration(
-                  color: _Palette.surface,
-                  border: Border.all(color: _Palette.border),
-                  borderRadius: BorderRadius.circular(4),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: <Widget>[
-                    Icon(
-                      Icons.schedule_outlined,
-                      size: 12,
-                      color: _Palette.inkSecondary,
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: _Palette.ink,
+                      borderRadius: BorderRadius.circular(4),
                     ),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${scene.durationSeconds}s',
+                    child: Text(
+                      'SCENE $numberText',
                       style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 0.8,
                         fontFamily: 'monospace',
-                        color: _Palette.ink,
+                        color: _Palette.inverseInk,
                       ),
                     ),
-                  ],
-                ),
+                  ),
+                  Text(
+                    scene.title,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      color: _Palette.ink,
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(width: 4),
-              IconButton(
-                tooltip: 'Delete Scene ${scene.sceneNumber}',
-                onPressed: _deletingSceneKeys.contains(key)
-                    ? null
-                    : () => _confirmAndDeleteScene(project, scene),
-                icon: _deletingSceneKeys.contains(key)
-                    ? SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: _Palette.ink,
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: <Widget>[
+                  _buildTag(scene.cameraAngle, filled: false),
+                  _buildTag(
+                    scene.reviewStatus.toUpperCase(),
+                    filled: scene.reviewStatus == 'approved',
+                  ),
+                  IconButton(
+                    tooltip: 'Approve Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.reviewScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          status: 'approved',
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.check_circle_outline, size: 15),
+                    color: _Palette.ink,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Reject Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.reviewScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          status: 'rejected',
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.cancel_outlined, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Split Scene ${scene.sceneNumber}',
+                    onPressed: () async {
+                      try {
+                        final updatedList = await _api.splitScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                        );
+                        if (!mounted) return;
+                        setState(() {
+                          project.scenes
+                            ..clear()
+                            ..addAll(updatedList);
+                          if (project.finalVideoPath != null) {
+                            project.exportStale = true;
+                          }
+                        });
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.call_split, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Merge with next scene',
+                    onPressed: project.scenes.indexOf(scene) <
+                            project.scenes.length - 1
+                        ? () async {
+                            try {
+                              final updatedList = await _api.mergeScenes(
+                                projectId: project.id,
+                                firstSceneNumber: scene.sceneNumber,
+                              );
+                              if (!mounted) return;
+                              setState(() {
+                                project.scenes
+                                  ..clear()
+                                  ..addAll(updatedList);
+                                if (project.finalVideoPath != null) {
+                                  project.exportStale = true;
+                                }
+                              });
+                            } on ApiException catch (e) {
+                              if (mounted) {
+                                setState(() => _scenesError = e.message);
+                              }
+                            }
+                          }
+                        : null,
+                    icon: const Icon(Icons.merge_type, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  IconButton(
+                    tooltip: 'Regenerate description',
+                    onPressed: () async {
+                      try {
+                        final updated = await _api.regenerateScene(
+                          projectId: project.id,
+                          sceneNumber: scene.sceneNumber,
+                          geminiKey: _apiKeys[ApiKeyProvider.gemini],
+                          groqKey: _apiKeys[ApiKeyProvider.groq],
+                        );
+                        if (!mounted) return;
+                        final i = project.scenes.indexWhere(
+                          (s) => s.sceneNumber == updated.sceneNumber,
+                        );
+                        if (i >= 0) {
+                          setState(() => project.scenes[i] = updated);
+                        }
+                      } on ApiException catch (e) {
+                        if (mounted) setState(() => _scenesError = e.message);
+                      }
+                    },
+                    icon: const Icon(Icons.autorenew, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+                  ),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: _Palette.surface,
+                      border: Border.all(color: _Palette.border),
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: <Widget>[
+                        Icon(
+                          Icons.schedule_outlined,
+                          size: 12,
+                          color: _Palette.inkSecondary,
                         ),
-                      )
-                    : const Icon(Icons.delete_outline, size: 17),
-                color: _Palette.inkSecondary,
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                        const SizedBox(width: 4),
+                        Text(
+                          displayDuration,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            fontFamily: 'monospace',
+                            color: _Palette.ink,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'Move scene up',
+                    onPressed: () {
+                      final idx = project.scenes.indexOf(scene);
+                      if (idx > 0) {
+                        _moveScene(project, idx, -1);
+                      }
+                    },
+                    icon: const Icon(Icons.arrow_upward, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Move scene down',
+                    onPressed: () {
+                      final idx = project.scenes.indexOf(scene);
+                      if (idx >= 0 && idx < project.scenes.length - 1) {
+                        _moveScene(project, idx, 1);
+                      }
+                    },
+                    icon: const Icon(Icons.arrow_downward, size: 15),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Edit Scene ${scene.sceneNumber}',
+                    onPressed: () =>
+                        _openAddOrEditSceneDialog(project, existing: scene),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Scene ${scene.sceneNumber} VFX',
+                    onPressed: () => _openSceneVfxDialog(project, scene),
+                    icon: const Icon(Icons.auto_fix_high_outlined, size: 16),
+                    color: scene.effects.isNotEmpty
+                        ? _Palette.ink
+                        : _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Duplicate Scene ${scene.sceneNumber}',
+                    onPressed: () => _duplicateScene(project, scene),
+                    icon: const Icon(Icons.copy_all_outlined, size: 16),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+                  ),
+                  IconButton(
+                    tooltip: 'Delete Scene ${scene.sceneNumber}',
+                    onPressed: _deletingSceneKeys.contains(key)
+                        ? null
+                        : () => _confirmAndDeleteScene(project, scene),
+                    icon: _deletingSceneKeys.contains(key)
+                        ? SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: _Palette.ink,
+                            ),
+                          )
+                        : const Icon(Icons.delete_outline, size: 17),
+                    color: _Palette.inkSecondary,
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                  ),
+                ],
               ),
             ],
           ),
@@ -3759,14 +5404,41 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           if (keyframeFilename != null) ...<Widget>[
             const SizedBox(height: 6),
-            Text(
-              'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11,
-                fontFamily: 'monospace',
-                color: _Palette.inkMuted,
-              ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: <Widget>[
+                if (scene.keyframeSourceLabel.isNotEmpty)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
+                      border: Border.all(color: _Palette.ink),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
+                    child: Text(
+                      scene.keyframeSourceLabel,
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.w700,
+                        fontFamily: 'monospace',
+                        color: _Palette.ink,
+                      ),
+                    ),
+                  ),
+                Text(
+                  'Keyframe: ${scene.keyframePath ?? keyframeFilename}',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    color: _Palette.inkMuted,
+                  ),
+                ),
+              ],
             ),
           ],
           if (audioFilename != null) ...<Widget>[
@@ -3797,7 +5469,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           children: <Widget>[
                             Text(
                               'Audio ready: $audioFilename'
-                              '${audioOutcome?.durationSeconds != null ? ' (${audioOutcome!.durationSeconds!.toStringAsFixed(1)}s)' : ''}',
+                              '${audioDuration != null ? ' (${audioDuration.toStringAsFixed(1)}s)' : ''}',
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
@@ -3811,6 +5483,16 @@ class _DashboardPageState extends State<DashboardPage> {
                               ),
                           ],
                         ),
+                        if (audioOutcome?.fallbackReason != null) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Fallback: ${audioOutcome!.fallbackReason}',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkMuted,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
                           _api.audioUrl(
@@ -3826,6 +5508,15 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                       ],
                     ),
+                  ),
+                  IconButton(
+                    tooltip: 'Open audio preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      scene.audioPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    color: _Palette.ink,
                   ),
                   IconButton(
                     tooltip: 'Copy audio URL',
@@ -3899,17 +5590,43 @@ class _DashboardPageState extends State<DashboardPage> {
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: <Widget>[
-                        Text(
-                          'Clip ready: $clipFilename',
-                          style: TextStyle(
-                            fontSize: 12,
-                            fontWeight: FontWeight.w700,
-                            color: _Palette.ink,
-                          ),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: <Widget>[
+                            Text(
+                              scene.clipStale
+                                  ? 'Previous clip: $clipFilename'
+                                  : 'Clip ready: $clipFilename'
+                                      '${clipDuration != null ? ' (${clipDuration.toStringAsFixed(1)}s)' : ''}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _Palette.ink,
+                              ),
+                            ),
+                            if (scene.clipStale)
+                              _buildTag('OUTDATED', filled: true),
+                          ],
                         ),
+                        if (scene.clipStale) ...<Widget>[
+                          const SizedBox(height: 2),
+                          Text(
+                            'Keyframe or audio duration changed — re-render recommended.',
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: _Palette.inkSecondary,
+                            ),
+                          ),
+                        ],
                         const SizedBox(height: 2),
                         SelectableText(
-                          _api.clipUrl(project.id, clipFilename),
+                          _api.clipUrl(
+                            project.id,
+                            clipFilename,
+                            version: clipVersion,
+                          ),
                           style: TextStyle(
                             fontSize: 11,
                             fontFamily: 'monospace',
@@ -3920,11 +5637,24 @@ class _DashboardPageState extends State<DashboardPage> {
                     ),
                   ),
                   IconButton(
+                    tooltip: 'Open clip preview',
+                    onPressed: () => _openLocalPreview(
+                      project,
+                      scene.clipPath!,
+                    ),
+                    icon: const Icon(Icons.play_arrow_rounded, size: 16),
+                    color: _Palette.ink,
+                  ),
+                  IconButton(
                     tooltip: 'Copy clip URL',
                     onPressed: () {
                       Clipboard.setData(
                         ClipboardData(
-                          text: _api.clipUrl(project.id, clipFilename),
+                          text: _api.clipUrl(
+                            project.id,
+                            clipFilename,
+                            version: clipVersion,
+                          ),
                         ),
                       );
                     },
@@ -4136,6 +5866,21 @@ class _DashboardPageState extends State<DashboardPage> {
               ),
             ),
           ],
+          ShotsSection(
+            api: _api,
+            projectId: project.id,
+            sceneNumber: scene.sceneNumber,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onChanged: () {
+              _fetchProjectScenes(project.id);
+              _fetchReadiness(project.id);
+            },
+          ),
         ],
       ),
     );

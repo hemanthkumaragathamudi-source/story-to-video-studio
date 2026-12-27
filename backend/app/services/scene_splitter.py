@@ -1,6 +1,7 @@
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.request
 from typing import Any
@@ -9,7 +10,11 @@ HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
 BLANK_LINE_SPLIT_RE = re.compile(r"\n\s*\n+")
 CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
-GEMINI_MODEL = "gemini-helium"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-helium")
+RETRYABLE_STATUS_CODES = {429, 503}
+MAX_ATTEMPTS_PER_MODEL = 2
+RETRY_BACKOFF_SECONDS = 1.0
 GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -153,7 +158,10 @@ def _parse_ai_scenes(raw_content: str, style: str) -> list[dict[str, Any]]:
         end = cleaned.rfind("]")
         if start == -1 or end <= start:
             raise ValueError("AI provider returned invalid JSON for scenes.") from exc
-        parsed = json.loads(cleaned[start : end + 1])
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+        except json.JSONDecodeError as inner_exc:
+            raise ValueError("AI provider returned invalid JSON for scenes.") from inner_exc
 
     if isinstance(parsed, dict):
         parsed = parsed.get("scenes")
@@ -196,42 +204,77 @@ def _parse_ai_scenes(raw_content: str, style: str) -> list[dict[str, Any]]:
 
 
 def _call_gemini(text: str, style: str, api_key: str) -> list[dict[str, Any]]:
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent"
-    )
-    body = {
-        "contents": [
-            {
-                "parts": [{"text": _build_ai_prompt(text, style)}],
-            }
-        ],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "temperature": 0.4,
-        },
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": api_key,
-        },
-        method="POST",
-    )
+    body_bytes = json.dumps(
+        {
+            "contents": [
+                {
+                    "parts": [{"text": _build_ai_prompt(text, style)}],
+                }
+            ],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.4,
+            },
+        }
+    ).encode("utf-8")
 
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            payload = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_body = exc.read().decode("utf-8", errors="ignore")
-        msg = _redact(f"Gemini API error (HTTP {exc.code}): {err_body[:240]}", api_key)
-        raise ValueError(msg) from exc
-    except (urllib.error.URLError, TimeoutError) as exc:
-        raise ValueError(_redact(f"Gemini API request failed: {exc}", api_key)) from exc
-    except json.JSONDecodeError as exc:
-        raise ValueError("Gemini API returned malformed JSON.") from exc
+    last_error: str | None = None
+    payload: dict[str, Any] | None = None
+
+    for model_index, model in enumerate(GEMINI_FALLBACK_MODELS):
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{model}:generateContent"
+        )
+        for attempt in range(1, MAX_ATTEMPTS_PER_MODEL + 1):
+            req = urllib.request.Request(
+                url,
+                data=body_bytes,
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=25) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="ignore")
+                redacted = _redact(
+                    f"Gemini API error ({model}, HTTP {exc.code}): {err_body[:240]}",
+                    api_key,
+                )
+                if exc.code in RETRYABLE_STATUS_CODES:
+                    last_error = redacted
+                    if attempt < MAX_ATTEMPTS_PER_MODEL:
+                        time.sleep(RETRY_BACKOFF_SECONDS)
+                        continue
+                    break
+                if exc.code == 404 and model_index < len(GEMINI_FALLBACK_MODELS) - 1:
+                    last_error = redacted
+                    break
+                raise ValueError(redacted) from exc
+            except (urllib.error.URLError, TimeoutError) as exc:
+                redacted = _redact(
+                    f"Gemini API request failed ({model}): {exc}",
+                    api_key,
+                )
+                last_error = redacted
+                if model_index < len(GEMINI_FALLBACK_MODELS) - 1:
+                    break
+                raise ValueError(redacted) from exc
+            except json.JSONDecodeError as exc:
+                raise ValueError("Gemini API returned malformed JSON.") from exc
+
+        if payload is not None:
+            break
+
+    if payload is None:
+        raise ValueError(
+            last_error or "Gemini API is temporarily unavailable across all models."
+        )
 
     try:
         parts = payload["candidates"][0]["content"]["parts"]
@@ -299,7 +342,7 @@ def split_story_with_ai(
     gemini_key: str | None = None,
     groq_key: str | None = None,
 ) -> tuple[list[dict], str]:
-    """Split story text using BYOK Gemini/Groq when provided, else rule-based splitter."""
+    """Split story text using BYOK Gemini/Groq when provided, else rule-based/script splitter."""
     clean_style = style.strip() or "anime"
     clean_gemini = (gemini_key or "").strip()
     clean_groq = (groq_key or "").strip()
@@ -308,4 +351,8 @@ def split_story_with_ai(
         return _call_gemini(text, clean_style, clean_gemini), "gemini"
     if clean_groq:
         return _call_groq(text, clean_style, clean_groq), "groq"
+    from app.services.document_parser import is_script_text, parse_script_into_scenes
+
+    if is_script_text(text):
+        return parse_script_into_scenes(text, style=clean_style), "script_parser"
     return split_story_into_scenes(text, style=clean_style), "rule_based"
