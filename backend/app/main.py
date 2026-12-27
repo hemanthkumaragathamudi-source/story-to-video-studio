@@ -52,6 +52,13 @@ from app.models.database import (
     list_shots,
     log_provider_usage,
     merge_adjacent_scenes,
+    add_audio_license,
+    add_sfx_event,
+    delete_audio_license,
+    delete_sfx_event,
+    get_sfx_event,
+    list_audio_licenses,
+    list_sfx_events,
     reorder_shots,
     replace_document_pages,
     replace_scenes,
@@ -59,15 +66,18 @@ from app.models.database import (
     set_scene_review_status,
     set_shot_review_status,
     split_scene_row,
+    update_audio_license,
     update_character,
     update_document_page,
     update_project_final_video,
     update_project_music,
+    update_project_music_settings,
     update_project_settings,
     update_scene,
     update_scene_audio,
     update_scene_clip,
     update_scene_keyframe,
+    update_sfx_event,
     update_shot,
     update_shot_clip,
     update_shot_keyframe,
@@ -81,8 +91,11 @@ from app.providers.audio_provider import (
     MockAudioProvider,
     concat_audio_segments,
     list_all_edge_voices,
+    list_audio_providers,
+    normalize_voice_pitch,
+    normalize_voice_rate,
     parse_dialogue_lines,
-    resolve_voice_for_speaker,
+    resolve_voice_profile_for_speaker,
     synthesize_voice_preview,
 )
 from app.providers.base import (
@@ -208,6 +221,9 @@ class SplitStoryRequest(BaseModel):
 class VoicePreviewRequest(BaseModel):
     voice_preset: str = Field(..., min_length=1)
     text: str | None = None
+    rate: str = "+0%"
+    pitch: str = "+0Hz"
+    provider: str = "edge_tts"
 
 
 class CharacterCreateRequest(BaseModel):
@@ -215,6 +231,10 @@ class CharacterCreateRequest(BaseModel):
     description: str = ""
     reference_image_path: str | None = None
     voice_preset: str | None = None
+    voice_rate: str = "+0%"
+    voice_pitch: str = "+0Hz"
+    voice_language: str = "en-US"
+    voice_provider: str = "edge_tts"
     body_type: str | None = None
     height: str | None = None
     hair: str | None = None
@@ -229,6 +249,10 @@ class CharacterUpdateRequest(BaseModel):
     description: str | None = None
     reference_image_path: str | None = None
     voice_preset: str | None = None
+    voice_rate: str | None = None
+    voice_pitch: str | None = None
+    voice_language: str | None = None
+    voice_provider: str | None = None
     body_type: str | None = None
     height: str | None = None
     hair: str | None = None
@@ -332,19 +356,29 @@ async def list_tts_voices(
     }
 
 
+@app.get("/system/audio-providers")
+async def get_system_audio_providers() -> dict[str, Any]:
+    return {"audio_providers": list_audio_providers()}
+
+
 @app.post("/audio/preview")
 async def preview_tts_voice(payload: VoicePreviewRequest) -> Response:
     voice_preset = payload.voice_preset.strip()
     if not voice_preset:
         raise HTTPException(status_code=400, detail="voice_preset must not be empty.")
+    prov = (payload.provider or "edge_tts").strip().lower()
     try:
-        mp3_bytes = await synthesize_voice_preview(
+        audio_bytes = await synthesize_voice_preview(
             voice_preset=voice_preset,
             sample_text=payload.text,
+            rate=payload.rate,
+            pitch=payload.pitch,
+            provider_id=prov,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    return Response(content=mp3_bytes, media_type="audio/mpeg")
+    media_type = "audio/mpeg" if prov == "edge_tts" else "audio/wav"
+    return Response(content=audio_bytes, media_type=media_type)
 
 
 @app.post("/projects", status_code=201)
@@ -604,6 +638,10 @@ async def create_project_character(
         description=description,
         reference_image_path=reference_image_path,
         voice_preset=voice_preset,
+        voice_rate=normalize_voice_rate(payload.voice_rate),
+        voice_pitch=normalize_voice_pitch(payload.voice_pitch),
+        voice_language=(payload.voice_language or "en-US").strip() or "en-US",
+        voice_provider=(payload.voice_provider or "edge_tts").strip().lower() or "edge_tts",
         body_type=_clean_optional_text(payload.body_type),
         height=_clean_optional_text(payload.height),
         hair=_clean_optional_text(payload.hair),
@@ -647,6 +685,14 @@ async def edit_project_character(
             cleaned_updates["name"] = str(value).strip()
         elif key == "description":
             cleaned_updates["description"] = "" if value is None else str(value).strip()
+        elif key == "voice_rate":
+            cleaned_updates["voice_rate"] = normalize_voice_rate(value)
+        elif key == "voice_pitch":
+            cleaned_updates["voice_pitch"] = normalize_voice_pitch(value)
+        elif key == "voice_language":
+            cleaned_updates["voice_language"] = (str(value).strip() if value else "") or "en-US"
+        elif key == "voice_provider":
+            cleaned_updates["voice_provider"] = (str(value).strip().lower() if value else "") or "edge_tts"
         else:
             cleaned_updates[key] = _clean_optional_text(value)
 
@@ -1212,62 +1258,85 @@ async def upload_scene_keyframe(
     return updated
 
 
-@app.post("/projects/{project_id}/scenes/{scene_number}/audio")
-async def generate_scene_audio(
+def _synthesize_line_with_profile(
+    *,
+    text: str,
+    profile: dict[str, str],
+    out_mp3: Path,
+    out_wav: Path,
+    elevenlabs_key: str,
+) -> tuple[Path, dict[str, Any], str | None]:
+    """Synthesize a single line honoring profile provider/rate/pitch with clean fallback."""
+    if elevenlabs_key:
+        info = ElevenLabsAudioProvider(api_key=elevenlabs_key).generate_narration(
+            text=text,
+            output_path=str(out_mp3),
+            voice_preset=profile["voice_preset"],
+            rate=profile["rate"],
+            pitch=profile["pitch"],
+        )
+        return out_mp3, info, None
+
+    prov = (profile.get("provider") or "edge_tts").strip().lower()
+    if prov == "mock":
+        info = MockAudioProvider().generate_narration(
+            text=text,
+            output_path=str(out_wav),
+            voice_preset=profile["voice_preset"],
+        )
+        return out_wav, info, None
+
+    try:
+        info = EdgeTTSAudioProvider().generate_narration(
+            text=text,
+            output_path=str(out_mp3),
+            voice_preset=profile["voice_preset"],
+            rate=profile["rate"],
+            pitch=profile["pitch"],
+        )
+        return out_mp3, info, None
+    except Exception as exc:
+        reason = str(exc)
+        info = MockAudioProvider().generate_narration(
+            text=text,
+            output_path=str(out_wav),
+            voice_preset=profile["voice_preset"],
+        )
+        info["fallback_reason"] = reason
+        info["message"] = (
+            f"edge-tts unavailable ({reason}); fell back to local mock WAV."
+        )
+        return out_wav, info, reason
+
+
+def _synthesize_scene_audio_sync(
     project_id: str,
-    scene_number: int,
-    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+    scene: dict[str, Any],
+    elevenlabs_key: str | None = None,
 ) -> dict[str, Any]:
-    if scene_number < 1:
-        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
-
+    """Shared sync/batch scene audio generator honoring rate, pitch, pause & character_ids."""
     project_dir = _resolve_project_dir(project_id)
-    project = get_project(project_id)
-    if project is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Project '{project_id}' not found.",
-        )
-
-    scene = get_scene(project_id=project_id, scene_number=scene_number)
-    if scene is None:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Scene {scene_number} not found in project '{project_id}'.",
-        )
-
-    characters = list_characters(project_id)
-    voice_preset = next(
-        (str(c["voice_preset"]) for c in characters if c.get("voice_preset")),
-        None,
-    )
-
+    sn = int(scene["scene_number"])
     audio_dir = (project_dir / "audio").resolve()
     if project_dir not in audio_dir.parents:
-        raise HTTPException(status_code=400, detail="Invalid audio path.")
+        raise ValueError("Invalid audio path.")
     audio_dir.mkdir(parents=True, exist_ok=True)
 
-    clean_elevenlabs_key = (x_elevenlabs_key or "").strip()
-    narration_text = scene.get("narration") or scene.get("title") or f"Scene {scene_number}"
+    characters = list_characters(project_id)
+    allowed_ids = scene.get("character_ids") if isinstance(scene.get("character_ids"), list) else None
+    clean_el = (elevenlabs_key or "").strip()
+    narration_text = scene.get("narration") or scene.get("title") or f"Scene {sn}"
+    raw_pause = scene.get("dialogue_pause_seconds")
+    pause_seconds = max(0.0, min(2.0, float(raw_pause) if raw_pause is not None else 0.25))
 
     dialogue_lines = parse_dialogue_lines(narration_text)
-    speaker_lines = [entry for entry in dialogue_lines if entry.get("speaker")]
-    distinct_speakers = {str(entry["speaker"]).lower() for entry in speaker_lines}
+    speaker_lines = [e for e in dialogue_lines if e.get("speaker")]
+    distinct_speakers = {str(e["speaker"]).lower() for e in speaker_lines}
     use_multi_speaker = len(speaker_lines) >= 2 or len(distinct_speakers) >= 2
     single_dialogue_line = (
         dialogue_lines[0]
         if (len(dialogue_lines) == 1 and dialogue_lines[0].get("speaker"))
         else None
-    )
-    single_track_text = (
-        str(single_dialogue_line["line"]).strip()
-        if single_dialogue_line is not None
-        else narration_text
-    )
-    single_track_voice = (
-        resolve_voice_for_speaker(single_dialogue_line["speaker"], characters)
-        if single_dialogue_line is not None
-        else voice_preset
     )
 
     audio_info: dict[str, Any] | None = None
@@ -1289,55 +1358,31 @@ async def generate_scene_audio(
                 speaker_label = str(speaker).strip() if speaker else "narrator"
                 if speaker_label not in speakers_used:
                     speakers_used.append(speaker_label)
-                line_voice = resolve_voice_for_speaker(speaker, characters)
+                profile = resolve_voice_profile_for_speaker(
+                    speaker,
+                    characters,
+                    allowed_character_ids=allowed_ids,
+                )
+                seg_path, seg_info, fb_reason = _synthesize_line_with_profile(
+                    text=line_text,
+                    profile=profile,
+                    out_mp3=multi_tmp_dir / f"line_{idx:03d}.mp3",
+                    out_wav=multi_tmp_dir / f"line_{idx:03d}.wav",
+                    elevenlabs_key=clean_el,
+                )
+                segment_paths.append(str(seg_path))
+                providers_used.append(str(seg_info.get("provider") or "mock"))
+                if fb_reason:
+                    fallback_reasons.append(fb_reason)
 
-                if clean_elevenlabs_key:
-                    seg_file = multi_tmp_dir / f"line_{idx:03d}.mp3"
-                    try:
-                        el_provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
-                        seg_info = await asyncio.to_thread(
-                            el_provider.generate_narration,
-                            text=line_text,
-                            output_path=str(seg_file),
-                            voice_preset=line_voice,
-                        )
-                        segment_paths.append(str(seg_file))
-                        providers_used.append(str(seg_info.get("provider") or "elevenlabs"))
-                    except ValueError as exc:
-                        raise HTTPException(status_code=502, detail=str(exc)) from exc
-                else:
-                    seg_mp3 = multi_tmp_dir / f"line_{idx:03d}.mp3"
-                    try:
-                        edge_provider = EdgeTTSAudioProvider()
-                        seg_info = await edge_provider.generate_narration_async(
-                            text=line_text,
-                            output_path=str(seg_mp3),
-                            voice_preset=line_voice,
-                        )
-                        segment_paths.append(str(seg_mp3))
-                        providers_used.append(str(seg_info.get("provider") or "edge_tts"))
-                    except Exception as exc:
-                        fallback_reasons.append(str(exc))
-                        seg_wav = multi_tmp_dir / f"line_{idx:03d}.wav"
-                        mock_provider = MockAudioProvider()
-                        await asyncio.to_thread(
-                            mock_provider.generate_narration,
-                            text=line_text,
-                            output_path=str(seg_wav),
-                            voice_preset=line_voice,
-                        )
-                        segment_paths.append(str(seg_wav))
-                        providers_used.append("mock")
-
-            mp3_output = (audio_dir / f"scene_{scene_number}.mp3").resolve()
+            mp3_output = (audio_dir / f"scene_{sn}.mp3").resolve()
             if audio_dir not in mp3_output.parents:
-                raise HTTPException(status_code=400, detail="Invalid audio output path.")
-
+                raise ValueError("Invalid audio output path.")
             if segment_paths:
-                concat_ok = await asyncio.to_thread(
-                    concat_audio_segments,
+                concat_ok = concat_audio_segments(
                     segment_paths,
                     str(mp3_output),
+                    pause_seconds=pause_seconds,
                 )
                 if concat_ok:
                     output_file = mp3_output
@@ -1345,21 +1390,18 @@ async def generate_scene_audio(
                     primary_provider = (
                         unique_providers[0] if len(unique_providers) == 1 else "mixed"
                     )
-                    probed_dur = await asyncio.to_thread(
-                        probe_media_duration,
-                        output_file,
-                    )
                     audio_info = {
                         "status": "generated",
                         "provider": primary_provider,
                         "output_path": str(output_file),
-                        "duration_seconds": probed_dur,
+                        "duration_seconds": probe_media_duration(output_file),
                         "size_bytes": output_file.stat().st_size,
                         "speakers_used": speakers_used,
                         "lines_count": len(segment_paths),
+                        "pause_seconds": pause_seconds,
                         "message": (
                             f"Generated multi-speaker audio ({len(segment_paths)} lines across "
-                            f"{len(speakers_used)} speaker(s)) via {primary_provider}."
+                            f"{len(speakers_used)} speaker(s), {pause_seconds:.2f}s pause) via {primary_provider}."
                         ),
                     }
                     if fallback_reasons:
@@ -1372,56 +1414,33 @@ async def generate_scene_audio(
                     logger.warning(
                         "Multi-speaker concat failed for %s scene %s; falling back to single-track.",
                         project_id,
-                        scene_number,
+                        sn,
                     )
         finally:
             shutil.rmtree(multi_tmp_dir, ignore_errors=True)
 
-    # Single-block narration path (also handles single-line "Speaker: line" directly
-    # using the matched character voice without calling FFmpeg concat).
     if audio_info is None or output_file is None:
-        if clean_elevenlabs_key:
-            output_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
-            if audio_dir not in output_file.parents:
-                raise HTTPException(status_code=400, detail="Invalid audio output path.")
-            try:
-                provider = ElevenLabsAudioProvider(api_key=clean_elevenlabs_key)
-                audio_info = await asyncio.to_thread(
-                    provider.generate_narration,
-                    text=single_track_text,
-                    output_path=str(output_file),
-                    voice_preset=single_track_voice,
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=502, detail=str(exc)) from exc
-        else:
-            mp3_file = (audio_dir / f"scene_{scene_number}.mp3").resolve()
-            if audio_dir not in mp3_file.parents:
-                raise HTTPException(status_code=400, detail="Invalid audio output path.")
-            try:
-                edge_provider = EdgeTTSAudioProvider()
-                audio_info = await edge_provider.generate_narration_async(
-                    text=single_track_text,
-                    output_path=str(mp3_file),
-                    voice_preset=single_track_voice,
-                )
-                output_file = mp3_file
-            except Exception as exc:
-                fallback_reason = str(exc)
-                output_file = (audio_dir / f"scene_{scene_number}.wav").resolve()
-                if audio_dir not in output_file.parents:
-                    raise HTTPException(status_code=400, detail="Invalid audio output path.")
-                mock_provider = MockAudioProvider()
-                audio_info = await asyncio.to_thread(
-                    mock_provider.generate_narration,
-                    text=single_track_text,
-                    output_path=str(output_file),
-                    voice_preset=single_track_voice,
-                )
-                audio_info["fallback_reason"] = fallback_reason
-                audio_info["message"] = (
-                    f"edge-tts unavailable ({fallback_reason}); fell back to local mock WAV."
-                )
+        single_text = (
+            str(single_dialogue_line["line"]).strip()
+            if single_dialogue_line is not None
+            else narration_text
+        )
+        single_profile = resolve_voice_profile_for_speaker(
+            single_dialogue_line["speaker"] if single_dialogue_line is not None else None,
+            characters,
+            allowed_character_ids=allowed_ids,
+        )
+        out_mp3 = (audio_dir / f"scene_{sn}.mp3").resolve()
+        out_wav = (audio_dir / f"scene_{sn}.wav").resolve()
+        if audio_dir not in out_mp3.parents or audio_dir not in out_wav.parents:
+            raise ValueError("Invalid audio output path.")
+        output_file, audio_info, _ = _synthesize_line_with_profile(
+            text=single_text,
+            profile=single_profile,
+            out_mp3=out_mp3,
+            out_wav=out_wav,
+            elevenlabs_key=clean_el,
+        )
         if multi_concat_error and audio_info is not None:
             existing_reason = audio_info.get("fallback_reason")
             audio_info["fallback_reason"] = (
@@ -1437,36 +1456,54 @@ async def generate_scene_audio(
             audio_info["lines_count"] = 1
 
     if audio_info.get("duration_seconds") is None:
-        audio_info["duration_seconds"] = await asyncio.to_thread(
-            probe_media_duration,
-            output_file,
-        )
+        audio_info["duration_seconds"] = probe_media_duration(output_file)
 
-    _remove_superseded_files(
-        audio_dir,
-        f"scene_{scene_number}",
-        output_file,
-        (".mp3", ".wav"),
-    )
-
-    relative_audio_path = output_file.relative_to(REPO_ROOT).as_posix()
+    _remove_superseded_files(audio_dir, f"scene_{sn}", output_file, (".mp3", ".wav"))
+    rel = output_file.relative_to(REPO_ROOT).as_posix()
     updated_scene = update_scene_audio(
         project_id=project_id,
-        scene_number=scene_number,
-        audio_path=relative_audio_path,
+        scene_number=sn,
+        audio_path=rel,
         audio_duration_seconds=audio_info.get("duration_seconds"),
     )
-    if updated_scene is None:
+    audio_info["output_path"] = rel
+    return {"audio": audio_info, "scene": updated_scene}
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/audio")
+async def generate_scene_audio(
+    project_id: str,
+    scene_number: int,
+    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+) -> dict[str, Any]:
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scene = get_scene(project_id=project_id, scene_number=scene_number)
+    if scene is None:
         raise HTTPException(
             status_code=404,
             detail=f"Scene {scene_number} not found in project '{project_id}'.",
         )
-    audio_info["output_path"] = relative_audio_path
-
-    return {
-        "audio": audio_info,
-        "scene": updated_scene,
-    }
+    try:
+        result = await asyncio.to_thread(
+            _synthesize_scene_audio_sync,
+            project_id,
+            scene,
+            x_elevenlabs_key,
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        status = 502 if "ElevenLabs" in msg else 400
+        raise HTTPException(status_code=status, detail=msg) from exc
+    if result.get("scene") is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Scene {scene_number} not found in project '{project_id}'.",
+        )
+    return result
 
 
 @app.get("/projects/{project_id}/audio/{filename}")
@@ -1629,9 +1666,11 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
 
     repo_root = REPO_ROOT.resolve()
     raw_scenes = list_scenes(project_id)
+    all_sfx = list_sfx_events(project_id)
     resolved_scenes: list[dict[str, Any]] = []
     for scene in raw_scenes:
         entry = dict(scene)
+        sn = int(entry.get("scene_number") or 0)
         raw_clip = entry.get("clip_path")
         if raw_clip:
             clip_candidate = (repo_root / str(raw_clip)).resolve()
@@ -1644,6 +1683,7 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
             entry["audio_path"] = (
                 str(audio_candidate) if repo_root in audio_candidate.parents else None
             )
+        entry["sfx_events"] = _resolve_scene_sfx_events(all_sfx, sn, repo_root)
         resolved_scenes.append(entry)
 
     exports_dir = (project_dir / "exports").resolve()
@@ -1666,11 +1706,19 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
         scenes=resolved_scenes,
         output_path=str(output_file),
         music_path=resolved_music_path,
-        music_volume=float(project.get("music_volume") or 0.15),
+        music_volume=float(project.get("music_volume") if project.get("music_volume") is not None else 0.15),
+        music_start_sec=float(project.get("music_start_sec") or 0.0),
+        music_end_sec=project.get("music_end_sec"),
+        music_fade_in_sec=float(project.get("music_fade_in_sec") if project.get("music_fade_in_sec") is not None else 0.5),
+        music_fade_out_sec=float(project.get("music_fade_out_sec") if project.get("music_fade_out_sec") is not None else 1.5),
+        music_loop=bool(project.get("music_loop", True)),
+        music_ducking_enabled=bool(project.get("music_ducking_enabled", True)),
+        music_duck_amount=float(project.get("music_duck_amount") if project.get("music_duck_amount") is not None else 0.65),
     )
 
     updated_project = project
     if export_result.get("assembled"):
+        _write_project_credits_file(project_id, exports_dir)
         relative_export_path = output_file.relative_to(REPO_ROOT).as_posix()
         saved = update_project_final_video(
             project_id=project_id,
@@ -1684,6 +1732,18 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
         "export": export_result,
         "project": updated_project,
     }
+
+
+@app.get("/projects/{project_id}/exports/credits.txt")
+async def get_export_credits(project_id: str) -> Response:
+    project_dir = _resolve_project_dir(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    credits_file = (project_dir / "exports" / "credits.txt").resolve()
+    if project_dir not in credits_file.parents or not credits_file.is_file():
+        text = _build_credits_text(list_audio_licenses(project_id))
+        return Response(content=text, media_type="text/plain; charset=utf-8")
+    return FileResponse(credits_file, media_type="text/plain; charset=utf-8")
 
 
 @app.get("/projects/{project_id}/exports/{filename}")
@@ -1733,6 +1793,9 @@ class SceneUpdateRequest(BaseModel):
     duration_seconds: int | None = Field(default=None, ge=1, le=60)
     character_ids: list[int] | None = None
     effects: dict[str, Any] | None = None
+    dialogue_pause_seconds: float | None = Field(default=None, ge=0.0, le=2.0)
+    music_path: str | None = None
+    music_volume: float | None = Field(default=None, ge=0.0, le=1.0)
 
 
 class SceneReorderRequest(BaseModel):
@@ -2594,88 +2657,7 @@ def _worker_generate_audio(
     scene: dict[str, Any],
     elevenlabs_key: str | None = None,
 ) -> dict[str, Any]:
-    project_dir = _resolve_project_dir(project_id)
-    sn = int(scene["scene_number"])
-    audio_dir = (project_dir / "audio").resolve()
-    audio_dir.mkdir(parents=True, exist_ok=True)
-    characters = list_characters(project_id)
-    narration = scene.get("narration") or scene.get("title") or f"Scene {sn}"
-    voice_preset = next((str(c["voice_preset"]) for c in characters if c.get("voice_preset")), None)
-    clean_el = (elevenlabs_key or "").strip()
-
-    dialogue_lines = parse_dialogue_lines(narration)
-    speaker_lines = [e for e in dialogue_lines if e.get("speaker")]
-    use_multi = len(speaker_lines) >= 2 or len({str(e["speaker"]).lower() for e in speaker_lines}) >= 2
-    output_file: Path | None = None
-    audio_info: dict[str, Any] | None = None
-
-    if use_multi:
-        tmp_dir = Path(tempfile.mkdtemp(prefix=".tts_job_", dir=str(audio_dir)))
-        seg_paths: list[str] = []
-        try:
-            for idx, entry in enumerate(dialogue_lines, start=1):
-                line_text = str(entry.get("line") or "").strip()
-                if not line_text:
-                    continue
-                voice = resolve_voice_for_speaker(entry.get("speaker"), characters)
-                if clean_el:
-                    seg_file = tmp_dir / f"line_{idx:03d}.mp3"
-                    ElevenLabsAudioProvider(api_key=clean_el).generate_narration(
-                        line_text, str(seg_file), voice_preset=voice
-                    )
-                    seg_paths.append(str(seg_file))
-                else:
-                    try:
-                        seg_file = tmp_dir / f"line_{idx:03d}.mp3"
-                        EdgeTTSAudioProvider().generate_narration(
-                            line_text, str(seg_file), voice_preset=voice
-                        )
-                        seg_paths.append(str(seg_file))
-                    except Exception:
-                        seg_file = tmp_dir / f"line_{idx:03d}.wav"
-                        MockAudioProvider().generate_narration(
-                            line_text, str(seg_file), voice_preset=voice
-                        )
-                        seg_paths.append(str(seg_file))
-            mp3_out = (audio_dir / f"scene_{sn}.mp3").resolve()
-            if seg_paths and concat_audio_segments(seg_paths, str(mp3_out)):
-                output_file = mp3_out
-                audio_info = {
-                    "provider": "elevenlabs" if clean_el else "edge_tts",
-                    "duration_seconds": probe_media_duration(mp3_out),
-                }
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-
-    if output_file is None or audio_info is None:
-        single_line = dialogue_lines[0] if len(dialogue_lines) == 1 and dialogue_lines[0].get("speaker") else None
-        text = str(single_line["line"]).strip() if single_line else narration
-        voice = resolve_voice_for_speaker(single_line["speaker"], characters) if single_line else voice_preset
-        if clean_el:
-            output_file = (audio_dir / f"scene_{sn}.mp3").resolve()
-            audio_info = ElevenLabsAudioProvider(api_key=clean_el).generate_narration(
-                text, str(output_file), voice_preset=voice
-            )
-        else:
-            mp3_out = (audio_dir / f"scene_{sn}.mp3").resolve()
-            try:
-                audio_info = EdgeTTSAudioProvider().generate_narration(
-                    text, str(mp3_out), voice_preset=voice
-                )
-                output_file = mp3_out
-            except Exception:
-                output_file = (audio_dir / f"scene_{sn}.wav").resolve()
-                audio_info = MockAudioProvider().generate_narration(
-                    text, str(output_file), voice_preset=voice
-                )
-
-    dur = audio_info.get("duration_seconds")
-    if dur is None:
-        dur = probe_media_duration(output_file)
-    _remove_superseded_files(audio_dir, f"scene_{sn}", output_file, (".mp3", ".wav"))
-    rel = output_file.relative_to(REPO_ROOT).as_posix()
-    updated = update_scene_audio(project_id, sn, rel, audio_duration_seconds=dur)
-    return {"audio": audio_info, "scene": updated}
+    return _synthesize_scene_audio_sync(project_id, scene, elevenlabs_key=elevenlabs_key)
 
 
 def _worker_render_scene(
@@ -2762,29 +2744,41 @@ def _worker_export_project(project_id: str, on_process: Any = None) -> dict[str,
     project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id) or {}
     repo_root = REPO_ROOT.resolve()
+    all_sfx = list_sfx_events(project_id)
     resolved_scenes: list[dict[str, Any]] = []
     for scene in list_scenes(project_id):
         entry = dict(scene)
+        sn = int(entry.get("scene_number") or 0)
         for field in ("clip_path", "audio_path"):
             raw = entry.get(field)
             if raw:
                 cand = (repo_root / str(raw)).resolve()
                 entry[field] = str(cand) if repo_root in cand.parents else None
+        entry["sfx_events"] = _resolve_scene_sfx_events(all_sfx, sn, repo_root)
         resolved_scenes.append(entry)
     music_file: str | None = None
     if project.get("music_path"):
         cand = (repo_root / str(project["music_path"])).resolve()
         if repo_root in cand.parents and cand.is_file():
             music_file = str(cand)
-    out_file = (project_dir / "exports" / "final.mp4").resolve()
+    exports_dir = (project_dir / "exports").resolve()
+    out_file = (exports_dir / "final.mp4").resolve()
     res = assemble_final_video(
         resolved_scenes,
         str(out_file),
         music_path=music_file,
-        music_volume=float(project.get("music_volume") or 0.15),
+        music_volume=float(project.get("music_volume") if project.get("music_volume") is not None else 0.15),
+        music_start_sec=float(project.get("music_start_sec") or 0.0),
+        music_end_sec=project.get("music_end_sec"),
+        music_fade_in_sec=float(project.get("music_fade_in_sec") if project.get("music_fade_in_sec") is not None else 0.5),
+        music_fade_out_sec=float(project.get("music_fade_out_sec") if project.get("music_fade_out_sec") is not None else 1.5),
+        music_loop=bool(project.get("music_loop", True)),
+        music_ducking_enabled=bool(project.get("music_ducking_enabled", True)),
+        music_duck_amount=float(project.get("music_duck_amount") if project.get("music_duck_amount") is not None else 0.65),
         on_process=on_process,
     )
     if res.get("assembled"):
+        _write_project_credits_file(project_id, exports_dir)
         rel = out_file.relative_to(REPO_ROOT).as_posix()
         update_project_final_video(project_id, rel)
         res["output_path"] = rel
@@ -3887,3 +3881,305 @@ async def remove_project_asset(project_id: str, asset_id: int) -> dict[str, Any]
             except OSError as exc:
                 logger.warning("Failed removing asset file %s: %s", raw, exc)
     return {"deleted": True, "asset_id": asset_id}
+
+
+# ===========================================================================
+# Milestone E — Music Controls, Ducking, SFX Timeline & Audio Licensing
+# ===========================================================================
+
+SFX_CATEGORIES = {
+    "impact",
+    "footsteps",
+    "rain",
+    "wind",
+    "door",
+    "movement",
+    "environment",
+    "custom",
+}
+
+
+class MusicSettingsRequest(BaseModel):
+    music_volume: float | None = Field(default=None, ge=0.0, le=1.0)
+    music_start_sec: float | None = Field(default=None, ge=0.0)
+    music_end_sec: float | None = None
+    music_fade_in_sec: float | None = Field(default=None, ge=0.0, le=15.0)
+    music_fade_out_sec: float | None = Field(default=None, ge=0.0, le=15.0)
+    music_loop: bool | None = None
+    music_ducking_enabled: bool | None = None
+    music_duck_amount: float | None = Field(default=None, ge=0.1, le=0.95)
+
+
+class SfxUpdateRequest(BaseModel):
+    scene_number: int | None = Field(default=None, ge=1)
+    shot_id: int | None = None
+    category: str | None = None
+    label: str | None = None
+    start_seconds: float | None = Field(default=None, ge=0.0)
+    volume: float | None = Field(default=None, ge=0.0, le=1.5)
+    fade_in_sec: float | None = Field(default=None, ge=0.0, le=10.0)
+    fade_out_sec: float | None = Field(default=None, ge=0.0, le=10.0)
+
+
+class AudioLicenseCreateRequest(BaseModel):
+    media_role: str = Field(..., min_length=1)
+    file_path: str | None = None
+    original_filename: str | None = None
+    source: str | None = None
+    creator: str | None = None
+    license_type: str = "unknown"
+    usage_restrictions: str | None = None
+    attribution_text: str | None = None
+
+
+class AudioLicenseUpdateRequest(BaseModel):
+    media_role: str | None = None
+    file_path: str | None = None
+    original_filename: str | None = None
+    source: str | None = None
+    creator: str | None = None
+    license_type: str | None = None
+    usage_restrictions: str | None = None
+    attribution_text: str | None = None
+
+
+def _resolve_scene_sfx_events(
+    all_sfx: list[dict[str, Any]],
+    scene_number: int,
+    repo_root: Path,
+) -> list[dict[str, Any]]:
+    resolved: list[dict[str, Any]] = []
+    for ev in all_sfx:
+        if int(ev.get("scene_number") or 0) != scene_number:
+            continue
+        raw = ev.get("file_path")
+        if not raw:
+            continue
+        cand = (repo_root / str(raw)).resolve()
+        if repo_root in cand.parents and cand.is_file():
+            copy_ev = dict(ev)
+            copy_ev["file_path"] = str(cand)
+            resolved.append(copy_ev)
+    return resolved
+
+
+def _build_credits_text(licenses: list[dict[str, Any]]) -> str:
+    if not licenses:
+        return "No audio license records saved for this project.\n"
+    lines = ["Audio Credits & Licensing Records", "=" * 34, ""]
+    for lic in licenses:
+        name = lic.get("original_filename") or lic.get("file_path") or "(unnamed asset)"
+        role = str(lic.get("media_role") or "audio").upper()
+        lines.append(f"[{role}] {name}")
+        if lic.get("creator"):
+            lines.append(f"  Creator: {lic['creator']}")
+        if lic.get("source"):
+            lines.append(f"  Source: {lic['source']}")
+        lines.append(f"  License: {lic.get('license_type') or 'unknown'}")
+        if lic.get("usage_restrictions"):
+            lines.append(f"  Restrictions: {lic['usage_restrictions']}")
+        if lic.get("attribution_text"):
+            lines.append(f"  Attribution: {lic['attribution_text']}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _write_project_credits_file(project_id: str, exports_dir: Path) -> None:
+    licenses = list_audio_licenses(project_id)
+    if not licenses:
+        return
+    try:
+        exports_dir.mkdir(parents=True, exist_ok=True)
+        credits_file = (exports_dir / "credits.txt").resolve()
+        if exports_dir in credits_file.parents:
+            credits_file.write_text(_build_credits_text(licenses), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Failed writing credits.txt for %s: %s", project_id, exc)
+
+
+@app.patch("/projects/{project_id}/music/settings")
+async def patch_project_music_settings(
+    project_id: str,
+    payload: MusicSettingsRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    updated = update_project_music_settings(project_id, **updates)
+    return updated  # type: ignore[return-value]
+
+
+@app.get("/projects/{project_id}/music/media/{filename}")
+async def get_project_music_media(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_name = _validate_filename(filename)
+    music_dir = (project_dir / "music").resolve()
+    target = (music_dir / safe_name).resolve()
+    if music_dir not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="Music file not found.")
+    media_type = "audio/mpeg" if target.suffix.lower() == ".mp3" else "audio/wav"
+    return FileResponse(target, media_type=media_type)
+
+
+@app.get("/projects/{project_id}/sfx")
+async def get_project_sfx(
+    project_id: str,
+    scene_number: int | None = None,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_sfx_events(project_id, scene_number=scene_number)
+
+
+@app.post("/projects/{project_id}/sfx/upload", status_code=201)
+async def upload_project_sfx_event(
+    project_id: str,
+    file: UploadFile = File(...),
+    scene_number: int = Form(...),
+    shot_id: int | None = Form(default=None),
+    category: str = Form(default="custom"),
+    label: str | None = Form(default=None),
+    start_seconds: float = Form(default=0.0),
+    volume: float = Form(default=0.6),
+    fade_in_sec: float = Form(default=0.0),
+    fade_out_sec: float = Form(default=0.0),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        if get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+        if scene_number < 1 or get_scene(project_id, scene_number) is None:
+            raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded SFX file must have a filename.")
+        safe_name = Path(file.filename).name
+        ext = Path(safe_name).suffix.lower()
+        if ext not in AUDIO_UPLOAD_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .mp3 and .wav SFX files are allowed.")
+        data = await file.read()
+        ok, reason = _validate_audio_upload_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        cat = (category or "custom").strip().lower()
+        if cat not in SFX_CATEGORIES:
+            cat = "custom"
+        sfx_dir = (project_dir / "sfx").resolve()
+        sfx_dir.mkdir(parents=True, exist_ok=True)
+        dest = (sfx_dir / f"sfx_{uuid.uuid4().hex[:12]}{ext}").resolve()
+        _atomic_write_bytes(dest, data, prefix=".sfx_")
+        rel = dest.relative_to(REPO_ROOT).as_posix()
+        return add_sfx_event(
+            project_id=project_id,
+            scene_number=scene_number,
+            file_path=rel,
+            shot_id=shot_id,
+            original_filename=safe_name,
+            category=cat,
+            label=_clean_optional_text(label),
+            start_seconds=start_seconds,
+            volume=volume,
+            fade_in_sec=fade_in_sec,
+            fade_out_sec=fade_out_sec,
+        )
+    finally:
+        await file.close()
+
+
+@app.patch("/projects/{project_id}/sfx/{sfx_id}")
+async def edit_project_sfx_event(
+    project_id: str,
+    sfx_id: int,
+    payload: SfxUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    updates = payload.model_dump(exclude_unset=True)
+    if "category" in updates and updates["category"] is not None:
+        cat = str(updates["category"]).strip().lower()
+        updates["category"] = cat if cat in SFX_CATEGORIES else "custom"
+    updated = update_sfx_event(project_id, sfx_id, **updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"SFX event {sfx_id} not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/sfx/{sfx_id}")
+async def remove_project_sfx_event(project_id: str, sfx_id: int) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    deleted = delete_sfx_event(project_id, sfx_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"SFX event {sfx_id} not found.")
+    raw = deleted.get("file_path")
+    if raw:
+        cand = (REPO_ROOT.resolve() / str(raw)).resolve()
+        if project_dir in cand.parents and cand.is_file():
+            try:
+                cand.unlink()
+            except OSError as exc:
+                logger.warning("Failed removing SFX file %s: %s", raw, exc)
+    return {"deleted": True, "sfx_id": sfx_id}
+
+
+@app.get("/projects/{project_id}/sfx/media/{filename}")
+async def get_project_sfx_media(project_id: str, filename: str) -> FileResponse:
+    project_dir = _resolve_project_dir(project_id)
+    safe_name = _validate_filename(filename)
+    sfx_dir = (project_dir / "sfx").resolve()
+    target = (sfx_dir / safe_name).resolve()
+    if sfx_dir not in target.parents or not target.is_file():
+        raise HTTPException(status_code=404, detail="SFX file not found.")
+    media_type = "audio/mpeg" if target.suffix.lower() == ".mp3" else "audio/wav"
+    return FileResponse(target, media_type=media_type)
+
+
+@app.get("/projects/{project_id}/audio/licenses")
+async def get_project_audio_licenses(project_id: str) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_audio_licenses(project_id)
+
+
+@app.post("/projects/{project_id}/audio/licenses", status_code=201)
+async def create_project_audio_license(
+    project_id: str,
+    payload: AudioLicenseCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return add_audio_license(
+        project_id=project_id,
+        media_role=payload.media_role,
+        file_path=_clean_optional_text(payload.file_path),
+        original_filename=_clean_optional_text(payload.original_filename),
+        source=_clean_optional_text(payload.source),
+        creator=_clean_optional_text(payload.creator),
+        license_type=payload.license_type,
+        usage_restrictions=_clean_optional_text(payload.usage_restrictions),
+        attribution_text=_clean_optional_text(payload.attribution_text),
+    )
+
+
+@app.patch("/projects/{project_id}/audio/licenses/{license_id}")
+async def edit_project_audio_license(
+    project_id: str,
+    license_id: int,
+    payload: AudioLicenseUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    updates = payload.model_dump(exclude_unset=True)
+    updated = update_audio_license(project_id, license_id, **updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Audio license {license_id} not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/audio/licenses/{license_id}")
+async def remove_project_audio_license(project_id: str, license_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    deleted = delete_audio_license(project_id, license_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Audio license {license_id} not found.")
+    return {"deleted": True, "license_id": license_id}

@@ -412,6 +412,10 @@ class StudioApiClient {
     required String name,
     required String description,
     String? voicePreset,
+    String? voiceRate,
+    String? voicePitch,
+    String? voiceLanguage,
+    String? voiceProvider,
     String? referenceImagePath,
     String? bodyType,
     String? height,
@@ -435,6 +439,10 @@ class StudioApiClient {
               'name': name,
               'description': description,
               'voice_preset': cleanOpt(voicePreset),
+              'voice_rate': ?cleanOpt(voiceRate),
+              'voice_pitch': ?cleanOpt(voicePitch),
+              'voice_language': ?cleanOpt(voiceLanguage),
+              'voice_provider': ?cleanOpt(voiceProvider),
               'reference_image_path': cleanOpt(referenceImagePath),
               'body_type': cleanOpt(bodyType),
               'height': cleanOpt(height),
@@ -674,11 +682,17 @@ class StudioApiClient {
   Future<Uint8List> previewVoice(
     String voicePreset, {
     String? text,
+    String? rate,
+    String? pitch,
+    String? provider,
   }) async {
     final trimmedText = text?.trim();
     final body = <String, dynamic>{
       'voice_preset': voicePreset,
       'text': (trimmedText == null || trimmedText.isEmpty) ? null : trimmedText,
+      'rate': ?rate,
+      'pitch': ?pitch,
+      'provider': ?provider,
     };
 
     try {
@@ -2139,6 +2153,236 @@ class StudioApiClient {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiException(
         _extractErrorDetail(response, 'Failed to delete asset.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  // =========================================================================
+  // Milestone E API Methods — Audio Providers, Music Settings, SFX & Licenses
+  // =========================================================================
+
+  String musicMediaUrl(String projectId, String filename, {int? version}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/music/media/${Uri.encodeComponent(filename)}';
+    return version == null ? base : '$base?v=$version';
+  }
+
+  String sfxMediaUrl(String projectId, String filename) =>
+      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/sfx/media/${Uri.encodeComponent(filename)}';
+
+  String exportCreditsUrl(String projectId) =>
+      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/exports/credits.txt';
+
+  Future<List<AudioProviderInfo>> listAudioProviders() async {
+    final response = await _client
+        .get(_endpoint('/system/audio-providers'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load audio providers.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final raw = decoded['audio_providers'];
+    return raw is List
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(AudioProviderInfo.fromJson)
+            .toList()
+        : const <AudioProviderInfo>[];
+  }
+
+  Future<StudioProject> updateMusicSettings({
+    required String projectId,
+    required Map<String, dynamic> settings,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/music/settings',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(settings),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update music settings.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioProject.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<List<SfxEvent>> listSfxEvents({
+    required String projectId,
+    int? sceneNumber,
+  }) async {
+    final uri = _endpoint(
+      '/projects/${Uri.encodeComponent(projectId)}/sfx',
+    ).replace(
+      queryParameters: sceneNumber != null
+          ? <String, String>{'scene_number': sceneNumber.toString()}
+          : null,
+    );
+    final response =
+        await _client.get(uri).timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load SFX events.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /sfx.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(SfxEvent.fromJson)
+        .toList();
+  }
+
+  Future<SfxEvent> uploadSfxEvent({
+    required String projectId,
+    required String filePath,
+    required int sceneNumber,
+    String category = 'custom',
+    String? label,
+    double startSeconds = 0.0,
+    double volume = 0.6,
+    double fadeInSec = 0.0,
+    double fadeOutSec = 0.0,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint('/projects/${Uri.encodeComponent(projectId)}/sfx/upload'),
+    );
+    request.fields['scene_number'] = sceneNumber.toString();
+    request.fields['category'] = category;
+    request.fields['start_seconds'] = startSeconds.toString();
+    request.fields['volume'] = volume.toString();
+    request.fields['fade_in_sec'] = fadeInSec.toString();
+    request.fields['fade_out_sec'] = fadeOutSec.toString();
+    if (label != null && label.trim().isNotEmpty) {
+      request.fields['label'] = label.trim();
+    }
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to upload SFX.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return SfxEvent.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteSfxEvent({
+    required String projectId,
+    required int sfxId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/sfx/$sfxId',
+          ),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete SFX.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<List<AudioLicenseRecord>> listAudioLicenses(String projectId) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/audio/licenses',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load audio licenses.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /audio/licenses.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(AudioLicenseRecord.fromJson)
+        .toList();
+  }
+
+  Future<AudioLicenseRecord> addAudioLicense({
+    required String projectId,
+    required String mediaRole,
+    String? originalFilename,
+    String? filePath,
+    String? source,
+    String? creator,
+    String licenseType = 'unknown',
+    String? usageRestrictions,
+    String? attributionText,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/audio/licenses',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'media_role': mediaRole,
+            'original_filename': ?originalFilename,
+            'file_path': ?filePath,
+            'source': ?source,
+            'creator': ?creator,
+            'license_type': licenseType,
+            'usage_restrictions': ?usageRestrictions,
+            'attribution_text': ?attributionText,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to save audio license.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return AudioLicenseRecord.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteAudioLicense({
+    required String projectId,
+    required int licenseId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/audio/licenses/$licenseId',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete audio license.'),
         statusCode: response.statusCode,
       );
     }

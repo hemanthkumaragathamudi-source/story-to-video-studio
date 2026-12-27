@@ -746,11 +746,146 @@ def render_shots_to_scene_clip(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def build_music_filter_graph(
+    *,
+    total_duration: float,
+    music_volume: float = 0.15,
+    music_start_sec: float = 0.0,
+    music_end_sec: float | None = None,
+    music_fade_in_sec: float = 0.5,
+    music_fade_out_sec: float = 1.5,
+    ducking_enabled: bool = True,
+    duck_amount: float = 0.65,
+) -> str:
+    """Build FFmpeg filter_complex for trimmed/faded/optionally ducked background music."""
+    vol = max(0.0, min(1.0, float(music_volume)))
+    start = max(0.0, float(music_start_sec))
+    trim_parts: list[str] = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+    if music_end_sec is not None and float(music_end_sec) > start:
+        trim_parts.append(f"atrim=start={start:.3f}:end={float(music_end_sec):.3f}")
+        trim_parts.append("asetpts=PTS-STARTPTS")
+    elif start > 0.0:
+        trim_parts.append(f"atrim=start={start:.3f}")
+        trim_parts.append("asetpts=PTS-STARTPTS")
+
+    trim_parts.append(f"volume={vol:.3f}")
+    dur = max(0.5, float(total_duration))
+    fi = max(0.0, min(float(music_fade_in_sec), dur / 2.0))
+    fo = max(0.0, min(float(music_fade_out_sec), dur / 2.0))
+    if fi > 0.0:
+        trim_parts.append(f"afade=t=in:st=0:d={fi:.3f}")
+    if fo > 0.0 and dur > fo:
+        trim_parts.append(f"afade=t=out:st={max(0.0, dur - fo):.3f}:d={fo:.3f}")
+
+    bg_chain = f"[1:a]{','.join(trim_parts)}[bg]"
+    if ducking_enabled:
+        amt = max(0.1, min(0.95, float(duck_amount)))
+        ratio = round(2.0 + amt * 8.0, 2)  # 2.8 .. 9.6
+        threshold = round(max(0.015, 0.06 - amt * 0.04), 3)
+        return (
+            f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=2[dlg][sc];"
+            f"{bg_chain};"
+            f"[bg][sc]sidechaincompress=threshold={threshold:.3f}:ratio={ratio:.2f}:attack=80:release=450[bgduck];"
+            f"[dlg][bgduck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+        )
+    return (
+        f"[0:a]aformat=sample_rates=48000:channel_layouts=stereo[dlg];"
+        f"{bg_chain};"
+        f"[dlg][bg]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]"
+    )
+
+
+def mix_sfx_events_into_segment(
+    ffmpeg_bin: str,
+    segment_path: Path,
+    sfx_events: list[dict[str, Any]],
+    output_path: Path,
+    *,
+    segment_duration: float,
+    on_process: ProcessCallback | None = None,
+) -> tuple[bool, str | None]:
+    """Mix one or more timed scene SFX events onto a normalized segment using adelay + amix."""
+    valid_events: list[tuple[dict[str, Any], Path]] = []
+    for ev in sfx_events:
+        raw_path = ev.get("file_path")
+        if not raw_path:
+            continue
+        p = Path(str(raw_path))
+        if p.is_file() and p.stat().st_size > 0:
+            valid_events.append((ev, p))
+    if not valid_events:
+        return False, None
+
+    cmd = [ffmpeg_bin, "-y", "-i", str(segment_path)]
+    chains: list[str] = ["[0:a]aformat=sample_rates=48000:channel_layouts=stereo[base]"]
+    mix_labels: list[str] = ["[base]"]
+
+    for idx, (ev, p) in enumerate(valid_events, start=1):
+        cmd.extend(["-i", str(p)])
+        delay_ms = max(0, int(round(float(ev.get("start_seconds") or 0.0) * 1000.0)))
+        vol = max(0.0, min(1.5, float(ev.get("volume") if ev.get("volume") is not None else 0.6)))
+        fi = max(0.0, float(ev.get("fade_in_sec") or 0.0))
+        fo = max(0.0, float(ev.get("fade_out_sec") or 0.0))
+        parts = [f"aformat=sample_rates=48000:channel_layouts=stereo", f"volume={vol:.3f}"]
+        if fi > 0.0:
+            parts.append(f"afade=t=in:st=0:d={fi:.3f}")
+        if fo > 0.0:
+            ev_dur = probe_media_duration(p) or segment_duration
+            if ev_dur > fo:
+                parts.append(f"afade=t=out:st={max(0.0, ev_dur - fo):.3f}:d={fo:.3f}")
+        if delay_ms > 0:
+            parts.append(f"adelay={delay_ms}|{delay_ms}")
+        label = f"[sfx{idx}]"
+        chains.append(f"[{idx}:a]{','.join(parts)}{label}")
+        mix_labels.append(label)
+
+    chains.append(
+        f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:dropout_transition=2:normalize=0[aout]"
+    )
+    cmd.extend(
+        [
+            "-filter_complex",
+            ";".join(chains),
+            "-map",
+            "0:v",
+            "-map",
+            "[aout]",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(output_path),
+        ]
+    )
+    try:
+        res = _run_ffmpeg(cmd, timeout=120, on_process=on_process)
+        if res.returncode == 0 and output_path.is_file() and output_path.stat().st_size > 0:
+            return True, None
+        return False, f"SFX mix exited {res.returncode}: {_stderr_tail(res.stderr)}"
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"SFX mix failed: {exc}"
+
+
 def assemble_final_video(
     scenes: list[dict[str, Any]],
     output_path: str,
     music_path: str | None = None,
     music_volume: float = 0.15,
+    music_start_sec: float = 0.0,
+    music_end_sec: float | None = None,
+    music_fade_in_sec: float = 0.5,
+    music_fade_out_sec: float = 1.5,
+    music_loop: bool = True,
+    music_ducking_enabled: bool = True,
+    music_duck_amount: float = 0.65,
     on_process: ProcessCallback | None = None,
 ) -> dict[str, Any]:
     """Normalize and concatenate rendered scene clips (plus optional audio) into one MP4.
@@ -982,6 +1117,25 @@ def assemble_final_video(
                     "details": _stderr_tail(seg_result.stderr),
                 }
 
+            scene_sfx_events = scene.get("sfx_events") or []
+            sfx_mixed = False
+            if isinstance(scene_sfx_events, list) and scene_sfx_events:
+                sfx_out = tmp_dir / f"segment_{index:04d}_sfx.mp4"
+                seg_dur = probe_media_duration(segment_file) or float(v_dur or 3.0)
+                ok_sfx, sfx_err = mix_sfx_events_into_segment(
+                    ffmpeg_bin,
+                    segment_file,
+                    scene_sfx_events,
+                    sfx_out,
+                    segment_duration=seg_dur,
+                    on_process=on_process,
+                )
+                if ok_sfx:
+                    segment_file = sfx_out
+                    sfx_mixed = True
+                elif sfx_err:
+                    logger.warning("Scene %s SFX mix skipped: %s", scene_num, sfx_err)
+
             segment_paths.append(segment_file)
             segments_meta.append(
                 {
@@ -990,6 +1144,7 @@ def assemble_final_video(
                     "audio_duration": a_dur,
                     "extended_by_seconds": round(extended_by, 3),
                     "used_audio": audio_file is not None,
+                    "sfx_mixed": sfx_mixed,
                 }
             )
 
@@ -1050,40 +1205,57 @@ def assemble_final_video(
             and tmp_final.stat().st_size > 0
         ):
             music_mixed = False
+            music_warning: str | None = None
             if music_path:
                 music_file = Path(str(music_path))
-                if music_file.is_file() and music_file.stat().st_size > 0:
-                    vol = max(0.0, min(1.0, float(music_volume)))
+                if not music_file.is_file() or music_file.stat().st_size == 0:
+                    music_warning = f"Background music file missing or empty: {music_file.name}"
+                else:
+                    total_dur_for_mix = probe_media_duration(tmp_final) or 5.0
+                    fc = build_music_filter_graph(
+                        total_duration=total_dur_for_mix,
+                        music_volume=music_volume,
+                        music_start_sec=music_start_sec,
+                        music_end_sec=music_end_sec,
+                        music_fade_in_sec=music_fade_in_sec,
+                        music_fade_out_sec=music_fade_out_sec,
+                        ducking_enabled=music_ducking_enabled,
+                        duck_amount=music_duck_amount,
+                    )
                     tmp_with_music = tmp_dir / "final_with_music.mp4"
                     mix_cmd = [
                         ffmpeg_bin,
                         "-y",
                         "-i",
                         str(tmp_final),
-                        "-stream_loop",
-                        "-1",
-                        "-i",
-                        str(music_file),
-                        "-filter_complex",
-                        f"[1:a]volume={vol:.3f}[bg];[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[aout]",
-                        "-map",
-                        "0:v",
-                        "-map",
-                        "[aout]",
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-ar",
-                        "48000",
-                        "-ac",
-                        "2",
-                        "-b:a",
-                        "128k",
-                        "-movflags",
-                        "+faststart",
-                        str(tmp_with_music),
                     ]
+                    if music_loop:
+                        mix_cmd.extend(["-stream_loop", "-1"])
+                    mix_cmd.extend(
+                        [
+                            "-i",
+                            str(music_file),
+                            "-filter_complex",
+                            fc,
+                            "-map",
+                            "0:v",
+                            "-map",
+                            "[aout]",
+                            "-c:v",
+                            "copy",
+                            "-c:a",
+                            "aac",
+                            "-ar",
+                            "48000",
+                            "-ac",
+                            "2",
+                            "-b:a",
+                            "128k",
+                            "-movflags",
+                            "+faststart",
+                            str(tmp_with_music),
+                        ]
+                    )
                     try:
                         mix_res = _run_ffmpeg(mix_cmd, timeout=180, on_process=on_process)
                         if (
@@ -1093,8 +1265,15 @@ def assemble_final_video(
                         ):
                             tmp_final = tmp_with_music
                             music_mixed = True
-                    except (subprocess.TimeoutExpired, OSError):
-                        pass
+                        else:
+                            music_warning = (
+                                f"Background music mix failed (exit {mix_res.returncode}): "
+                                f"{_stderr_tail(mix_res.stderr)}"
+                            )
+                            logger.warning("%s", music_warning)
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        music_warning = f"Background music mix failed: {exc}"
+                        logger.warning("%s", music_warning)
 
             try:
                 os.replace(tmp_final, target)
@@ -1118,10 +1297,15 @@ def assemble_final_video(
             total_duration = probe_media_duration(target)
             msg = f"Assembled {len(segment_paths)} scene clip(s) into final MP4 video."
             if music_mixed:
-                msg = f"{msg} Mixed background music."
+                msg = (
+                    f"{msg} Mixed background music"
+                    f"{' (ducked under dialogue).' if music_ducking_enabled else '.'}"
+                )
+            elif music_warning:
+                msg = f"{msg} Music warning: {music_warning}"
             if skipped_scenes:
                 msg = f"{msg} Skipped {len(skipped_scenes)} missing/empty clip(s)."
-            return {
+            result_dict: dict[str, Any] = {
                 "status": "assembled",
                 "assembled": True,
                 "ffmpeg_available": True,
@@ -1130,10 +1314,14 @@ def assemble_final_video(
                 "size_bytes": size_bytes,
                 "duration_seconds": total_duration,
                 "music_mixed": music_mixed,
+                "music_ducking_enabled": bool(music_mixed and music_ducking_enabled),
                 "segments": segments_meta,
                 "skipped_scenes": skipped_scenes,
                 "message": msg,
             }
+            if music_warning:
+                result_dict["music_warning"] = music_warning
+            return result_dict
 
         _safe_unlink(tmp_final)
         return {

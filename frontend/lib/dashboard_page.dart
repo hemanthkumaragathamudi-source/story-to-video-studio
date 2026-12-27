@@ -11,6 +11,7 @@ import 'models.dart';
 import 'services/api_key_storage.dart';
 import 'settings_page.dart';
 import 'widgets/assets_panel.dart';
+import 'widgets/audio_studio_panel.dart';
 import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
 import 'widgets/production_mode_bar.dart';
@@ -102,6 +103,7 @@ class _DashboardPageState extends State<DashboardPage> {
   bool _showAllEnglishVoices = false;
   bool _loadingVoices = false;
   bool _previewingVoice = false;
+  Process? _activePreviewProcess;
   String? _selectedVoiceId;
 
   final Set<String> _generatingKeyframeKeys = <String>{};
@@ -303,6 +305,9 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _previewSelectedVoice(
     String? voiceId, {
+    String rate = '+0%',
+    String pitch = '+0Hz',
+    String provider = 'edge_tts',
     void Function(String?)? onError,
     void Function(bool)? onBusy,
   }) async {
@@ -320,17 +325,27 @@ class _DashboardPageState extends State<DashboardPage> {
     }
 
     try {
-      final bytes = await _api.previewVoice(targetVoice);
+      final bytes = await _api.previewVoice(
+        targetVoice,
+        rate: rate,
+        pitch: pitch,
+        provider: provider,
+      );
       if (!mounted) {
         return;
       }
+      final ext = provider == 'edge_tts' ? 'mp3' : 'wav';
       final tempFile = File(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}s2v_voice_preview.mp3',
+        '${Directory.systemTemp.path}${Platform.pathSeparator}s2v_voice_preview.$ext',
       );
       await tempFile.writeAsBytes(bytes, flush: true);
 
       if (Platform.isWindows) {
-        await Process.start(
+        try {
+          _activePreviewProcess?.kill();
+        } catch (_) {}
+        // Wait for natural media duration (up to 30s) instead of cutting off at 6s.
+        _activePreviewProcess = await Process.start(
           'powershell',
           <String>[
             '-NoProfile',
@@ -341,7 +356,12 @@ class _DashboardPageState extends State<DashboardPage> {
                 r'$p = New-Object System.Windows.Media.MediaPlayer; '
                 r'$p.Open([uri]::new($env:S2V_PREVIEW_PATH)); '
                 r'$p.Play(); '
-                'Start-Sleep -Seconds 6; '
+                r'$elapsed = 0; '
+                r'while ($elapsed -lt 30) { '
+                r'Start-Sleep -Milliseconds 250; '
+                r'$elapsed += 0.25; '
+                r'if ($p.NaturalDuration.HasTimeSpan -and $p.Position -ge $p.NaturalDuration.TimeSpan) { break } '
+                r'} '
                 r'$p.Close()',
           ],
           environment: <String, String>{
@@ -1476,6 +1496,12 @@ class _DashboardPageState extends State<DashboardPage> {
   ) async {
     final descCtrl = TextEditingController(text: character.description);
     final voiceCtrl = TextEditingController(text: character.voicePreset ?? '');
+    final voiceRateCtrl = TextEditingController(text: character.voiceRate);
+    final voicePitchCtrl = TextEditingController(text: character.voicePitch);
+    String selectedVoiceProvider =
+        kVoiceProviders.contains(character.voiceProvider)
+            ? character.voiceProvider
+            : 'edge_tts';
     final bodyCtrl = TextEditingController(text: character.bodyType ?? '');
     final heightCtrl = TextEditingController(text: character.height ?? '');
     final hairCtrl = TextEditingController(text: character.hair ?? '');
@@ -1515,6 +1541,13 @@ class _DashboardPageState extends State<DashboardPage> {
                   'voice_preset': (voiceValue == null || voiceValue.isEmpty)
                       ? null
                       : voiceValue,
+                  'voice_rate': voiceRateCtrl.text.trim().isEmpty
+                      ? '+0%'
+                      : voiceRateCtrl.text.trim(),
+                  'voice_pitch': voicePitchCtrl.text.trim().isEmpty
+                      ? '+0Hz'
+                      : voicePitchCtrl.text.trim(),
+                  'voice_provider': selectedVoiceProvider,
                   'body_type': bodyCtrl.text.trim().isEmpty
                       ? null
                       : bodyCtrl.text.trim(),
@@ -1705,6 +1738,9 @@ class _DashboardPageState extends State<DashboardPage> {
                                           : voiceCtrl.text.trim();
                                       _previewSelectedVoice(
                                         chosen,
+                                        rate: voiceRateCtrl.text.trim(),
+                                        pitch: voicePitchCtrl.text.trim(),
+                                        provider: selectedVoiceProvider,
                                         onBusy: (busy) {
                                           if (dialogContext.mounted) {
                                             setDialogState(() {
@@ -1745,6 +1781,64 @@ class _DashboardPageState extends State<DashboardPage> {
                                   : const Icon(Icons.play_arrow_rounded, size: 17),
                               label: Text(
                                 previewingInDialog ? 'Loading...' : 'Preview',
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: voiceRateCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice rate',
+                                  hintText: '+0% (-50..+50%)',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: voicePitchCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice pitch',
+                                  hintText: '+0Hz (-30..+30Hz)',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: DropdownButtonFormField<String>(
+                                initialValue: selectedVoiceProvider,
+                                isExpanded: true,
+                                dropdownColor: _Palette.surface,
+                                decoration: const InputDecoration(
+                                  labelText: 'Voice provider',
+                                ),
+                                items: kVoiceProviders
+                                    .map(
+                                      (p) => DropdownMenuItem<String>(
+                                        value: p,
+                                        child: Text(
+                                          p,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(fontSize: 11),
+                                        ),
+                                      ),
+                                    )
+                                    .toList(),
+                                onChanged: saving
+                                    ? null
+                                    : (v) {
+                                        if (v != null) {
+                                          setDialogState(
+                                            () => selectedVoiceProvider = v,
+                                          );
+                                        }
+                                      },
                               ),
                             ),
                           ],
@@ -1884,6 +1978,8 @@ class _DashboardPageState extends State<DashboardPage> {
     } finally {
       descCtrl.dispose();
       voiceCtrl.dispose();
+      voiceRateCtrl.dispose();
+      voicePitchCtrl.dispose();
       bodyCtrl.dispose();
       heightCtrl.dispose();
       hairCtrl.dispose();
@@ -3111,6 +3207,29 @@ class _DashboardPageState extends State<DashboardPage> {
             onRefresh: () => _fetchProjectJobs(project.id),
           ),
           const SizedBox(height: 20),
+          AudioStudioPanel(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.musicVolume = updated.musicVolume;
+                project.musicStartSec = updated.musicStartSec;
+                project.musicEndSec = updated.musicEndSec;
+                project.musicFadeInSec = updated.musicFadeInSec;
+                project.musicFadeOutSec = updated.musicFadeOutSec;
+                project.musicLoop = updated.musicLoop;
+                project.musicDuckingEnabled = updated.musicDuckingEnabled;
+                project.musicDuckAmount = updated.musicDuckAmount;
+                project.exportStale = updated.exportStale;
+              });
+            },
+          ),
           _buildExportCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),

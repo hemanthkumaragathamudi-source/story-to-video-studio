@@ -484,6 +484,15 @@ class _ShotsSectionState extends State<ShotsSection> {
                                   }),
                           child: const Text('Attach SFX'),
                         ),
+                        if (shot.sfxPath != null)
+                          OutlinedButton.icon(
+                            onPressed: () => widget.api.openPreview(
+                              projectId: widget.projectId,
+                              relativePath: shot.sfxPath!,
+                            ),
+                            icon: const Icon(Icons.volume_up_outlined, size: 14),
+                            label: const Text('Play SFX'),
+                          ),
                         OutlinedButton(
                           onPressed: (_busyIds.contains(shot.id) ||
                                   shot.keyframeFilename == null)

@@ -65,6 +65,13 @@ _PROJECT_SELECT = """
         updated_at,
         music_path,
         music_volume,
+        music_start_sec,
+        music_end_sec,
+        music_fade_in_sec,
+        music_fade_out_sec,
+        music_loop,
+        music_ducking_enabled,
+        music_duck_amount,
         production_mode,
         aspect_ratio
     FROM projects
@@ -91,7 +98,10 @@ _SCENE_SELECT = """
         review_status,
         emotion,
         keyframe_source,
-        effects_json
+        effects_json,
+        dialogue_pause_seconds,
+        music_path,
+        music_volume
     FROM scenes
 """
 
@@ -171,6 +181,15 @@ def _normalize_project(row: sqlite3.Row) -> dict[str, Any]:
     data["export_stale"] = bool(data.get("export_stale"))
     vol = data.get("music_volume")
     data["music_volume"] = float(vol) if vol is not None else 0.15
+    data["music_start_sec"] = float(data["music_start_sec"]) if data.get("music_start_sec") is not None else 0.0
+    data["music_end_sec"] = float(data["music_end_sec"]) if data.get("music_end_sec") is not None else None
+    data["music_fade_in_sec"] = float(data["music_fade_in_sec"]) if data.get("music_fade_in_sec") is not None else 0.5
+    data["music_fade_out_sec"] = float(data["music_fade_out_sec"]) if data.get("music_fade_out_sec") is not None else 1.5
+    data["music_loop"] = bool(data["music_loop"]) if data.get("music_loop") is not None else True
+    data["music_ducking_enabled"] = (
+        bool(data["music_ducking_enabled"]) if data.get("music_ducking_enabled") is not None else True
+    )
+    data["music_duck_amount"] = float(data["music_duck_amount"]) if data.get("music_duck_amount") is not None else 0.65
     return data
 
 
@@ -259,6 +278,13 @@ def init_db() -> None:
         _ensure_column(conn, "projects", "updated_at", "TEXT")
         _ensure_column(conn, "projects", "music_path", "TEXT")
         _ensure_column(conn, "projects", "music_volume", "REAL NOT NULL DEFAULT 0.15")
+        _ensure_column(conn, "projects", "music_start_sec", "REAL NOT NULL DEFAULT 0.0")
+        _ensure_column(conn, "projects", "music_end_sec", "REAL")
+        _ensure_column(conn, "projects", "music_fade_in_sec", "REAL NOT NULL DEFAULT 0.5")
+        _ensure_column(conn, "projects", "music_fade_out_sec", "REAL NOT NULL DEFAULT 1.5")
+        _ensure_column(conn, "projects", "music_loop", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "projects", "music_ducking_enabled", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "projects", "music_duck_amount", "REAL NOT NULL DEFAULT 0.65")
         _ensure_column(conn, "projects", "production_mode", "TEXT NOT NULL DEFAULT 'free_local'")
         _ensure_column(conn, "projects", "aspect_ratio", "TEXT NOT NULL DEFAULT '16:9'")
         conn.execute(
@@ -296,6 +322,9 @@ def init_db() -> None:
         _ensure_column(conn, "scenes", "emotion", "TEXT")
         _ensure_column(conn, "scenes", "keyframe_source", "TEXT")
         _ensure_column(conn, "scenes", "effects_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "scenes", "dialogue_pause_seconds", "REAL NOT NULL DEFAULT 0.25")
+        _ensure_column(conn, "scenes", "music_path", "TEXT")
+        _ensure_column(conn, "scenes", "music_volume", "REAL")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_scenes_project_num
@@ -327,6 +356,60 @@ def init_db() -> None:
         _ensure_column(conn, "characters", "art_style", "TEXT")
         _ensure_column(conn, "characters", "accessories", "TEXT")
         _ensure_column(conn, "characters", "personality", "TEXT")
+        _ensure_column(conn, "characters", "voice_rate", "TEXT NOT NULL DEFAULT '+0%'")
+        _ensure_column(conn, "characters", "voice_pitch", "TEXT NOT NULL DEFAULT '+0Hz'")
+        _ensure_column(conn, "characters", "voice_language", "TEXT NOT NULL DEFAULT 'en-US'")
+        _ensure_column(conn, "characters", "voice_provider", "TEXT NOT NULL DEFAULT 'edge_tts'")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sfx_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                scene_number INTEGER NOT NULL,
+                shot_id INTEGER,
+                file_path TEXT NOT NULL,
+                original_filename TEXT,
+                category TEXT NOT NULL DEFAULT 'custom',
+                label TEXT,
+                start_seconds REAL NOT NULL DEFAULT 0.0,
+                volume REAL NOT NULL DEFAULT 0.6,
+                fade_in_sec REAL NOT NULL DEFAULT 0.0,
+                fade_out_sec REAL NOT NULL DEFAULT 0.0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_sfx_events_proj_scene
+            ON sfx_events(project_id, scene_number)
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS audio_licenses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                file_path TEXT,
+                original_filename TEXT,
+                media_role TEXT NOT NULL,
+                source TEXT,
+                creator TEXT,
+                license_type TEXT NOT NULL DEFAULT 'unknown',
+                usage_restrictions TEXT,
+                attribution_text TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_audio_licenses_project
+            ON audio_licenses(project_id)
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS shots (
@@ -855,6 +938,10 @@ _CHARACTER_SELECT = """
         description,
         reference_image_path,
         voice_preset,
+        voice_rate,
+        voice_pitch,
+        voice_language,
+        voice_provider,
         body_type,
         height,
         hair,
@@ -870,6 +957,10 @@ _CHARACTER_UPDATABLE_FIELDS = {
     "description",
     "reference_image_path",
     "voice_preset",
+    "voice_rate",
+    "voice_pitch",
+    "voice_language",
+    "voice_provider",
     "body_type",
     "height",
     "hair",
@@ -886,6 +977,10 @@ def add_character(
     description: str,
     reference_image_path: str | None = None,
     voice_preset: str | None = None,
+    voice_rate: str = "+0%",
+    voice_pitch: str = "+0Hz",
+    voice_language: str = "en-US",
+    voice_provider: str = "edge_tts",
     body_type: str | None = None,
     height: str | None = None,
     hair: str | None = None,
@@ -904,6 +999,10 @@ def add_character(
                 description,
                 reference_image_path,
                 voice_preset,
+                voice_rate,
+                voice_pitch,
+                voice_language,
+                voice_provider,
                 body_type,
                 height,
                 hair,
@@ -912,7 +1011,7 @@ def add_character(
                 accessories,
                 personality
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -920,6 +1019,10 @@ def add_character(
                 description,
                 reference_image_path,
                 voice_preset,
+                voice_rate or "+0%",
+                voice_pitch or "+0Hz",
+                voice_language or "en-US",
+                voice_provider or "edge_tts",
                 body_type,
                 height,
                 hair,
@@ -972,10 +1075,13 @@ def update_character(
             return None
 
         voice_changed = False
-        if "voice_preset" in updates:
-            old_voice = str(existing["voice_preset"] or "").strip()
-            new_voice = str(updates["voice_preset"] or "").strip()
-            voice_changed = old_voice != new_voice
+        for vf in ("voice_preset", "voice_rate", "voice_pitch", "voice_language", "voice_provider"):
+            if vf in updates:
+                old_val = str(existing[vf] or "").strip()
+                new_val = str(updates[vf] or "").strip()
+                if old_val != new_val:
+                    voice_changed = True
+                    break
 
         conn.execute(
             f"UPDATE characters SET {assignments} WHERE project_id = ? AND id = ?",
@@ -1068,6 +1174,9 @@ _SCENE_UPDATABLE_FIELDS = {
     "effects",
     "effects_json",
     "keyframe_source",
+    "dialogue_pause_seconds",
+    "music_path",
+    "music_volume",
 }
 
 
@@ -2477,3 +2586,322 @@ def get_provider_usage_summary(project_id: str) -> dict[str, Any]:
         "entries": items,
         "notes": "Estimated (verify with provider dashboard).",
     }
+
+
+# ---------------------------------------------------------------------------
+# Milestone E Helpers — Music Settings, SFX Timeline & Audio Licensing
+# ---------------------------------------------------------------------------
+
+
+def update_project_music_settings(
+    project_id: str,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    """Update background music mixing, trim, fade, loop, and ducking settings."""
+    allowed = {
+        "music_volume",
+        "music_start_sec",
+        "music_end_sec",
+        "music_fade_in_sec",
+        "music_fade_out_sec",
+        "music_loop",
+        "music_ducking_enabled",
+        "music_duck_amount",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_project(project_id)
+
+    db_updates: dict[str, Any] = {}
+    if "music_volume" in updates and updates["music_volume"] is not None:
+        db_updates["music_volume"] = max(0.0, min(1.0, float(updates["music_volume"])))
+    if "music_start_sec" in updates and updates["music_start_sec"] is not None:
+        db_updates["music_start_sec"] = max(0.0, float(updates["music_start_sec"]))
+    if "music_end_sec" in updates:
+        val = updates["music_end_sec"]
+        db_updates["music_end_sec"] = None if val is None else max(0.0, float(val))
+    if "music_fade_in_sec" in updates and updates["music_fade_in_sec"] is not None:
+        db_updates["music_fade_in_sec"] = max(0.0, min(15.0, float(updates["music_fade_in_sec"])))
+    if "music_fade_out_sec" in updates and updates["music_fade_out_sec"] is not None:
+        db_updates["music_fade_out_sec"] = max(0.0, min(15.0, float(updates["music_fade_out_sec"])))
+    if "music_loop" in updates and updates["music_loop"] is not None:
+        db_updates["music_loop"] = 1 if bool(updates["music_loop"]) else 0
+    if "music_ducking_enabled" in updates and updates["music_ducking_enabled"] is not None:
+        db_updates["music_ducking_enabled"] = 1 if bool(updates["music_ducking_enabled"]) else 0
+    if "music_duck_amount" in updates and updates["music_duck_amount"] is not None:
+        db_updates["music_duck_amount"] = max(0.1, min(0.95, float(updates["music_duck_amount"])))
+
+    if not db_updates:
+        return get_project(project_id)
+
+    db_updates["export_stale"] = 1
+    db_updates["updated_at"] = _now_iso()
+    assignments = ", ".join(f"{col} = ?" for col in db_updates.keys())
+    params = list(db_updates.values()) + [project_id]
+
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT project_id FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if existing is None:
+            return None
+        conn.execute(
+            f"UPDATE projects SET {assignments} WHERE project_id = ?",
+            params,
+        )
+        row = conn.execute(
+            f"{_PROJECT_SELECT} WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return _normalize_project(row) if row is not None else None
+
+
+def add_sfx_event(
+    project_id: str,
+    scene_number: int,
+    file_path: str,
+    *,
+    shot_id: int | None = None,
+    original_filename: str | None = None,
+    category: str = "custom",
+    label: str | None = None,
+    start_seconds: float = 0.0,
+    volume: float = 0.6,
+    fade_in_sec: float = 0.0,
+    fade_out_sec: float = 0.0,
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO sfx_events (
+                project_id, scene_number, shot_id, file_path, original_filename,
+                category, label, start_seconds, volume, fade_in_sec, fade_out_sec,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                int(scene_number),
+                shot_id,
+                file_path,
+                original_filename,
+                (category or "custom").strip().lower(),
+                label,
+                max(0.0, float(start_seconds)),
+                max(0.0, min(1.5, float(volume))),
+                max(0.0, min(10.0, float(fade_in_sec))),
+                max(0.0, min(10.0, float(fade_out_sec))),
+                now,
+            ),
+        )
+        _mark_project_export_stale(conn, project_id)
+        row = conn.execute(
+            "SELECT * FROM sfx_events WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def list_sfx_events(
+    project_id: str,
+    scene_number: int | None = None,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        if scene_number is not None:
+            rows = conn.execute(
+                "SELECT * FROM sfx_events WHERE project_id = ? AND scene_number = ? ORDER BY start_seconds ASC, id ASC",
+                (project_id, int(scene_number)),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM sfx_events WHERE project_id = ? ORDER BY scene_number ASC, start_seconds ASC, id ASC",
+                (project_id,),
+            ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_sfx_event(project_id: str, sfx_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM sfx_events WHERE project_id = ? AND id = ?",
+            (project_id, int(sfx_id)),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def update_sfx_event(
+    project_id: str,
+    sfx_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    allowed = {"scene_number", "shot_id", "category", "label", "start_seconds", "volume", "fade_in_sec", "fade_out_sec"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_sfx_event(project_id, sfx_id)
+
+    db_updates: dict[str, Any] = {}
+    for k, v in updates.items():
+        if k == "scene_number" and v is not None:
+            db_updates[k] = max(1, int(v))
+        elif k == "start_seconds" and v is not None:
+            db_updates[k] = max(0.0, float(v))
+        elif k == "volume" and v is not None:
+            db_updates[k] = max(0.0, min(1.5, float(v)))
+        elif k in {"fade_in_sec", "fade_out_sec"} and v is not None:
+            db_updates[k] = max(0.0, min(10.0, float(v)))
+        elif k == "category" and v is not None:
+            db_updates[k] = str(v).strip().lower() or "custom"
+        else:
+            db_updates[k] = v
+
+    if not db_updates:
+        return get_sfx_event(project_id, sfx_id)
+
+    assignments = ", ".join(f"{col} = ?" for col in db_updates.keys())
+    params = list(db_updates.values()) + [project_id, int(sfx_id)]
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT id FROM sfx_events WHERE project_id = ? AND id = ?",
+            (project_id, int(sfx_id)),
+        ).fetchone()
+        if existing is None:
+            return None
+        conn.execute(
+            f"UPDATE sfx_events SET {assignments} WHERE project_id = ? AND id = ?",
+            params,
+        )
+        _mark_project_export_stale(conn, project_id)
+        row = conn.execute(
+            "SELECT * FROM sfx_events WHERE project_id = ? AND id = ?",
+            (project_id, int(sfx_id)),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_sfx_event(project_id: str, sfx_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM sfx_events WHERE project_id = ? AND id = ?",
+            (project_id, int(sfx_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM sfx_events WHERE project_id = ? AND id = ?",
+            (project_id, int(sfx_id)),
+        )
+        _mark_project_export_stale(conn, project_id)
+    return dict(row)
+
+
+def add_audio_license(
+    project_id: str,
+    media_role: str,
+    *,
+    file_path: str | None = None,
+    original_filename: str | None = None,
+    source: str | None = None,
+    creator: str | None = None,
+    license_type: str = "unknown",
+    usage_restrictions: str | None = None,
+    attribution_text: str | None = None,
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        cursor = conn.execute(
+            """
+            INSERT INTO audio_licenses (
+                project_id, file_path, original_filename, media_role, source,
+                creator, license_type, usage_restrictions, attribution_text, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                file_path,
+                original_filename,
+                (media_role or "other").strip().lower(),
+                source,
+                creator,
+                (license_type or "unknown").strip() or "unknown",
+                usage_restrictions,
+                attribution_text,
+                now,
+            ),
+        )
+        row = conn.execute(
+            "SELECT * FROM audio_licenses WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def list_audio_licenses(project_id: str) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM audio_licenses WHERE project_id = ? ORDER BY id ASC",
+            (project_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def update_audio_license(
+    project_id: str,
+    license_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    allowed = {
+        "file_path",
+        "original_filename",
+        "media_role",
+        "source",
+        "creator",
+        "license_type",
+        "usage_restrictions",
+        "attribution_text",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM audio_licenses WHERE project_id = ? AND id = ?",
+                (project_id, int(license_id)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+    params = list(updates.values()) + [project_id, int(license_id)]
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT id FROM audio_licenses WHERE project_id = ? AND id = ?",
+            (project_id, int(license_id)),
+        ).fetchone()
+        if existing is None:
+            return None
+        conn.execute(
+            f"UPDATE audio_licenses SET {assignments} WHERE project_id = ? AND id = ?",
+            params,
+        )
+        row = conn.execute(
+            "SELECT * FROM audio_licenses WHERE project_id = ? AND id = ?",
+            (project_id, int(license_id)),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_audio_license(project_id: str, license_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM audio_licenses WHERE project_id = ? AND id = ?",
+            (project_id, int(license_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM audio_licenses WHERE project_id = ? AND id = ?",
+            (project_id, int(license_id)),
+        )
+    return dict(row)

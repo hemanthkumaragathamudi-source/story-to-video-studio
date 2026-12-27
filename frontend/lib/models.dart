@@ -79,6 +79,10 @@ class Character {
     required this.description,
     this.referenceImagePath,
     this.voicePreset,
+    this.voiceRate = '+0%',
+    this.voicePitch = '+0Hz',
+    this.voiceLanguage = 'en-US',
+    this.voiceProvider = 'edge_tts',
     this.bodyType,
     this.height,
     this.hair,
@@ -94,6 +98,10 @@ class Character {
   final String description;
   final String? referenceImagePath;
   final String? voicePreset;
+  final String voiceRate;
+  final String voicePitch;
+  final String voiceLanguage;
+  final String voiceProvider;
   final String? bodyType;
   final String? height;
   final String? hair;
@@ -146,6 +154,10 @@ class Character {
       description: (json['description'] ?? '').toString(),
       referenceImagePath: cleanOpt(json['reference_image_path']),
       voicePreset: cleanOpt(json['voice_preset']),
+      voiceRate: cleanOpt(json['voice_rate']) ?? '+0%',
+      voicePitch: cleanOpt(json['voice_pitch']) ?? '+0Hz',
+      voiceLanguage: cleanOpt(json['voice_language']) ?? 'en-US',
+      voiceProvider: cleanOpt(json['voice_provider']) ?? 'edge_tts',
       bodyType: cleanOpt(json['body_type']),
       height: cleanOpt(json['height']),
       hair: cleanOpt(json['hair']),
@@ -644,6 +656,9 @@ class ExportInfo {
     this.outputPath,
     this.details,
     this.durationSeconds,
+    this.musicMixed = false,
+    this.musicDuckingEnabled = false,
+    this.musicWarning,
     this.segments = const <ExportSegmentInfo>[],
     this.skippedScenes = const <SkippedSceneInfo>[],
   });
@@ -657,6 +672,9 @@ class ExportInfo {
   final String? outputPath;
   final String? details;
   final double? durationSeconds;
+  final bool musicMixed;
+  final bool musicDuckingEnabled;
+  final String? musicWarning;
   final List<ExportSegmentInfo> segments;
   final List<SkippedSceneInfo> skippedScenes;
 
@@ -697,6 +715,11 @@ class ExportInfo {
       outputPath: (rawOutput == null || rawOutput.isEmpty) ? null : rawOutput,
       details: (rawDetails == null || rawDetails.isEmpty) ? null : rawDetails,
       durationSeconds: parseDouble(json['duration_seconds']),
+      musicMixed: json['music_mixed'] == true,
+      musicDuckingEnabled: json['music_ducking_enabled'] == true,
+      musicWarning: (json['music_warning']?.toString().trim().isNotEmpty ?? false)
+          ? json['music_warning'].toString().trim()
+          : null,
       segments: rawSegments is List
           ? rawSegments
               .whereType<Map<String, dynamic>>()
@@ -759,6 +782,13 @@ class StudioProject {
     this.updatedAt,
     this.musicPath,
     this.musicVolume = 0.15,
+    this.musicStartSec = 0.0,
+    this.musicEndSec,
+    this.musicFadeInSec = 0.5,
+    this.musicFadeOutSec = 1.5,
+    this.musicLoop = true,
+    this.musicDuckingEnabled = true,
+    this.musicDuckAmount = 0.65,
     this.productionMode = 'free_local',
     this.aspectRatio = '16:9',
   })  : uploads = uploads ?? <UploadResult>[],
@@ -779,6 +809,13 @@ class StudioProject {
   DateTime? updatedAt;
   String? musicPath;
   double musicVolume;
+  double musicStartSec;
+  double? musicEndSec;
+  double musicFadeInSec;
+  double musicFadeOutSec;
+  bool musicLoop;
+  bool musicDuckingEnabled;
+  double musicDuckAmount;
   String productionMode;
   String aspectRatio;
 
@@ -847,6 +884,28 @@ class StudioProject {
       musicVolume: json['music_volume'] is num
           ? (json['music_volume'] as num).toDouble()
           : double.tryParse(json['music_volume']?.toString() ?? '') ?? 0.15,
+      musicStartSec: json['music_start_sec'] is num
+          ? (json['music_start_sec'] as num).toDouble()
+          : double.tryParse(json['music_start_sec']?.toString() ?? '') ?? 0.0,
+      musicEndSec: json['music_end_sec'] is num
+          ? (json['music_end_sec'] as num).toDouble()
+          : double.tryParse(json['music_end_sec']?.toString() ?? ''),
+      musicFadeInSec: json['music_fade_in_sec'] is num
+          ? (json['music_fade_in_sec'] as num).toDouble()
+          : double.tryParse(json['music_fade_in_sec']?.toString() ?? '') ?? 0.5,
+      musicFadeOutSec: json['music_fade_out_sec'] is num
+          ? (json['music_fade_out_sec'] as num).toDouble()
+          : double.tryParse(json['music_fade_out_sec']?.toString() ?? '') ?? 1.5,
+      musicLoop: json['music_loop'] == null
+          ? true
+          : (json['music_loop'] == true || json['music_loop'] == 1),
+      musicDuckingEnabled: json['music_ducking_enabled'] == null
+          ? true
+          : (json['music_ducking_enabled'] == true ||
+              json['music_ducking_enabled'] == 1),
+      musicDuckAmount: json['music_duck_amount'] is num
+          ? (json['music_duck_amount'] as num).toDouble()
+          : double.tryParse(json['music_duck_amount']?.toString() ?? '') ?? 0.65,
       productionMode: (json['production_mode']?.toString().trim().isNotEmpty ?? false)
           ? json['production_mode'].toString().trim()
           : 'free_local',
@@ -1764,6 +1823,177 @@ class UsageSummary {
       byProvider: rawBy is List
           ? rawBy.whereType<Map<String, dynamic>>().toList()
           : const <Map<String, dynamic>>[],
+    );
+  }
+}
+
+// ===========================================================================
+// Milestone E Models — Voice Providers, SFX Timeline & Audio Licensing
+// ===========================================================================
+
+const List<String> kSfxCategories = <String>[
+  'impact',
+  'footsteps',
+  'rain',
+  'wind',
+  'door',
+  'movement',
+  'environment',
+  'custom',
+];
+
+const List<String> kVoiceProviders = <String>[
+  'edge_tts',
+  'mock',
+  'elevenlabs',
+  'piper',
+  'kokoro_onnx',
+];
+
+@immutable
+class AudioProviderInfo {
+  const AudioProviderInfo({
+    required this.providerId,
+    required this.label,
+    this.installed = false,
+    this.isPaid = false,
+    this.isLocal = false,
+    this.isDefault = false,
+    this.supportsRatePitch = false,
+  });
+
+  final String providerId;
+  final String label;
+  final bool installed;
+  final bool isPaid;
+  final bool isLocal;
+  final bool isDefault;
+  final bool supportsRatePitch;
+
+  factory AudioProviderInfo.fromJson(Map<String, dynamic> json) {
+    return AudioProviderInfo(
+      providerId: (json['provider_id'] ?? '').toString(),
+      label: (json['label'] ?? json['provider_id'] ?? '').toString(),
+      installed: json['installed'] == true,
+      isPaid: json['is_paid'] == true,
+      isLocal: json['is_local'] == true,
+      isDefault: json['is_default'] == true,
+      supportsRatePitch: json['supports_rate_pitch'] == true,
+    );
+  }
+}
+
+@immutable
+class SfxEvent {
+  const SfxEvent({
+    required this.id,
+    required this.projectId,
+    required this.sceneNumber,
+    required this.filePath,
+    this.originalFilename,
+    this.category = 'custom',
+    this.label,
+    this.startSeconds = 0.0,
+    this.volume = 0.6,
+    this.fadeInSec = 0.0,
+    this.fadeOutSec = 0.0,
+  });
+
+  final int id;
+  final String projectId;
+  final int sceneNumber;
+  final String filePath;
+  final String? originalFilename;
+  final String category;
+  final String? label;
+  final double startSeconds;
+  final double volume;
+  final double fadeInSec;
+  final double fadeOutSec;
+
+  String get filename {
+    final parts = filePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return parts.isEmpty ? (originalFilename ?? filePath) : parts.last;
+  }
+
+  factory SfxEvent.fromJson(Map<String, dynamic> json) {
+    int toInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    double toDouble(dynamic v, {double fallback = 0.0}) => v is num
+        ? v.toDouble()
+        : double.tryParse(v?.toString() ?? '') ?? fallback;
+    String? optStr(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    return SfxEvent(
+      id: toInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      sceneNumber: toInt(json['scene_number'], fallback: 1),
+      filePath: (json['file_path'] ?? '').toString(),
+      originalFilename: optStr(json['original_filename']),
+      category: (json['category'] ?? 'custom').toString(),
+      label: optStr(json['label']),
+      startSeconds: toDouble(json['start_seconds']),
+      volume: toDouble(json['volume'], fallback: 0.6),
+      fadeInSec: toDouble(json['fade_in_sec']),
+      fadeOutSec: toDouble(json['fade_out_sec']),
+    );
+  }
+}
+
+@immutable
+class AudioLicenseRecord {
+  const AudioLicenseRecord({
+    required this.id,
+    required this.projectId,
+    required this.mediaRole,
+    this.filePath,
+    this.originalFilename,
+    this.source,
+    this.creator,
+    this.licenseType = 'unknown',
+    this.usageRestrictions,
+    this.attributionText,
+  });
+
+  final int id;
+  final String projectId;
+  final String mediaRole;
+  final String? filePath;
+  final String? originalFilename;
+  final String? source;
+  final String? creator;
+  final String licenseType;
+  final String? usageRestrictions;
+  final String? attributionText;
+
+  factory AudioLicenseRecord.fromJson(Map<String, dynamic> json) {
+    int toInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? 0;
+    String? optStr(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    return AudioLicenseRecord(
+      id: toInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      mediaRole: (json['media_role'] ?? 'other').toString(),
+      filePath: optStr(json['file_path']),
+      originalFilename: optStr(json['original_filename']),
+      source: optStr(json['source']),
+      creator: optStr(json['creator']),
+      licenseType: optStr(json['license_type']) ?? 'unknown',
+      usageRestrictions: optStr(json['usage_restrictions']),
+      attributionText: optStr(json['attribution_text']),
     );
   }
 }
