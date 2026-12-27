@@ -3339,6 +3339,9 @@ class _DashboardPageState extends State<DashboardPage> {
               setState(() {
                 project.productionMode = updated.productionMode;
                 project.aspectRatio = updated.aspectRatio;
+                project.offlineMode = updated.offlineMode;
+                project.budgetLimitUsd = updated.budgetLimitUsd;
+                project.budgetWarnUsd = updated.budgetWarnUsd;
               });
             },
           ),

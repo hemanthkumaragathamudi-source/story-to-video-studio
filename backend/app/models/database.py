@@ -81,7 +81,10 @@ _PROJECT_SELECT = """
         export_output_dir,
         subtitle_mode,
         subtitle_style_json,
-        last_export_validation_json
+        last_export_validation_json,
+        offline_mode,
+        budget_limit_usd,
+        budget_warn_usd
     FROM projects
 """
 
@@ -214,6 +217,13 @@ def _normalize_project(row: sqlite3.Row) -> dict[str, Any]:
         data["last_export_validation"] = parsed_val if isinstance(parsed_val, dict) else None
     except (ValueError, TypeError):
         data["last_export_validation"] = None
+    data["offline_mode"] = bool(data.get("offline_mode"))
+    data["budget_limit_usd"] = (
+        float(data["budget_limit_usd"]) if data.get("budget_limit_usd") is not None else None
+    )
+    data["budget_warn_usd"] = (
+        float(data["budget_warn_usd"]) if data.get("budget_warn_usd") is not None else None
+    )
     return data
 
 
@@ -319,6 +329,9 @@ def init_db() -> None:
         _ensure_column(conn, "projects", "subtitle_mode", "TEXT NOT NULL DEFAULT 'none'")
         _ensure_column(conn, "projects", "subtitle_style_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "projects", "last_export_validation_json", "TEXT")
+        _ensure_column(conn, "projects", "offline_mode", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "projects", "budget_limit_usd", "REAL")
+        _ensure_column(conn, "projects", "budget_warn_usd", "REAL")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS subtitles (
@@ -536,6 +549,7 @@ def init_db() -> None:
             )
             """
         )
+        _ensure_column(conn, "provider_usage", "domain", "TEXT NOT NULL DEFAULT 'video'")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_provider_usage_project
@@ -2473,6 +2487,11 @@ def update_project_settings(
     *,
     production_mode: str | None = None,
     aspect_ratio: str | None = None,
+    offline_mode: bool | None = None,
+    budget_limit_usd: float | None = None,
+    clear_budget_limit: bool = False,
+    budget_warn_usd: float | None = None,
+    clear_budget_warn: bool = False,
 ) -> dict[str, Any] | None:
     now = _now_iso()
     with get_connection() as conn:
@@ -2484,15 +2503,29 @@ def update_project_settings(
             return None
         new_mode = existing["production_mode"] if production_mode is None else production_mode
         new_ratio = existing["aspect_ratio"] if aspect_ratio is None else aspect_ratio
+        new_offline = int(bool(existing["offline_mode"])) if offline_mode is None else (1 if offline_mode else 0)
+        new_limit = (
+            None
+            if clear_budget_limit
+            else (existing["budget_limit_usd"] if budget_limit_usd is None else max(0.0, float(budget_limit_usd)))
+        )
+        new_warn = (
+            None
+            if clear_budget_warn
+            else (existing["budget_warn_usd"] if budget_warn_usd is None else max(0.0, float(budget_warn_usd)))
+        )
         conn.execute(
             """
             UPDATE projects
             SET production_mode = ?,
                 aspect_ratio = ?,
+                offline_mode = ?,
+                budget_limit_usd = ?,
+                budget_warn_usd = ?,
                 updated_at = ?
             WHERE project_id = ?
             """,
-            (new_mode, new_ratio, now, project_id),
+            (new_mode, new_ratio, new_offline, new_limit, new_warn, now, project_id),
         )
         row = conn.execute(
             f"{_PROJECT_SELECT} WHERE project_id = ?",
@@ -2591,6 +2624,7 @@ def log_provider_usage(
     project_id: str,
     provider: str,
     *,
+    domain: str = "video",
     model: str | None = None,
     scene_number: int | None = None,
     shot_id: int | None = None,
@@ -2603,15 +2637,16 @@ def log_provider_usage(
         cursor = conn.execute(
             """
             INSERT INTO provider_usage (
-                project_id, scene_number, shot_id, provider, model,
+                project_id, scene_number, shot_id, domain, provider, model,
                 duration_seconds, estimated_cost_usd, status, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
                 scene_number,
                 shot_id,
+                (domain or "video").strip().lower(),
                 provider,
                 model,
                 float(duration_seconds),
@@ -2625,6 +2660,34 @@ def log_provider_usage(
             (cursor.lastrowid,),
         ).fetchone()
     return dict(row)
+
+
+def get_monthly_usage_summary(year_month: str | None = None) -> dict[str, Any]:
+    """Aggregate provider usage across all projects for the given YYYY-MM prefix."""
+    ym = (year_month or datetime.now(timezone.utc).strftime("%Y-%m")).strip()[:7]
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM provider_usage WHERE substr(created_at, 1, 7) = ? ORDER BY id DESC",
+            (ym,),
+        ).fetchall()
+    items = [dict(r) for r in rows]
+    by_provider: dict[str, dict[str, Any]] = {}
+    for item in items:
+        key = str(item.get("provider") or "unknown")
+        bucket = by_provider.setdefault(
+            key,
+            {"provider": key, "domain": item.get("domain") or "video", "count": 0, "estimated_usd": 0.0},
+        )
+        bucket["count"] += 1
+        bucket["estimated_usd"] = round(bucket["estimated_usd"] + float(item.get("estimated_cost_usd") or 0.0), 4)
+    total_usd = round(sum(float(i.get("estimated_cost_usd") or 0.0) for i in items), 4)
+    return {
+        "month": ym,
+        "count": len(items),
+        "total_estimated_usd": total_usd,
+        "by_provider": list(by_provider.values()),
+        "notes": "Estimated (verify with provider dashboard).",
+    }
 
 
 def get_provider_usage_summary(project_id: str) -> dict[str, Any]:

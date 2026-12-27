@@ -806,6 +806,9 @@ class StudioProject {
     this.subtitleMode = 'none',
     this.subtitleStyle = const <String, dynamic>{},
     this.lastExportValidation,
+    this.offlineMode = false,
+    this.budgetLimitUsd,
+    this.budgetWarnUsd,
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -841,6 +844,9 @@ class StudioProject {
   String subtitleMode;
   Map<String, dynamic> subtitleStyle;
   ExportValidationResult? lastExportValidation;
+  bool offlineMode;
+  double? budgetLimitUsd;
+  double? budgetWarnUsd;
 
   String? get musicFilename {
     final raw = musicPath?.trim();
@@ -966,6 +972,13 @@ class StudioProject {
                   json['last_export_validation'] as Map<String, dynamic>,
                 )
               : null,
+      offlineMode: json['offline_mode'] == true || json['offline_mode'] == 1,
+      budgetLimitUsd: json['budget_limit_usd'] is num
+          ? (json['budget_limit_usd'] as num).toDouble()
+          : double.tryParse(json['budget_limit_usd']?.toString() ?? ''),
+      budgetWarnUsd: json['budget_warn_usd'] is num
+          ? (json['budget_warn_usd'] as num).toDouble()
+          : double.tryParse(json['budget_warn_usd']?.toString() ?? ''),
     );
   }
 }
@@ -2175,6 +2188,79 @@ class ExportValidationResult {
       decodeCheck: (json['decode_check'] ?? 'skipped').toString(),
       errors: strList(json['errors']),
       warnings: strList(json['warnings']),
+    );
+  }
+}
+
+// ===========================================================================
+// Milestone H Models — Unified Provider Registry & Health Pings
+// ===========================================================================
+
+@immutable
+class ProviderDescriptor {
+  const ProviderDescriptor({
+    required this.id,
+    required this.domain,
+    required this.label,
+    this.isPaid = false,
+    this.isLocal = false,
+    this.available = false,
+    this.requiresKey = false,
+    this.fallbackId,
+    this.notes = '',
+  });
+
+  final String id;
+  final String domain;
+  final String label;
+  final bool isPaid;
+  final bool isLocal;
+  final bool available;
+  final bool requiresKey;
+  final String? fallbackId;
+  final String notes;
+
+  factory ProviderDescriptor.fromJson(Map<String, dynamic> json) {
+    final fb = json['fallback_id']?.toString().trim();
+    return ProviderDescriptor(
+      id: (json['id'] ?? '').toString(),
+      domain: (json['domain'] ?? '').toString(),
+      label: (json['label'] ?? json['id'] ?? '').toString(),
+      isPaid: json['is_paid'] == true,
+      isLocal: json['is_local'] == true,
+      available: json['available'] == true,
+      requiresKey: json['requires_key'] == true,
+      fallbackId: (fb == null || fb.isEmpty) ? null : fb,
+      notes: (json['notes'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
+class ProviderPingResult {
+  const ProviderPingResult({
+    required this.providerId,
+    required this.available,
+    required this.status,
+    required this.latencyMs,
+    required this.message,
+  });
+
+  final String providerId;
+  final bool available;
+  final String status;
+  final double latencyMs;
+  final String message;
+
+  factory ProviderPingResult.fromJson(Map<String, dynamic> json) {
+    return ProviderPingResult(
+      providerId: (json['provider_id'] ?? '').toString(),
+      available: json['available'] == true,
+      status: (json['status'] ?? 'unknown').toString(),
+      latencyMs: json['latency_ms'] is num
+          ? (json['latency_ms'] as num).toDouble()
+          : 0.0,
+      message: (json['message'] ?? '').toString(),
     );
   }
 }

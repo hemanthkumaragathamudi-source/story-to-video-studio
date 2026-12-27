@@ -2,8 +2,10 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 
+import 'api_client.dart';
 import 'services/api_key_storage.dart';
 import 'widgets/confirm_dialog.dart';
+import 'widgets/provider_health_panel.dart';
 
 class _SettingsColors {
   const _SettingsColors({
@@ -283,6 +285,20 @@ class _SettingsPageState extends State<SettingsPage> {
                         _buildAppearanceCard(c),
                         const SizedBox(height: 20),
                         _buildApiKeysCard(c),
+                        const SizedBox(height: 20),
+                        ProviderHealthPanel(
+                          api: StudioApiClient(),
+                          keyValues: <ApiKeyProvider, String>{
+                            for (final provider in ApiKeyProvider.values)
+                              provider: _keyControllers[provider]!.text,
+                          },
+                          surfaceColor: c.surface,
+                          subtleColor: c.subtle,
+                          borderColor: c.border,
+                          inkColor: c.ink,
+                          secondaryColor: c.inkSecondary,
+                          mutedColor: c.inkMuted,
+                        ),
                       ],
                     ),
                   ),

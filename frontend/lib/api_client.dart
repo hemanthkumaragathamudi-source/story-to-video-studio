@@ -20,7 +20,10 @@ class ApiException implements Exception {
   final Map<String, dynamic>? estimate;
 
   bool get isApprovalRequired =>
-      statusCode == 402 && code == 'approval_required';
+      statusCode == 402 &&
+      (code == 'approval_required' || code == 'budget_exceeded');
+
+  bool get isBudgetExceeded => statusCode == 402 && code == 'budget_exceeded';
 
   @override
   String toString() => message;
@@ -1988,15 +1991,24 @@ class StudioApiClient {
     required String projectId,
     String? productionMode,
     String? aspectRatio,
+    bool? offlineMode,
+    double? budgetLimitUsd,
+    bool includeBudgetLimit = false,
+    double? budgetWarnUsd,
+    bool includeBudgetWarn = false,
   }) async {
+    final body = <String, dynamic>{
+      'production_mode': ?productionMode,
+      'aspect_ratio': ?aspectRatio,
+      'offline_mode': ?offlineMode,
+      if (includeBudgetLimit) 'budget_limit_usd': budgetLimitUsd,
+      if (includeBudgetWarn) 'budget_warn_usd': budgetWarnUsd,
+    };
     final response = await _client
         .patch(
           _endpoint('/projects/${Uri.encodeComponent(projectId)}/settings'),
           headers: const <String, String>{'Content-Type': 'application/json'},
-          body: jsonEncode(<String, dynamic>{
-            'production_mode': ?productionMode,
-            'aspect_ratio': ?aspectRatio,
-          }),
+          body: jsonEncode(body),
         )
         .timeout(const Duration(seconds: 10));
     if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -2647,5 +2659,75 @@ class StudioApiClient {
         statusCode: response.statusCode,
       );
     }
+  }
+
+  // =========================================================================
+  // Milestone H API Methods — Unified Registry, Ping & Usage Export
+  // =========================================================================
+
+  String usageExportUrl(String projectId, String format) =>
+      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/usage/export?format=$format';
+
+  Future<List<ProviderDescriptor>> listAllProviders() async {
+    final response = await _client
+        .get(_endpoint('/system/providers/all'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load provider registry.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final raw = decoded['providers'];
+    return raw is List
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(ProviderDescriptor.fromJson)
+            .toList()
+        : const <ProviderDescriptor>[];
+  }
+
+  Future<ProviderPingResult> pingProvider({
+    required String providerId,
+    String? geminiKey,
+    String? groqKey,
+    String? elevenLabsKey,
+    String? runwayKey,
+    bool offlineMode = false,
+  }) async {
+    final headers = <String, String>{};
+    if (geminiKey != null && geminiKey.trim().isNotEmpty) {
+      headers['X-Gemini-Key'] = geminiKey.trim();
+    }
+    if (groqKey != null && groqKey.trim().isNotEmpty) {
+      headers['X-Groq-Key'] = groqKey.trim();
+    }
+    if (elevenLabsKey != null && elevenLabsKey.trim().isNotEmpty) {
+      headers['X-ElevenLabs-Key'] = elevenLabsKey.trim();
+    }
+    if (runwayKey != null && runwayKey.trim().isNotEmpty) {
+      headers['X-Runway-Key'] = runwayKey.trim();
+    }
+    if (offlineMode) {
+      headers['X-Offline-Mode'] = 'true';
+    }
+    final response = await _client
+        .post(
+          _endpoint(
+            '/system/providers/${Uri.encodeComponent(providerId)}/ping',
+          ),
+          headers: headers.isEmpty ? null : headers,
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Provider ping failed.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return ProviderPingResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
   }
 }

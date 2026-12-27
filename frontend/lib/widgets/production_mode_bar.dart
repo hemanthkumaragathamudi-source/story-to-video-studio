@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../api_client.dart';
 import '../models.dart';
@@ -79,7 +80,13 @@ class _ProductionModeBarState extends State<ProductionModeBar> {
     }
   }
 
-  Future<void> _updateSettings({String? mode, String? ratio}) async {
+  Future<void> _updateSettings({
+    String? mode,
+    String? ratio,
+    bool? offlineMode,
+    double? budgetLimitUsd,
+    bool includeBudgetLimit = false,
+  }) async {
     setState(() {
       _busy = true;
       _error = null;
@@ -89,6 +96,9 @@ class _ProductionModeBarState extends State<ProductionModeBar> {
         projectId: widget.project.id,
         productionMode: mode,
         aspectRatio: ratio,
+        offlineMode: offlineMode,
+        budgetLimitUsd: budgetLimitUsd,
+        includeBudgetLimit: includeBudgetLimit,
       );
       widget.onProjectUpdated(updated);
       await _loadMetrics();
@@ -101,6 +111,48 @@ class _ProductionModeBarState extends State<ProductionModeBar> {
         setState(() => _busy = false);
       }
     }
+  }
+
+  Future<void> _editBudgetDialog() async {
+    final ctrl = TextEditingController(
+      text: widget.project.budgetLimitUsd != null
+          ? widget.project.budgetLimitUsd!.toStringAsFixed(2)
+          : '',
+    );
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: widget.surfaceColor,
+        title: const Text('Project USD Budget Limit'),
+        content: TextField(
+          controller: ctrl,
+          keyboardType: TextInputType.number,
+          decoration: const InputDecoration(
+            labelText: 'Max USD (leave empty for unlimited)',
+            hintText: 'e.g. 2.50',
+          ),
+        ),
+        actions: <Widget>[
+          OutlinedButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Save Budget'),
+          ),
+        ],
+      ),
+    );
+    if (saved == true && mounted) {
+      final raw = ctrl.text.trim();
+      final parsed = raw.isEmpty ? null : double.tryParse(raw);
+      await _updateSettings(
+        budgetLimitUsd: parsed,
+        includeBudgetLimit: true,
+      );
+    }
+    ctrl.dispose();
   }
 
   @override
@@ -227,13 +279,62 @@ class _ProductionModeBarState extends State<ProductionModeBar> {
                 ),
               if (usage != null && usage.totalRequests > 0)
                 Text(
-                  'Usage: ${usage.totalRequests} paid call(s) · \$${usage.totalEstimatedCostUsd.toStringAsFixed(2)} est.',
+                  'Usage: ${usage.totalRequests} call(s) · \$${usage.totalEstimatedCostUsd.toStringAsFixed(2)} est.',
                   style: TextStyle(
                     fontSize: 10,
                     fontFamily: 'monospace',
                     color: widget.secondaryColor,
                   ),
                 ),
+              FilterChip(
+                label: const Text(
+                  'Offline Mode',
+                  style: TextStyle(fontSize: 10),
+                ),
+                selected: widget.project.offlineMode,
+                onSelected: _busy
+                    ? null
+                    : (v) => _updateSettings(offlineMode: v),
+                selectedColor: widget.inkColor,
+                labelStyle: TextStyle(
+                  color: widget.project.offlineMode
+                      ? widget.surfaceColor
+                      : widget.inkColor,
+                  fontWeight: FontWeight.w600,
+                ),
+                backgroundColor: widget.subtleColor,
+                side: BorderSide(color: widget.borderColor),
+                visualDensity: VisualDensity.compact,
+              ),
+              OutlinedButton(
+                onPressed: _busy ? null : _editBudgetDialog,
+                child: Text(
+                  widget.project.budgetLimitUsd != null
+                      ? 'Budget: \$${widget.project.budgetLimitUsd!.toStringAsFixed(2)}'
+                      : 'Set Budget',
+                  style: const TextStyle(fontSize: 10),
+                ),
+              ),
+              OutlinedButton(
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(
+                      text: widget.api.usageExportUrl(widget.project.id, 'csv'),
+                    ),
+                  );
+                },
+                child: const Text('Usage CSV', style: TextStyle(fontSize: 10)),
+              ),
+              OutlinedButton(
+                onPressed: () async {
+                  await Clipboard.setData(
+                    ClipboardData(
+                      text: widget.api.usageExportUrl(widget.project.id, 'json'),
+                    ),
+                  );
+                },
+                child: const Text('Usage JSON', style: TextStyle(fontSize: 10)),
+              ),
             ],
           ),
           if (_busy)

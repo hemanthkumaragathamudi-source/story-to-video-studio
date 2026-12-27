@@ -1,4 +1,7 @@
 import asyncio
+import csv
+import io
+import json
 import logging
 import math
 import mimetypes
@@ -58,6 +61,7 @@ from app.models.database import (
     delete_audio_license,
     delete_sfx_event,
     delete_subtitle_cue,
+    get_monthly_usage_summary,
     get_sfx_event,
     list_audio_licenses,
     list_sfx_events,
@@ -116,6 +120,7 @@ from app.providers.ocr_provider import (
     RapidOCRProvider,
     check_local_ocr_available,
 )
+from app.providers.registry import list_all_providers, ping_provider, redact_secrets
 from app.providers.runway_provider import RunwayVideoProvider
 from app.services.document_parser import (
     extract_document_text,
@@ -501,6 +506,7 @@ async def split_project_story(
     payload: SplitStoryRequest | None = Body(default=None),
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
     x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id)
@@ -548,16 +554,33 @@ async def split_project_story(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    offline = bool(project.get("offline_mode")) or (isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true")
+    eff_gemini = None if offline else x_gemini_key
+    eff_groq = None if offline else x_groq_key
+
     try:
         generated_scenes, provider_used = await asyncio.to_thread(
             split_story_with_ai,
             story_text,
             style=project.get("style") or "anime",
-            gemini_key=x_gemini_key,
-            groq_key=x_groq_key,
+            gemini_key=eff_gemini,
+            groq_key=eff_groq,
         )
     except ValueError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=502,
+            detail=redact_secrets(str(exc), [x_gemini_key, x_groq_key]),
+        ) from exc
+    if provider_used in {"gemini", "groq"}:
+        log_provider_usage(
+            project_id=project_id,
+            provider=provider_used,
+            domain="llm",
+            model=provider_used,
+            duration_seconds=0.0,
+            estimated_cost_usd=0.0,
+            status="succeeded",
+        )
 
     saved_scenes = replace_scenes(project_id, generated_scenes)
 
@@ -985,6 +1008,7 @@ async def render_project_scene_clip(
     scene_number: int,
     x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
     x_confirm_paid: str | None = Header(default=None, alias="X-Confirm-Paid"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> Any:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -1066,8 +1090,10 @@ async def render_project_scene_clip(
         effective_duration = max(1.0, min(60.0, effective_duration))
 
         clean_runway_key = (x_runway_key or "").strip()
+        offline = bool(project.get("offline_mode")) or (isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true")
         wants_paid = (
-            production_mode == "premium"
+            not offline
+            and production_mode == "premium"
             and bool(clean_runway_key)
             and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
         )
@@ -1075,6 +1101,24 @@ async def render_project_scene_clip(
             runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
             estimate = runway_provider.estimate_cost(effective_duration, aspect_ratio)
             confirmed = (x_confirm_paid or "").strip().lower() == "true"
+            budget_limit = project.get("budget_limit_usd")
+            if budget_limit is not None and not confirmed:
+                spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
+                if spent + float(estimate["estimated_usd"]) > float(budget_limit):
+                    return JSONResponse(
+                        status_code=402,
+                        content={
+                            "code": "budget_exceeded",
+                            "detail": (
+                                f"Project budget limit (${float(budget_limit):.2f} USD) would be exceeded "
+                                f"(spent ${spent:.2f} + est. ${estimate['estimated_usd']:.2f}). "
+                                "Send X-Confirm-Paid: true to override explicitly."
+                            ),
+                            "estimate": estimate,
+                            "spent_usd": round(spent, 4),
+                            "budget_limit_usd": float(budget_limit),
+                        },
+                    )
             if not confirmed:
                 return JSONResponse(
                     status_code=402,
@@ -1099,6 +1143,7 @@ async def render_project_scene_clip(
             log_provider_usage(
                 project_id=project_id,
                 provider="runway",
+                domain="video",
                 model=runway_provider.model,
                 scene_number=scene_number,
                 duration_seconds=float(estimate["duration_seconds"]),
@@ -1283,9 +1328,14 @@ def _synthesize_line_with_profile(
     out_mp3: Path,
     out_wav: Path,
     elevenlabs_key: str,
+    production_mode: str = "free_local",
+    offline_mode: bool = False,
+    project_id: str | None = None,
+    scene_number: int | None = None,
 ) -> tuple[Path, dict[str, Any], str | None]:
-    """Synthesize a single line honoring profile provider/rate/pitch with clean fallback."""
-    if elevenlabs_key:
+    """Synthesize a single line honoring production_mode & offline_mode cost guards."""
+    # Milestone H cost guard: ElevenLabs (paid) ONLY runs in premium mode when online.
+    if elevenlabs_key and production_mode == "premium" and not offline_mode:
         info = ElevenLabsAudioProvider(api_key=elevenlabs_key).generate_narration(
             text=text,
             output_path=str(out_mp3),
@@ -1293,15 +1343,29 @@ def _synthesize_line_with_profile(
             rate=profile["rate"],
             pitch=profile["pitch"],
         )
+        if project_id:
+            est_cost = round(len(text) * 0.0003, 4)
+            log_provider_usage(
+                project_id=project_id,
+                provider="elevenlabs",
+                domain="audio",
+                model="eleven_multilingual_v2",
+                scene_number=scene_number,
+                duration_seconds=float(info.get("duration_seconds") or 0.0),
+                estimated_cost_usd=est_cost,
+                status=str(info.get("status") or "generated"),
+            )
         return out_mp3, info, None
 
     prov = (profile.get("provider") or "edge_tts").strip().lower()
-    if prov == "mock":
+    if offline_mode or prov == "mock":
         info = MockAudioProvider().generate_narration(
             text=text,
             output_path=str(out_wav),
             voice_preset=profile["voice_preset"],
         )
+        if offline_mode:
+            info["message"] = "Offline mode active: generated local mock WAV narration."
         return out_wav, info, None
 
     try:
@@ -1331,9 +1395,14 @@ def _synthesize_scene_audio_sync(
     project_id: str,
     scene: dict[str, Any],
     elevenlabs_key: str | None = None,
+    *,
+    offline_override: bool = False,
 ) -> dict[str, Any]:
-    """Shared sync/batch scene audio generator honoring rate, pitch, pause & character_ids."""
+    """Shared sync/batch scene audio generator honoring rate, pitch, pause, mode & offline guard."""
     project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id) or {}
+    production_mode = str(project.get("production_mode") or "free_local").lower()
+    offline_mode = bool(project.get("offline_mode")) or offline_override
     sn = int(scene["scene_number"])
     audio_dir = (project_dir / "audio").resolve()
     if project_dir not in audio_dir.parents:
@@ -1387,6 +1456,10 @@ def _synthesize_scene_audio_sync(
                     out_mp3=multi_tmp_dir / f"line_{idx:03d}.mp3",
                     out_wav=multi_tmp_dir / f"line_{idx:03d}.wav",
                     elevenlabs_key=clean_el,
+                    production_mode=production_mode,
+                    offline_mode=offline_mode,
+                    project_id=project_id,
+                    scene_number=sn,
                 )
                 segment_paths.append(str(seg_path))
                 providers_used.append(str(seg_info.get("provider") or "mock"))
@@ -1458,6 +1531,10 @@ def _synthesize_scene_audio_sync(
             out_mp3=out_mp3,
             out_wav=out_wav,
             elevenlabs_key=clean_el,
+            production_mode=production_mode,
+            offline_mode=offline_mode,
+            project_id=project_id,
+            scene_number=sn,
         )
         if multi_concat_error and audio_info is not None:
             existing_reason = audio_info.get("fallback_reason")
@@ -1493,6 +1570,7 @@ async def generate_scene_audio(
     project_id: str,
     scene_number: int,
     x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> dict[str, Any]:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -1505,12 +1583,14 @@ async def generate_scene_audio(
             status_code=404,
             detail=f"Scene {scene_number} not found in project '{project_id}'.",
         )
+    offline_hdr = isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
     try:
         result = await asyncio.to_thread(
             _synthesize_scene_audio_sync,
             project_id,
             scene,
             x_elevenlabs_key,
+            offline_override=offline_hdr,
         )
     except ValueError as exc:
         msg = str(exc)
@@ -3625,6 +3705,9 @@ VALID_ASPECT_RATIOS = set(ASPECT_RATIO_DIMENSIONS.keys())
 class ProjectSettingsRequest(BaseModel):
     production_mode: str | None = None
     aspect_ratio: str | None = None
+    offline_mode: bool | None = None
+    budget_limit_usd: float | None = Field(default=None, ge=0.0)
+    budget_warn_usd: float | None = Field(default=None, ge=0.0)
 
 
 class AssetAssignRequest(BaseModel):
@@ -3713,7 +3796,17 @@ async def patch_project_settings(
             status_code=400,
             detail=f"Unsupported aspect_ratio. Allowed: {', '.join(sorted(VALID_ASPECT_RATIOS))}.",
         )
-    updated = update_project_settings(project_id, production_mode=mode, aspect_ratio=ratio)
+    fields_set = payload.model_fields_set
+    updated = update_project_settings(
+        project_id,
+        production_mode=mode,
+        aspect_ratio=ratio,
+        offline_mode=payload.offline_mode,
+        budget_limit_usd=payload.budget_limit_usd,
+        clear_budget_limit=("budget_limit_usd" in fields_set and payload.budget_limit_usd is None),
+        budget_warn_usd=payload.budget_warn_usd,
+        clear_budget_warn=("budget_warn_usd" in fields_set and payload.budget_warn_usd is None),
+    )
     return updated  # type: ignore[return-value]
 
 
@@ -4438,3 +4531,88 @@ async def validate_project_export(
     )
     save_export_validation(project_id, report)
     return report
+
+
+# ===========================================================================
+# Milestone H — Unified Provider Registry, Ping Health, Usage Export & Monthly
+# ===========================================================================
+
+
+@app.get("/system/providers/all")
+async def get_all_system_providers() -> dict[str, Any]:
+    return {"providers": list_all_providers()}
+
+
+@app.post("/system/providers/{provider_id}/ping")
+async def ping_system_provider(
+    provider_id: str,
+    x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
+    x_elevenlabs_key: str | None = Header(default=None, alias="X-ElevenLabs-Key"),
+    x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+) -> dict[str, Any]:
+    offline = isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    return await asyncio.to_thread(
+        ping_provider,
+        provider_id,
+        gemini_key=x_gemini_key,
+        groq_key=x_groq_key,
+        elevenlabs_key=x_elevenlabs_key,
+        runway_key=x_runway_key,
+        offline_mode=offline,
+    )
+
+
+@app.get("/projects/{project_id}/usage/export")
+async def export_project_usage(
+    project_id: str,
+    format: str = "json",
+) -> Response:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    summary = get_provider_usage_summary(project_id)
+    if (format or "json").strip().lower() == "csv":
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow([
+            "id",
+            "project_id",
+            "domain",
+            "provider",
+            "model",
+            "scene_number",
+            "duration_seconds",
+            "estimated_cost_usd",
+            "status",
+            "created_at",
+        ])
+        for entry in summary.get("entries") or []:
+            writer.writerow([
+                entry.get("id"),
+                entry.get("project_id"),
+                entry.get("domain") or "video",
+                entry.get("provider"),
+                entry.get("model") or "",
+                entry.get("scene_number") or "",
+                entry.get("duration_seconds") or 0.0,
+                entry.get("estimated_cost_usd") or 0.0,
+                entry.get("status"),
+                entry.get("created_at"),
+            ])
+        return Response(
+            content=buf.getvalue(),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{project_id}_usage.csv"'},
+        )
+    return Response(
+        content=json.dumps(summary, indent=2),
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{project_id}_usage.json"'},
+    )
+
+
+@app.get("/system/usage/monthly")
+async def get_system_monthly_usage(month: str | None = None) -> dict[str, Any]:
+    return get_monthly_usage_summary(year_month=month)
