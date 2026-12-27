@@ -741,14 +741,18 @@ class ExportResult {
   const ExportResult({
     required this.export,
     required this.project,
+    this.validation,
   });
 
   final ExportInfo export;
   final StudioProject project;
+  final ExportValidationResult? validation;
 
   factory ExportResult.fromJson(Map<String, dynamic> json) {
     final rawExport = json['export'];
     final rawProject = json['project'];
+    final rawVal = json['validation'] ??
+        (rawExport is Map<String, dynamic> ? rawExport['validation'] : null);
     return ExportResult(
       export: rawExport is Map<String, dynamic>
           ? ExportInfo.fromJson(rawExport)
@@ -762,6 +766,9 @@ class ExportResult {
       project: rawProject is Map<String, dynamic>
           ? StudioProject.fromJson(rawProject)
           : StudioProject(id: '', title: '', createdAt: DateTime.now()),
+      validation: rawVal is Map<String, dynamic>
+          ? ExportValidationResult.fromJson(rawVal)
+          : null,
     );
   }
 }
@@ -791,6 +798,14 @@ class StudioProject {
     this.musicDuckAmount = 0.65,
     this.productionMode = 'free_local',
     this.aspectRatio = '16:9',
+    this.exportResolution = '1280x720',
+    this.exportFps = 24,
+    this.exportCrf = 23,
+    this.exportAudioBitrate = '128k',
+    this.exportOutputDir,
+    this.subtitleMode = 'none',
+    this.subtitleStyle = const <String, dynamic>{},
+    this.lastExportValidation,
   })  : uploads = uploads ?? <UploadResult>[],
         scenes = scenes ?? <Scene>[],
         characters = characters ?? <Character>[];
@@ -818,6 +833,14 @@ class StudioProject {
   double musicDuckAmount;
   String productionMode;
   String aspectRatio;
+  String exportResolution;
+  int exportFps;
+  int exportCrf;
+  String exportAudioBitrate;
+  String? exportOutputDir;
+  String subtitleMode;
+  Map<String, dynamic> subtitleStyle;
+  ExportValidationResult? lastExportValidation;
 
   String? get musicFilename {
     final raw = musicPath?.trim();
@@ -912,6 +935,37 @@ class StudioProject {
       aspectRatio: (json['aspect_ratio']?.toString().trim().isNotEmpty ?? false)
           ? json['aspect_ratio'].toString().trim()
           : '16:9',
+      exportResolution:
+          (json['export_resolution']?.toString().trim().isNotEmpty ?? false)
+              ? json['export_resolution'].toString().trim()
+              : '1280x720',
+      exportFps: json['export_fps'] is num
+          ? (json['export_fps'] as num).toInt()
+          : int.tryParse(json['export_fps']?.toString() ?? '') ?? 24,
+      exportCrf: json['export_crf'] is num
+          ? (json['export_crf'] as num).toInt()
+          : int.tryParse(json['export_crf']?.toString() ?? '') ?? 23,
+      exportAudioBitrate:
+          (json['export_audio_bitrate']?.toString().trim().isNotEmpty ?? false)
+              ? json['export_audio_bitrate'].toString().trim()
+              : '128k',
+      exportOutputDir:
+          (json['export_output_dir']?.toString().trim().isNotEmpty ?? false)
+              ? json['export_output_dir'].toString().trim()
+              : null,
+      subtitleMode:
+          (json['subtitle_mode']?.toString().trim().isNotEmpty ?? false)
+              ? json['subtitle_mode'].toString().trim()
+              : 'none',
+      subtitleStyle: json['subtitle_style'] is Map<String, dynamic>
+          ? json['subtitle_style'] as Map<String, dynamic>
+          : const <String, dynamic>{},
+      lastExportValidation:
+          json['last_export_validation'] is Map<String, dynamic>
+              ? ExportValidationResult.fromJson(
+                  json['last_export_validation'] as Map<String, dynamic>,
+                )
+              : null,
     );
   }
 }
@@ -1994,6 +2048,133 @@ class AudioLicenseRecord {
       licenseType: optStr(json['license_type']) ?? 'unknown',
       usageRestrictions: optStr(json['usage_restrictions']),
       attributionText: optStr(json['attribution_text']),
+    );
+  }
+}
+
+// ===========================================================================
+// Milestone F Models — Subtitles, Export Settings & Validation
+// ===========================================================================
+
+const List<String> kExportResolutions = <String>[
+  '1280x720',
+  '1920x1080',
+  '720x1280',
+  '1080x1920',
+  '960x960',
+  '1080x1080',
+];
+
+const List<int> kExportFpsOptions = <int>[24, 30, 60];
+
+const List<String> kExportAudioBitrates = <String>[
+  '96k',
+  '128k',
+  '192k',
+  '256k',
+];
+
+const List<String> kSubtitleModes = <String>[
+  'none',
+  'burn_in',
+  'soft_sub',
+];
+
+@immutable
+class SubtitleCue {
+  const SubtitleCue({
+    required this.id,
+    required this.projectId,
+    required this.sceneNumber,
+    required this.cueIndex,
+    required this.startSeconds,
+    required this.endSeconds,
+    required this.text,
+    this.speaker,
+    this.position = 'bottom',
+  });
+
+  final int id;
+  final String projectId;
+  final int sceneNumber;
+  final int cueIndex;
+  final double startSeconds;
+  final double endSeconds;
+  final String? speaker;
+  final String text;
+  final String position;
+
+  factory SubtitleCue.fromJson(Map<String, dynamic> json) {
+    int toInt(dynamic v, {int fallback = 0}) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? fallback;
+    double toDouble(dynamic v, {double fallback = 0.0}) => v is num
+        ? v.toDouble()
+        : double.tryParse(v?.toString() ?? '') ?? fallback;
+    final spk = json['speaker']?.toString().trim();
+
+    return SubtitleCue(
+      id: toInt(json['id']),
+      projectId: (json['project_id'] ?? '').toString(),
+      sceneNumber: toInt(json['scene_number'], fallback: 1),
+      cueIndex: toInt(json['cue_index'], fallback: 1),
+      startSeconds: toDouble(json['start_seconds']),
+      endSeconds: toDouble(json['end_seconds'], fallback: 0.5),
+      speaker: (spk == null || spk.isEmpty) ? null : spk,
+      text: (json['text'] ?? '').toString(),
+      position: (json['position'] ?? 'bottom').toString(),
+    );
+  }
+}
+
+@immutable
+class ExportValidationResult {
+  const ExportValidationResult({
+    required this.passed,
+    this.fileExists = false,
+    this.sizeBytes = 0,
+    this.durationSeconds,
+    this.avDriftSeconds,
+    this.subtitleStreams = 0,
+    this.decodeCheck = 'skipped',
+    this.errors = const <String>[],
+    this.warnings = const <String>[],
+  });
+
+  final bool passed;
+  final bool fileExists;
+  final int sizeBytes;
+  final double? durationSeconds;
+  final double? avDriftSeconds;
+  final int subtitleStreams;
+  final String decodeCheck;
+  final List<String> errors;
+  final List<String> warnings;
+
+  factory ExportValidationResult.fromJson(Map<String, dynamic> json) {
+    List<String> strList(dynamic raw) => raw is List
+        ? raw.map((e) => e.toString()).where((e) => e.isNotEmpty).toList()
+        : const <String>[];
+    double? optDouble(dynamic v) =>
+        v is num ? v.toDouble() : double.tryParse(v?.toString() ?? '');
+    int toInt(dynamic v) => v is int
+        ? v
+        : v is num
+            ? v.toInt()
+            : int.tryParse(v?.toString() ?? '') ?? 0;
+
+    return ExportValidationResult(
+      passed: json['passed'] == true,
+      fileExists: json['file_exists'] == true,
+      sizeBytes: toInt(json['size_bytes']),
+      durationSeconds: optDouble(json['duration_seconds']),
+      avDriftSeconds: optDouble(json['av_drift_seconds']),
+      subtitleStreams: toInt(json['subtitle_streams']),
+      decodeCheck: (json['decode_check'] ?? 'skipped').toString(),
+      errors: strList(json['errors']),
+      warnings: strList(json['warnings']),
     );
   }
 }

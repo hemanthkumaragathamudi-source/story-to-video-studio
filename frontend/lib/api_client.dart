@@ -2387,4 +2387,154 @@ class StudioApiClient {
       );
     }
   }
+
+  // =========================================================================
+  // Milestone F API Methods — Subtitles, Export Settings & Validation
+  // =========================================================================
+
+  String subtitleExportUrl(String projectId, String format) =>
+      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/subtitles/export?format=$format';
+
+  Future<List<SubtitleCue>> listSubtitles(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/subtitles'))
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load subtitles.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /subtitles.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(SubtitleCue.fromJson)
+        .toList();
+  }
+
+  Future<List<SubtitleCue>> generateSubtitles({
+    required String projectId,
+    bool? includeSpeakerPrefix,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/subtitles/generate',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'include_speaker_prefix': ?includeSpeakerPrefix,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to generate subtitles.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final raw = decoded['cues'];
+    return raw is List
+        ? raw
+            .whereType<Map<String, dynamic>>()
+            .map(SubtitleCue.fromJson)
+            .toList()
+        : const <SubtitleCue>[];
+  }
+
+  Future<SubtitleCue> updateSubtitleCue({
+    required String projectId,
+    required int cueId,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/subtitles/$cueId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update subtitle cue.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return SubtitleCue.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteSubtitleCue({
+    required String projectId,
+    required int cueId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/subtitles/$cueId',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete subtitle cue.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<StudioProject> updateExportSettings({
+    required String projectId,
+    required Map<String, dynamic> settings,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/export/settings',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(settings),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update export settings.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StudioProject.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<ExportValidationResult> validateExport({
+    required String projectId,
+    bool thorough = false,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/export/validate',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{'thorough': thorough}),
+        )
+        .timeout(const Duration(seconds: 180));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to validate export.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return ExportValidationResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
 }

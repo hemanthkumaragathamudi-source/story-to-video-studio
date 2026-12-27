@@ -54,14 +54,19 @@ from app.models.database import (
     merge_adjacent_scenes,
     add_audio_license,
     add_sfx_event,
+    add_subtitle_cue,
     delete_audio_license,
     delete_sfx_event,
+    delete_subtitle_cue,
     get_sfx_event,
     list_audio_licenses,
     list_sfx_events,
+    list_subtitles,
     reorder_shots,
     replace_document_pages,
     replace_scenes,
+    replace_subtitles,
+    save_export_validation,
     save_story_analysis,
     set_scene_review_status,
     set_shot_review_status,
@@ -69,6 +74,7 @@ from app.models.database import (
     update_audio_license,
     update_character,
     update_document_page,
+    update_project_export_settings,
     update_project_final_video,
     update_project_music,
     update_project_music_settings,
@@ -82,6 +88,7 @@ from app.models.database import (
     update_shot_clip,
     update_shot_keyframe,
     update_shot_sfx,
+    update_subtitle_cue,
     upsert_project,
 )
 from app.providers.audio_provider import (
@@ -119,18 +126,29 @@ from app.services.job_manager import SUPPORTED_JOB_TYPES, job_manager
 from app.services.pdf_processor import check_pdf_capabilities, process_pdf_file
 from app.services.scene_splitter import split_story_with_ai
 from app.services.story_analyzer import analyze_story
+from app.services.subtitle_service import (
+    export_ass,
+    export_srt,
+    generate_subtitles_for_project,
+    normalize_subtitle_style,
+)
 from app.services.vision_analyzer import analyze_manhwa_panel
 from app.services.video_assembler import (
     ASPECT_RATIO_DIMENSIONS,
+    SUPPORTED_AUDIO_BITRATES,
     SUPPORTED_CAMERA_MOVEMENTS,
+    SUPPORTED_EXPORT_FPS,
+    SUPPORTED_EXPORT_RESOLUTIONS,
     SUPPORTED_TRANSITIONS,
     SUPPORTED_VFX_KEYS,
     assemble_final_video,
     check_ffmpeg_available,
+    parse_resolution,
     probe_image_dimensions,
     probe_media_duration,
     render_scene_clip,
     render_shots_to_scene_clip,
+    validate_exported_video,
     validate_vfx_effects,
 )
 
@@ -1656,7 +1674,7 @@ async def analyze_project_panel(
 
 @app.post("/projects/{project_id}/export")
 async def export_project_video(project_id: str) -> dict[str, Any]:
-    project_dir = _resolve_project_dir(project_id)
+    _resolve_project_dir(project_id)
     project = get_project(project_id)
     if project is None:
         raise HTTPException(
@@ -1664,73 +1682,12 @@ async def export_project_video(project_id: str) -> dict[str, Any]:
             detail=f"Project '{project_id}' not found.",
         )
 
-    repo_root = REPO_ROOT.resolve()
-    raw_scenes = list_scenes(project_id)
-    all_sfx = list_sfx_events(project_id)
-    resolved_scenes: list[dict[str, Any]] = []
-    for scene in raw_scenes:
-        entry = dict(scene)
-        sn = int(entry.get("scene_number") or 0)
-        raw_clip = entry.get("clip_path")
-        if raw_clip:
-            clip_candidate = (repo_root / str(raw_clip)).resolve()
-            entry["clip_path"] = (
-                str(clip_candidate) if repo_root in clip_candidate.parents else None
-            )
-        raw_audio = entry.get("audio_path")
-        if raw_audio:
-            audio_candidate = (repo_root / str(raw_audio)).resolve()
-            entry["audio_path"] = (
-                str(audio_candidate) if repo_root in audio_candidate.parents else None
-            )
-        entry["sfx_events"] = _resolve_scene_sfx_events(all_sfx, sn, repo_root)
-        resolved_scenes.append(entry)
-
-    exports_dir = (project_dir / "exports").resolve()
-    if project_dir not in exports_dir.parents:
-        raise HTTPException(status_code=400, detail="Invalid exports path.")
-
-    output_file = (exports_dir / "final.mp4").resolve()
-    if exports_dir not in output_file.parents:
-        raise HTTPException(status_code=400, detail="Invalid export output path.")
-
-    resolved_music_path: str | None = None
-    raw_music = project.get("music_path")
-    if raw_music:
-        music_candidate = (repo_root / str(raw_music)).resolve()
-        if repo_root in music_candidate.parents and music_candidate.is_file():
-            resolved_music_path = str(music_candidate)
-
-    export_result = await asyncio.to_thread(
-        assemble_final_video,
-        scenes=resolved_scenes,
-        output_path=str(output_file),
-        music_path=resolved_music_path,
-        music_volume=float(project.get("music_volume") if project.get("music_volume") is not None else 0.15),
-        music_start_sec=float(project.get("music_start_sec") or 0.0),
-        music_end_sec=project.get("music_end_sec"),
-        music_fade_in_sec=float(project.get("music_fade_in_sec") if project.get("music_fade_in_sec") is not None else 0.5),
-        music_fade_out_sec=float(project.get("music_fade_out_sec") if project.get("music_fade_out_sec") is not None else 1.5),
-        music_loop=bool(project.get("music_loop", True)),
-        music_ducking_enabled=bool(project.get("music_ducking_enabled", True)),
-        music_duck_amount=float(project.get("music_duck_amount") if project.get("music_duck_amount") is not None else 0.65),
-    )
-
-    updated_project = project
-    if export_result.get("assembled"):
-        _write_project_credits_file(project_id, exports_dir)
-        relative_export_path = output_file.relative_to(REPO_ROOT).as_posix()
-        saved = update_project_final_video(
-            project_id=project_id,
-            final_video_path=relative_export_path,
-        )
-        if saved is not None:
-            updated_project = saved
-        export_result["output_path"] = relative_export_path
-
+    export_result = await asyncio.to_thread(_worker_export_project, project_id)
+    updated_project = get_project(project_id) or project
     return {
         "export": export_result,
         "project": updated_project,
+        "validation": export_result.get("validation"),
     }
 
 
@@ -2740,13 +2697,18 @@ def _worker_render_scene(
     return render_res
 
 
-def _worker_export_project(project_id: str, on_process: Any = None) -> dict[str, Any]:
+def _worker_export_project(
+    project_id: str,
+    on_process: Any = None,
+    progress_cb: Any = None,
+) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id) or {}
     repo_root = REPO_ROOT.resolve()
     all_sfx = list_sfx_events(project_id)
+    raw_scenes = list_scenes(project_id)
     resolved_scenes: list[dict[str, Any]] = []
-    for scene in list_scenes(project_id):
+    for scene in raw_scenes:
         entry = dict(scene)
         sn = int(entry.get("scene_number") or 0)
         for field in ("clip_path", "audio_path"):
@@ -2762,7 +2724,26 @@ def _worker_export_project(project_id: str, on_process: Any = None) -> dict[str,
         if repo_root in cand.parents and cand.is_file():
             music_file = str(cand)
     exports_dir = (project_dir / "exports").resolve()
+    exports_dir.mkdir(parents=True, exist_ok=True)
     out_file = (exports_dir / "final.mp4").resolve()
+
+    cues = list_subtitles(project_id)
+    sub_style = normalize_subtitle_style(project.get("subtitle_style"))
+    res_str = str(project.get("export_resolution") or "1280x720")
+    out_w, out_h = parse_resolution(res_str)
+    sub_mode = str(project.get("subtitle_mode") or "none").lower()
+    srt_file: Path | None = None
+    if cues:
+        srt_file = exports_dir / "final.srt"
+        srt_file.write_text(
+            export_srt(cues, include_speaker_prefix=bool(sub_style.get("include_speaker_prefix"))),
+            encoding="utf-8",
+        )
+        (exports_dir / "final.ass").write_text(
+            export_ass(cues, sub_style, play_res_x=out_w, play_res_y=out_h),
+            encoding="utf-8",
+        )
+
     res = assemble_final_video(
         resolved_scenes,
         str(out_file),
@@ -2775,10 +2756,36 @@ def _worker_export_project(project_id: str, on_process: Any = None) -> dict[str,
         music_loop=bool(project.get("music_loop", True)),
         music_ducking_enabled=bool(project.get("music_ducking_enabled", True)),
         music_duck_amount=float(project.get("music_duck_amount") if project.get("music_duck_amount") is not None else 0.65),
+        export_resolution=res_str,
+        export_fps=int(project.get("export_fps") or 24),
+        export_crf=int(project.get("export_crf") or 23),
+        export_audio_bitrate=str(project.get("export_audio_bitrate") or "128k"),
+        subtitle_cues=cues,
+        subtitle_mode=sub_mode,
+        subtitle_style=sub_style,
+        subtitle_srt_path=str(srt_file) if srt_file else None,
+        progress_cb=progress_cb,
         on_process=on_process,
     )
     if res.get("assembled"):
         _write_project_credits_file(project_id, exports_dir)
+        expected_dur = sum(float(s.get("duration_seconds") or 0) for s in raw_scenes) or None
+        validation = validate_exported_video(
+            out_file,
+            cues=cues,
+            expected_resolution=res_str,
+            expected_duration=expected_dur,
+            thorough=False,
+        )
+        save_export_validation(project_id, validation)
+        res["validation"] = validation
+        custom_dir = project.get("export_output_dir")
+        if custom_dir:
+            copied_to, copy_err = _copy_export_to_output_dir(out_file, str(custom_dir))
+            if copied_to:
+                res["copied_to"] = copied_to
+            elif copy_err:
+                res["copy_warning"] = copy_err
         rel = out_file.relative_to(REPO_ROOT).as_posix()
         update_project_final_video(project_id, rel)
         res["output_path"] = rel
@@ -2878,7 +2885,11 @@ def _execute_background_job(
 
     if job_type == "export_video":
         progress_cb(0, 1, "Exporting final episode video")
-        res = _worker_export_project(project_id, on_process=set_process_cb)
+        res = _worker_export_project(
+            project_id,
+            on_process=set_process_cb,
+            progress_cb=progress_cb,
+        )
         if not res.get("assembled"):
             raise RuntimeError(str(res.get("message") or "Export failed."))
         progress_cb(1, 1, "Export completed")
@@ -4183,3 +4194,247 @@ async def remove_project_audio_license(project_id: str, license_id: int) -> dict
     if deleted is None:
         raise HTTPException(status_code=404, detail=f"Audio license {license_id} not found.")
     return {"deleted": True, "license_id": license_id}
+
+
+# ===========================================================================
+# Milestone F — Subtitles, Export Settings & Final Export Validation
+# ===========================================================================
+
+_FORBIDDEN_WIN_DIRS = ("windows", "program files", "program files (x86)", "programdata", "system32")
+
+
+def _validate_export_output_dir(raw_dir: str | None) -> str | None:
+    if raw_dir is None or not str(raw_dir).strip():
+        return None
+    p = Path(str(raw_dir).strip()).resolve()
+    if p == p.parent:
+        raise HTTPException(status_code=400, detail="Output directory cannot be a drive root.")
+    parts_lower = {part.lower() for part in p.parts}
+    if any(forbidden in parts_lower for forbidden in _FORBIDDEN_WIN_DIRS):
+        raise HTTPException(status_code=400, detail="Output directory cannot be inside a system folder.")
+    if not p.exists() or not p.is_dir():
+        raise HTTPException(status_code=400, detail="Selected output directory does not exist.")
+    return str(p)
+
+
+def _copy_export_to_output_dir(output_file: Path, raw_dir: str) -> tuple[str | None, str | None]:
+    try:
+        dest_dir = Path(raw_dir).resolve()
+        if dest_dir == dest_dir.parent or not dest_dir.is_dir():
+            return None, "Configured export output directory is invalid or missing."
+        dest_file = dest_dir / f"{output_file.parent.parent.name}_final.mp4"
+        tmp_dest = dest_dir / f".tmp_{output_file.parent.parent.name}_{uuid.uuid4().hex[:8]}.mp4"
+        shutil.copy2(output_file, tmp_dest)
+        os.replace(tmp_dest, dest_file)
+        return str(dest_file), None
+    except OSError as exc:
+        return None, f"Failed copying export to output directory: {exc}"
+
+
+class SubtitleGenerateRequest(BaseModel):
+    include_speaker_prefix: bool | None = None
+    pause_seconds: float | None = Field(default=None, ge=0.0, le=2.0)
+
+
+class SubtitleCueCreateRequest(BaseModel):
+    scene_number: int = Field(..., ge=1)
+    start_seconds: float = Field(..., ge=0.0)
+    end_seconds: float = Field(..., gt=0.0)
+    text: str = Field(..., min_length=1)
+    speaker: str | None = None
+    position: str = "bottom"
+
+
+class SubtitleCueUpdateRequest(BaseModel):
+    scene_number: int | None = Field(default=None, ge=1)
+    start_seconds: float | None = Field(default=None, ge=0.0)
+    end_seconds: float | None = Field(default=None, gt=0.0)
+    text: str | None = None
+    speaker: str | None = None
+    position: str | None = None
+
+
+class ExportSettingsRequest(BaseModel):
+    export_resolution: str | None = None
+    export_fps: int | None = None
+    export_crf: int | None = Field(default=None, ge=18, le=32)
+    export_audio_bitrate: str | None = None
+    export_output_dir: str | None = None
+    subtitle_mode: str | None = None
+    subtitle_style: dict[str, Any] | None = None
+
+
+class ExportValidateRequest(BaseModel):
+    thorough: bool = False
+
+
+@app.get("/projects/{project_id}/subtitles")
+async def get_project_subtitles(project_id: str) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    return list_subtitles(project_id)
+
+
+@app.post("/projects/{project_id}/subtitles/generate")
+async def generate_project_subtitles(
+    project_id: str,
+    payload: SubtitleGenerateRequest | None = None,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scenes = list_scenes(project_id)
+    characters = list_characters(project_id)
+    pause_override = payload.pause_seconds if payload else None
+    generated = generate_subtitles_for_project(scenes, characters, pause_seconds=pause_override)
+    saved = replace_subtitles(project_id, generated)
+    if payload and payload.include_speaker_prefix is not None:
+        style = normalize_subtitle_style(project.get("subtitle_style"))
+        style["include_speaker_prefix"] = bool(payload.include_speaker_prefix)
+        update_project_export_settings(project_id, subtitle_style=style)
+    return {"cue_count": len(saved), "cues": saved}
+
+
+@app.post("/projects/{project_id}/subtitles", status_code=201)
+async def create_project_subtitle_cue(
+    project_id: str,
+    payload: SubtitleCueCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    pos = payload.position.strip().lower()
+    if pos not in {"bottom", "middle", "top"}:
+        pos = "bottom"
+    return add_subtitle_cue(
+        project_id,
+        scene_number=payload.scene_number,
+        start_seconds=payload.start_seconds,
+        end_seconds=payload.end_seconds,
+        text=payload.text.strip(),
+        speaker=_clean_optional_text(payload.speaker),
+        position=pos,
+    )
+
+
+@app.patch("/projects/{project_id}/subtitles/{cue_id}")
+async def edit_project_subtitle_cue(
+    project_id: str,
+    cue_id: int,
+    payload: SubtitleCueUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    updates = payload.model_dump(exclude_unset=True)
+    if "position" in updates and updates["position"] is not None:
+        p = str(updates["position"]).strip().lower()
+        updates["position"] = p if p in {"bottom", "middle", "top"} else "bottom"
+    if "text" in updates and updates["text"] is not None:
+        updates["text"] = str(updates["text"]).strip()
+    updated = update_subtitle_cue(project_id, cue_id, **updates)
+    if updated is None:
+        raise HTTPException(status_code=404, detail=f"Subtitle cue {cue_id} not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/subtitles/{cue_id}")
+async def remove_project_subtitle_cue(project_id: str, cue_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    deleted = delete_subtitle_cue(project_id, cue_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail=f"Subtitle cue {cue_id} not found.")
+    return {"deleted": True, "cue_id": cue_id}
+
+
+@app.get("/projects/{project_id}/subtitles/export")
+async def download_project_subtitles(
+    project_id: str,
+    format: str = "srt",
+) -> Response:
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    cues = list_subtitles(project_id)
+    style = normalize_subtitle_style(project.get("subtitle_style"))
+    fmt = (format or "srt").strip().lower()
+    if fmt == "ass":
+        out_w, out_h = parse_resolution(str(project.get("export_resolution") or "1280x720"))
+        content = export_ass(cues, style, play_res_x=out_w, play_res_y=out_h)
+        return Response(
+            content=content,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{project_id}.ass"'},
+        )
+    content = export_srt(cues, include_speaker_prefix=bool(style.get("include_speaker_prefix")))
+    return Response(
+        content=content,
+        media_type="application/x-subrip; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{project_id}.srt"'},
+    )
+
+
+@app.patch("/projects/{project_id}/export/settings")
+async def patch_project_export_settings(
+    project_id: str,
+    payload: ExportSettingsRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    if "export_resolution" in updates and updates["export_resolution"] is not None:
+        if updates["export_resolution"] not in SUPPORTED_EXPORT_RESOLUTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported export_resolution. Allowed: {', '.join(SUPPORTED_EXPORT_RESOLUTIONS)}.",
+            )
+    if "export_fps" in updates and updates["export_fps"] is not None:
+        if int(updates["export_fps"]) not in SUPPORTED_EXPORT_FPS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported export_fps. Allowed: {', '.join(str(x) for x in SUPPORTED_EXPORT_FPS)}.",
+            )
+    if "export_audio_bitrate" in updates and updates["export_audio_bitrate"] is not None:
+        if str(updates["export_audio_bitrate"]).lower() not in SUPPORTED_AUDIO_BITRATES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported export_audio_bitrate. Allowed: {', '.join(SUPPORTED_AUDIO_BITRATES)}.",
+            )
+    if "export_output_dir" in updates:
+        updates["export_output_dir"] = _validate_export_output_dir(updates["export_output_dir"])
+    if "subtitle_mode" in updates and updates["subtitle_mode"] is not None:
+        sm = str(updates["subtitle_mode"]).strip().lower()
+        if sm not in {"none", "burn_in", "soft_sub"}:
+            raise HTTPException(status_code=400, detail="subtitle_mode must be none, burn_in, or soft_sub.")
+        updates["subtitle_mode"] = sm
+    if "subtitle_style" in updates and updates["subtitle_style"] is not None:
+        updates["subtitle_style"] = normalize_subtitle_style(updates["subtitle_style"])
+    updated = update_project_export_settings(project_id, **updates)
+    return updated  # type: ignore[return-value]
+
+
+@app.post("/projects/{project_id}/export/validate")
+async def validate_project_export(
+    project_id: str,
+    payload: ExportValidateRequest | None = None,
+) -> dict[str, Any]:
+    project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    mp4_file = (project_dir / "exports" / "final.mp4").resolve()
+    cues = list_subtitles(project_id)
+    raw_scenes = list_scenes(project_id)
+    expected_dur = sum(float(s.get("duration_seconds") or 0) for s in raw_scenes) or None
+    report = await asyncio.to_thread(
+        validate_exported_video,
+        mp4_file,
+        cues=cues,
+        expected_resolution=str(project.get("export_resolution") or "1280x720"),
+        expected_duration=expected_dur,
+        thorough=bool(payload.thorough) if payload else False,
+    )
+    save_export_validation(project_id, report)
+    return report

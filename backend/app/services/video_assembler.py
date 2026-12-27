@@ -1,3 +1,5 @@
+import hashlib
+import json
 import math
 import os
 import shutil
@@ -7,6 +9,34 @@ from pathlib import Path
 from typing import Any, Callable
 
 TAIL_PAD_SECONDS = 0.15
+SUPPORTED_EXPORT_RESOLUTIONS = (
+    "1280x720",
+    "1920x1080",
+    "720x1280",
+    "1080x1920",
+    "960x960",
+    "1080x1080",
+)
+SUPPORTED_EXPORT_FPS = (24, 30, 60)
+SUPPORTED_AUDIO_BITRATES = ("96k", "128k", "192k", "256k")
+
+
+def parse_resolution(raw: str | None) -> tuple[int, int]:
+    text = (raw or "1280x720").strip().lower()
+    if "x" in text:
+        parts = text.split("x", 1)
+        try:
+            w, h = int(parts[0]), int(parts[1])
+            if 320 <= w <= 3840 and 320 <= h <= 3840:
+                return w, h
+        except ValueError:
+            pass
+    return 1280, 720
+
+
+def dynamic_ffmpeg_timeout(duration_seconds: float | None) -> int:
+    dur = max(0.0, float(duration_seconds or 0.0))
+    return max(180, min(1800, int(dur * 2.5)))
 SUPPORTED_CAMERA_MOVEMENTS = (
     "static",
     "zoom_in",
@@ -145,8 +175,10 @@ def _run_ffmpeg(
     cmd: list[str],
     timeout: int,
     on_process: ProcessCallback | None = None,
+    cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run FFmpeg via subprocess.run (or cancellable Popen when on_process is supplied)."""
+    cwd_str = str(cwd) if cwd is not None else None
     if on_process is None:
         return subprocess.run(
             cmd,
@@ -154,6 +186,7 @@ def _run_ffmpeg(
             text=True,
             check=False,
             timeout=timeout,
+            cwd=cwd_str,
         )
 
     proc = subprocess.Popen(
@@ -161,6 +194,7 @@ def _run_ffmpeg(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        cwd=cwd_str,
     )
     on_process(proc)
     try:
@@ -874,6 +908,47 @@ def mix_sfx_events_into_segment(
         return False, f"SFX mix failed: {exc}"
 
 
+def _segment_cache_key(
+    *,
+    scene_num: int,
+    clip_file: Path,
+    audio_file: Path | None,
+    sfx_events: list[dict[str, Any]],
+    export_settings_hash: str,
+    local_sub_text: str,
+) -> str:
+    def _sig(p: Path | None) -> str:
+        if p is None or not p.is_file():
+            return "none"
+        st = p.stat()
+        return f"{p.name}:{st.st_size}:{int(st.st_mtime_ns)}"
+
+    sfx_sig = json.dumps(
+        [
+            {
+                "f": _sig(Path(str(e["file_path"]))) if e.get("file_path") else "none",
+                "s": e.get("start_seconds"),
+                "v": e.get("volume"),
+                "fi": e.get("fade_in_sec"),
+                "fo": e.get("fade_out_sec"),
+            }
+            for e in sfx_events
+        ],
+        sort_keys=True,
+    )
+    payload = "|".join(
+        [
+            f"s{scene_num}",
+            _sig(clip_file),
+            _sig(audio_file),
+            sfx_sig,
+            export_settings_hash,
+            local_sub_text,
+        ]
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:20]
+
+
 def assemble_final_video(
     scenes: list[dict[str, Any]],
     output_path: str,
@@ -886,6 +961,16 @@ def assemble_final_video(
     music_loop: bool = True,
     music_ducking_enabled: bool = True,
     music_duck_amount: float = 0.65,
+    export_resolution: str = "1280x720",
+    export_fps: int = 24,
+    export_crf: int = 23,
+    export_audio_bitrate: str = "128k",
+    subtitle_cues: list[dict[str, Any]] | None = None,
+    subtitle_mode: str = "none",
+    subtitle_style: dict[str, Any] | None = None,
+    subtitle_srt_path: str | None = None,
+    use_segment_cache: bool = True,
+    progress_cb: Callable[[int, int, str], None] | None = None,
     on_process: ProcessCallback | None = None,
 ) -> dict[str, Any]:
     """Normalize and concatenate rendered scene clips (plus optional audio) into one MP4.
@@ -968,42 +1053,129 @@ def assemble_final_video(
 
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = Path(tempfile.mkdtemp(prefix=".assemble_", dir=str(target.parent)))
+    cache_dir = (target.parent / ".cache").resolve()
+    if use_segment_cache:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+    out_w, out_h = parse_resolution(export_resolution)
+    fps = int(export_fps) if int(export_fps) in SUPPORTED_EXPORT_FPS else 24
+    crf = max(18, min(32, int(export_crf)))
+    a_br = export_audio_bitrate.strip().lower() if export_audio_bitrate else "128k"
+    if a_br not in SUPPORTED_AUDIO_BITRATES:
+        a_br = "128k"
+    sub_mode = (subtitle_mode or "none").strip().lower()
+    if sub_mode not in {"none", "burn_in", "soft_sub"}:
+        sub_mode = "none"
+
+    settings_hash = hashlib.sha256(
+        f"{out_w}x{out_h}|{fps}|{crf}|{a_br}|{sub_mode}".encode("utf-8")
+    ).hexdigest()[:12]
+
     tmp_final = tmp_dir / "final_export.mp4"
     segment_paths: list[Path] = []
     segments_meta: list[dict[str, Any]] = []
+    cached_segments = 0
+    total_steps = len(valid_scenes) + 2
+    cumulative_offset = 0.0
     norm_video_filter = (
-        "scale=1280:720:force_original_aspect_ratio=decrease,"
-        "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-        "fps=24,"
+        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2,"
+        f"fps={fps},"
         "format=yuv420p"
     )
 
     try:
+        from app.services.subtitle_service import export_ass, rebase_cues_for_scene
+
         for index, (scene, clip_file, audio_file) in enumerate(valid_scenes, start=1):
             scene_num = int(scene.get("scene_number") or index)
-            segment_file = tmp_dir / f"segment_{index:04d}.mp4"
+            if progress_cb is not None:
+                progress_cb(index - 1, total_steps, f"Preparing Scene {scene_num}")
+
             v_dur = probe_media_duration(clip_file)
             a_dur = probe_media_duration(audio_file) if audio_file is not None else None
             extended_by = 0.0
 
+            target_dur: float | None = None
             if audio_file is not None:
-                vf_expr = norm_video_filter
-                target_dur: float | None = None
                 if v_dur is not None and a_dur is not None:
                     if a_dur > v_dur + 0.05:
                         target_dur = a_dur + TAIL_PAD_SECONDS
                         extended_by = max(0.0, target_dur - v_dur)
-                        vf_expr = (
-                            f"{norm_video_filter},"
-                            f"tpad=stop_mode=clone:stop_duration={extended_by:.3f}"
-                        )
                     else:
                         target_dur = v_dur
                 elif a_dur is not None:
                     target_dur = a_dur + TAIL_PAD_SECONDS
                 elif v_dur is not None:
                     target_dur = v_dur
+            else:
+                target_dur = v_dur
 
+            seg_dur_est = float(target_dur if target_dur is not None else (v_dur or 3.0))
+
+            local_ass_content = ""
+            ass_filename: str | None = None
+            if sub_mode == "burn_in" and subtitle_cues:
+                local_cues = rebase_cues_for_scene(
+                    subtitle_cues,
+                    scene_num,
+                    cumulative_offset,
+                    seg_dur_est,
+                )
+                if local_cues:
+                    local_ass_content = export_ass(
+                        local_cues,
+                        subtitle_style,
+                        play_res_x=out_w,
+                        play_res_y=out_h,
+                    )
+                    ass_filename = f"seg_{index:04d}.ass"
+                    (tmp_dir / ass_filename).write_text(local_ass_content, encoding="utf-8")
+
+            scene_sfx_events = scene.get("sfx_events") or []
+            if not isinstance(scene_sfx_events, list):
+                scene_sfx_events = []
+
+            cache_key = _segment_cache_key(
+                scene_num=scene_num,
+                clip_file=clip_file,
+                audio_file=audio_file,
+                sfx_events=scene_sfx_events,
+                export_settings_hash=settings_hash,
+                local_sub_text=local_ass_content,
+            )
+            cached_file = cache_dir / f"seg_{scene_num:04d}_{cache_key}.mp4"
+            if use_segment_cache and cached_file.is_file() and cached_file.stat().st_size > 0:
+                cached_dur = probe_media_duration(cached_file)
+                segment_paths.append(cached_file)
+                segments_meta.append(
+                    {
+                        "scene_number": scene_num,
+                        "clip_duration": v_dur,
+                        "audio_duration": a_dur,
+                        "extended_by_seconds": round(extended_by, 3),
+                        "used_audio": audio_file is not None,
+                        "sfx_mixed": bool(scene_sfx_events),
+                        "cached": True,
+                    }
+                )
+                cached_segments += 1
+                cumulative_offset += cached_dur if cached_dur is not None else seg_dur_est
+                continue
+
+            segment_file = tmp_dir / f"segment_{index:04d}.mp4"
+            vf_expr = norm_video_filter
+            if extended_by > 0.0:
+                vf_expr = (
+                    f"{vf_expr},"
+                    f"tpad=stop_mode=clone:stop_duration={extended_by:.3f}"
+                )
+            if ass_filename is not None:
+                # Use bare relative filename with cwd=tmp_dir to avoid Windows path escaping bugs.
+                vf_expr = f"{vf_expr},ass={ass_filename}"
+
+            seg_timeout = dynamic_ffmpeg_timeout(seg_dur_est)
+            if audio_file is not None:
                 af_expr = (
                     f"apad=whole_dur={target_dur:.3f}"
                     if target_dur is not None
@@ -1022,6 +1194,8 @@ def assemble_final_video(
                     "libx264",
                     "-preset",
                     "veryfast",
+                    "-crf",
+                    str(crf),
                     "-c:a",
                     "aac",
                     "-ar",
@@ -1029,7 +1203,7 @@ def assemble_final_video(
                     "-ac",
                     "2",
                     "-b:a",
-                    "128k",
+                    a_br,
                     "-af",
                     af_expr,
                 ]
@@ -1049,11 +1223,13 @@ def assemble_final_video(
                     "-i",
                     "anullsrc=channel_layout=stereo:sample_rate=48000",
                     "-vf",
-                    norm_video_filter,
+                    vf_expr,
                     "-c:v",
                     "libx264",
                     "-preset",
                     "veryfast",
+                    "-crf",
+                    str(crf),
                     "-c:a",
                     "aac",
                     "-ar",
@@ -1061,7 +1237,7 @@ def assemble_final_video(
                     "-ac",
                     "2",
                     "-b:a",
-                    "128k",
+                    a_br,
                 ]
                 if v_dur is not None:
                     seg_cmd.extend(["-t", f"{v_dur:.3f}"])
@@ -1070,7 +1246,12 @@ def assemble_final_video(
                 seg_cmd.extend(["-movflags", "+faststart", str(segment_file)])
 
             try:
-                seg_result = _run_ffmpeg(seg_cmd, timeout=180, on_process=on_process)
+                seg_result = _run_ffmpeg(
+                    seg_cmd,
+                    timeout=seg_timeout,
+                    on_process=on_process,
+                    cwd=tmp_dir,
+                )
             except subprocess.TimeoutExpired:
                 return {
                     "status": "timeout",
@@ -1117,11 +1298,10 @@ def assemble_final_video(
                     "details": _stderr_tail(seg_result.stderr),
                 }
 
-            scene_sfx_events = scene.get("sfx_events") or []
             sfx_mixed = False
-            if isinstance(scene_sfx_events, list) and scene_sfx_events:
+            if scene_sfx_events:
                 sfx_out = tmp_dir / f"segment_{index:04d}_sfx.mp4"
-                seg_dur = probe_media_duration(segment_file) or float(v_dur or 3.0)
+                seg_dur = probe_media_duration(segment_file) or seg_dur_est
                 ok_sfx, sfx_err = mix_sfx_events_into_segment(
                     ffmpeg_bin,
                     segment_file,
@@ -1136,7 +1316,17 @@ def assemble_final_video(
                 elif sfx_err:
                     logger.warning("Scene %s SFX mix skipped: %s", scene_num, sfx_err)
 
-            segment_paths.append(segment_file)
+            final_seg_path = segment_file
+            if use_segment_cache:
+                try:
+                    shutil.copy2(segment_file, cached_file)
+                    final_seg_path = cached_file
+                except OSError as exc:
+                    logger.warning("Failed caching segment %s: %s", scene_num, exc)
+
+            actual_seg_dur = probe_media_duration(final_seg_path)
+            cumulative_offset += actual_seg_dur if actual_seg_dur is not None else seg_dur_est
+            segment_paths.append(final_seg_path)
             segments_meta.append(
                 {
                     "scene_number": scene_num,
@@ -1145,8 +1335,12 @@ def assemble_final_video(
                     "extended_by_seconds": round(extended_by, 3),
                     "used_audio": audio_file is not None,
                     "sfx_mixed": sfx_mixed,
+                    "cached": False,
                 }
             )
+
+        if progress_cb is not None:
+            progress_cb(len(valid_scenes), total_steps, "Concatenating episode segments")
 
         concat_list = tmp_dir / "concat.txt"
         concat_list.write_text(
@@ -1170,8 +1364,9 @@ def assemble_final_video(
             str(tmp_final),
         ]
 
+        concat_timeout = dynamic_ffmpeg_timeout(cumulative_offset)
         try:
-            concat_result = _run_ffmpeg(concat_cmd, timeout=180, on_process=on_process)
+            concat_result = _run_ffmpeg(concat_cmd, timeout=concat_timeout, on_process=on_process)
         except subprocess.TimeoutExpired:
             return {
                 "status": "timeout",
@@ -1257,7 +1452,7 @@ def assemble_final_video(
                         ]
                     )
                     try:
-                        mix_res = _run_ffmpeg(mix_cmd, timeout=180, on_process=on_process)
+                        mix_res = _run_ffmpeg(mix_cmd, timeout=concat_timeout, on_process=on_process)
                         if (
                             mix_res.returncode == 0
                             and tmp_with_music.is_file()
@@ -1274,6 +1469,39 @@ def assemble_final_video(
                     except (subprocess.TimeoutExpired, OSError) as exc:
                         music_warning = f"Background music mix failed: {exc}"
                         logger.warning("%s", music_warning)
+
+            soft_sub_muxed = False
+            if sub_mode == "soft_sub" and subtitle_srt_path:
+                srt_file = Path(str(subtitle_srt_path))
+                if srt_file.is_file() and srt_file.stat().st_size > 0:
+                    tmp_soft = tmp_dir / "final_soft_sub.mp4"
+                    soft_cmd = [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i",
+                        str(tmp_final),
+                        "-i",
+                        str(srt_file),
+                        "-c",
+                        "copy",
+                        "-c:s",
+                        "mov_text",
+                        "-metadata:s:s:0",
+                        "language=eng",
+                        "-movflags",
+                        "+faststart",
+                        str(tmp_soft),
+                    ]
+                    try:
+                        soft_res = _run_ffmpeg(soft_cmd, timeout=concat_timeout, on_process=on_process)
+                        if soft_res.returncode == 0 and tmp_soft.is_file() and tmp_soft.stat().st_size > 0:
+                            tmp_final = tmp_soft
+                            soft_sub_muxed = True
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        logger.warning("Soft-sub mux failed: %s", exc)
+
+            if progress_cb is not None:
+                progress_cb(total_steps - 1, total_steps, "Finalizing MP4 output")
 
             try:
                 os.replace(tmp_final, target)
@@ -1311,8 +1539,15 @@ def assemble_final_video(
                 "ffmpeg_available": True,
                 "output_path": str(target),
                 "scenes_included": len(segment_paths),
+                "cached_segments": cached_segments,
                 "size_bytes": size_bytes,
                 "duration_seconds": total_duration,
+                "resolution": f"{out_w}x{out_h}",
+                "fps": fps,
+                "crf": crf,
+                "audio_bitrate": a_br,
+                "subtitle_mode": sub_mode,
+                "soft_sub_muxed": soft_sub_muxed,
                 "music_mixed": music_mixed,
                 "music_ducking_enabled": bool(music_mixed and music_ducking_enabled),
                 "segments": segments_meta,
@@ -1321,6 +1556,8 @@ def assemble_final_video(
             }
             if music_warning:
                 result_dict["music_warning"] = music_warning
+            if progress_cb is not None:
+                progress_cb(total_steps, total_steps, "Export complete")
             return result_dict
 
         _safe_unlink(tmp_final)
@@ -1339,3 +1576,159 @@ def assemble_final_video(
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def validate_exported_video(
+    mp4_path: str | Path,
+    *,
+    cues: list[dict[str, Any]] | None = None,
+    expected_resolution: str | None = None,
+    expected_duration: float | None = None,
+    thorough: bool = False,
+) -> dict[str, Any]:
+    """Validate an exported MP4 for streams, resolution, A/V drift, subtitles & decode errors."""
+    target = Path(mp4_path)
+    errors: list[str] = []
+    warnings: list[str] = []
+    report: dict[str, Any] = {
+        "passed": False,
+        "file_exists": target.is_file(),
+        "size_bytes": target.stat().st_size if target.is_file() else 0,
+        "video": None,
+        "audio": None,
+        "subtitle_streams": 0,
+        "duration_seconds": None,
+        "av_drift_seconds": None,
+        "subtitle_checks": {"cue_count": len(cues or []), "out_of_bounds": 0, "overlaps": 0},
+        "decode_check": "skipped",
+        "errors": errors,
+        "warnings": warnings,
+    }
+
+    if not target.is_file():
+        errors.append("Exported MP4 file does not exist.")
+        return report
+    if report["size_bytes"] <= 0:
+        errors.append("Exported MP4 file is empty (0 bytes).")
+        return report
+
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None:
+        warnings.append("ffprobe not found on PATH; skipped stream metadata checks.")
+    else:
+        probe_cmd = [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type,codec_name,width,height,r_frame_rate,duration",
+            "-show_entries",
+            "format=duration,size",
+            "-of",
+            "json",
+            str(target),
+        ]
+        try:
+            proc = subprocess.run(probe_cmd, capture_output=True, text=True, check=False, timeout=30)
+            if proc.returncode != 0:
+                errors.append(f"ffprobe failed: {_stderr_tail(proc.stderr)}")
+            else:
+                data = json.loads(proc.stdout or "{}")
+                streams = data.get("streams") or []
+                fmt = data.get("format") or {}
+                fmt_dur = float(fmt["duration"]) if fmt.get("duration") else None
+                report["duration_seconds"] = round(fmt_dur, 3) if fmt_dur is not None else None
+
+                v_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+                a_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+                s_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
+                report["subtitle_streams"] = len(s_streams)
+
+                v_dur = None
+                a_dur = None
+                if v_stream is None:
+                    errors.append("Missing video stream.")
+                else:
+                    v_dur = float(v_stream["duration"]) if v_stream.get("duration") else fmt_dur
+                    report["video"] = {
+                        "codec": v_stream.get("codec_name"),
+                        "width": v_stream.get("width"),
+                        "height": v_stream.get("height"),
+                        "r_frame_rate": v_stream.get("r_frame_rate"),
+                        "duration": round(v_dur, 3) if v_dur is not None else None,
+                    }
+                    if expected_resolution:
+                        exp_w, exp_h = parse_resolution(expected_resolution)
+                        if v_stream.get("width") != exp_w or v_stream.get("height") != exp_h:
+                            warnings.append(
+                                f"Resolution {v_stream.get('width')}x{v_stream.get('height')} != expected {exp_w}x{exp_h}."
+                            )
+                if a_stream is None:
+                    errors.append("Missing audio stream.")
+                else:
+                    a_dur = float(a_stream["duration"]) if a_stream.get("duration") else fmt_dur
+                    report["audio"] = {
+                        "codec": a_stream.get("codec_name"),
+                        "duration": round(a_dur, 3) if a_dur is not None else None,
+                    }
+                if v_dur is not None and a_dur is not None:
+                    drift = abs(v_dur - a_dur)
+                    report["av_drift_seconds"] = round(drift, 3)
+                    if drift > 0.35:
+                        warnings.append(f"A/V duration drift is {drift:.2f}s (> 0.35s).")
+                if expected_duration is not None and fmt_dur is not None:
+                    diff = abs(fmt_dur - float(expected_duration))
+                    if diff > max(2.0, float(expected_duration) * 0.15):
+                        warnings.append(
+                            f"Duration {fmt_dur:.2f}s differs from planned {float(expected_duration):.2f}s."
+                        )
+        except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+            errors.append(f"ffprobe inspection error: {exc}")
+
+    # Subtitle bounds & overlap validation
+    if cues:
+        ordered_cues = sorted(cues, key=lambda c: float(c.get("start_seconds") or 0.0))
+        prev_end = -1.0
+        out_of_bounds = 0
+        overlaps = 0
+        total_dur = report.get("duration_seconds")
+        for cue in ordered_cues:
+            s = float(cue.get("start_seconds") or 0.0)
+            e = float(cue.get("end_seconds") or 0.0)
+            if e <= s or s < 0.0:
+                out_of_bounds += 1
+            elif total_dur is not None and e > float(total_dur) + 0.5:
+                out_of_bounds += 1
+            if prev_end >= 0.0 and s < prev_end - 0.05:
+                overlaps += 1
+            prev_end = max(prev_end, e)
+        report["subtitle_checks"] = {
+            "cue_count": len(ordered_cues),
+            "out_of_bounds": out_of_bounds,
+            "overlaps": overlaps,
+        }
+        if out_of_bounds:
+            warnings.append(f"{out_of_bounds} subtitle cue(s) fall outside video duration or are inverted.")
+        if overlaps:
+            warnings.append(f"{overlaps} overlapping subtitle cue(s) detected.")
+
+    # Fast 5s null decode check (or full decode when thorough=True)
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None and not errors:
+        dec_cmd = [ffmpeg_bin, "-v", "error", "-i", str(target)]
+        if not thorough:
+            dec_cmd.extend(["-t", "5"])
+        dec_cmd.extend(["-f", "null", "-"])
+        try:
+            dec_proc = subprocess.run(dec_cmd, capture_output=True, text=True, check=False, timeout=180 if thorough else 30)
+            if dec_proc.returncode == 0 and not (dec_proc.stderr or "").strip():
+                report["decode_check"] = "passed"
+            else:
+                report["decode_check"] = "warning"
+                warnings.append(f"Decode check reported: {_stderr_tail(dec_proc.stderr) or dec_proc.returncode}")
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            report["decode_check"] = "timeout"
+            warnings.append(f"Decode check skipped: {exc}")
+
+    report["passed"] = len(errors) == 0
+    return report

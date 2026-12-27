@@ -18,6 +18,7 @@ import 'widgets/production_mode_bar.dart';
 import 'widgets/readiness_card.dart';
 import 'widgets/shots_section.dart';
 import 'widgets/story_analysis_card.dart';
+import 'widgets/subtitles_panel.dart';
 import 'widgets/workflow_strip.dart';
 
 class _Palette {
@@ -665,6 +666,8 @@ class _DashboardPageState extends State<DashboardPage> {
             result.project.finalVideoPath ?? result.export.outputPath;
         project.exportStale = result.project.exportStale;
         project.exportUpdatedAt = result.project.exportUpdatedAt;
+        project.lastExportValidation =
+            result.validation ?? result.project.lastExportValidation;
       }
 
       setState(() {
@@ -3230,6 +3233,23 @@ class _DashboardPageState extends State<DashboardPage> {
               });
             },
           ),
+          SubtitlesPanel(
+            api: _api,
+            project: project,
+            surfaceColor: _Palette.surface,
+            subtleColor: _Palette.subtle,
+            borderColor: _Palette.border,
+            inkColor: _Palette.ink,
+            secondaryColor: _Palette.inkSecondary,
+            mutedColor: _Palette.inkMuted,
+            onProjectUpdated: (updated) {
+              setState(() {
+                project.subtitleStyle = updated.subtitleStyle;
+                project.subtitleMode = updated.subtitleMode;
+                project.exportStale = updated.exportStale;
+              });
+            },
+          ),
           _buildExportCard(project),
           const SizedBox(height: 20),
           _buildUploadsHistoryCard(project),
@@ -3359,6 +3379,261 @@ class _DashboardPageState extends State<DashboardPage> {
                 ),
             ],
           ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: <Widget>[
+              SizedBox(
+                width: 118,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kExportResolutions.contains(project.exportResolution)
+                      ? project.exportResolution
+                      : '1280x720',
+                  decoration: const InputDecoration(
+                    labelText: 'Resolution',
+                    isDense: true,
+                  ),
+                  items: kExportResolutions
+                      .map(
+                        (r) => DropdownMenuItem<String>(
+                          value: r,
+                          child: Text(r, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_resolution': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportResolution = upd.exportResolution;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 78,
+                child: DropdownButtonFormField<int>(
+                  initialValue: kExportFpsOptions.contains(project.exportFps)
+                      ? project.exportFps
+                      : 24,
+                  decoration: const InputDecoration(
+                    labelText: 'FPS',
+                    isDense: true,
+                  ),
+                  items: kExportFpsOptions
+                      .map(
+                        (f) => DropdownMenuItem<int>(
+                          value: f,
+                          child: Text('$f', style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_fps': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportFps = upd.exportFps;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 78,
+                child: DropdownButtonFormField<int>(
+                  initialValue: const <int>[18, 21, 23, 26, 28].contains(project.exportCrf)
+                      ? project.exportCrf
+                      : 23,
+                  decoration: const InputDecoration(
+                    labelText: 'CRF',
+                    isDense: true,
+                  ),
+                  items: const <int>[18, 21, 23, 26, 28]
+                      .map(
+                        (c) => DropdownMenuItem<int>(
+                          value: c,
+                          child: Text('$c', style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_crf': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportCrf = upd.exportCrf;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 90,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kExportAudioBitrates.contains(project.exportAudioBitrate)
+                      ? project.exportAudioBitrate
+                      : '128k',
+                  decoration: const InputDecoration(
+                    labelText: 'Audio',
+                    isDense: true,
+                  ),
+                  items: kExportAudioBitrates
+                      .map(
+                        (b) => DropdownMenuItem<String>(
+                          value: b,
+                          child: Text(b, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_audio_bitrate': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportAudioBitrate = upd.exportAudioBitrate;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              SizedBox(
+                width: 112,
+                child: DropdownButtonFormField<String>(
+                  initialValue: kSubtitleModes.contains(project.subtitleMode)
+                      ? project.subtitleMode
+                      : 'none',
+                  decoration: const InputDecoration(
+                    labelText: 'Subtitles',
+                    isDense: true,
+                  ),
+                  items: kSubtitleModes
+                      .map(
+                        (m) => DropdownMenuItem<String>(
+                          value: m,
+                          child: Text(m, style: const TextStyle(fontSize: 11)),
+                        ),
+                      )
+                      .toList(),
+                  onChanged: (v) async {
+                    if (v == null) return;
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'subtitle_mode': v},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.subtitleMode = upd.subtitleMode;
+                        project.exportStale = upd.exportStale;
+                      });
+                    }
+                  },
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: () async {
+                  final dirUri = await FilePicker.pickDirectory();
+                  final dir = dirUri != null && dirUri.isScheme('file')
+                      ? dirUri.toFilePath()
+                      : dirUri?.path;
+                  if (dir == null || dir.isEmpty || !mounted) return;
+                  try {
+                    final upd = await _api.updateExportSettings(
+                      projectId: project.id,
+                      settings: <String, dynamic>{'export_output_dir': dir},
+                    );
+                    if (mounted) {
+                      setState(() {
+                        project.exportOutputDir = upd.exportOutputDir;
+                      });
+                    }
+                  } catch (e) {
+                    if (mounted) {
+                      setState(() => _exportErrors[project.id] = e.toString());
+                    }
+                  }
+                },
+                icon: const Icon(Icons.folder_open_outlined, size: 15),
+                label: Text(
+                  project.exportOutputDir == null
+                      ? 'Output Folder'
+                      : 'Output Set',
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _enqueueBatchJob(project, 'export_video'),
+                icon: const Icon(Icons.playlist_play, size: 15),
+                label: const Text('Export via Queue'),
+              ),
+              if (finalFilename != null)
+                OutlinedButton.icon(
+                  onPressed: () async {
+                    try {
+                      final report = await _api.validateExport(
+                        projectId: project.id,
+                      );
+                      if (mounted) {
+                        setState(() {
+                          project.lastExportValidation = report;
+                        });
+                      }
+                    } catch (e) {
+                      if (mounted) {
+                        setState(() => _exportErrors[project.id] = e.toString());
+                      }
+                    }
+                  },
+                  icon: const Icon(Icons.verified_outlined, size: 15),
+                  label: const Text('Validate MP4'),
+                ),
+            ],
+          ),
+          if (project.lastExportValidation != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: _Palette.subtle,
+                border: Border.all(
+                  color: project.lastExportValidation!.passed
+                      ? _Palette.borderStrong
+                      : _Palette.ink,
+                ),
+                borderRadius: BorderRadius.circular(4),
+              ),
+              child: Text(
+                'Validation: ${project.lastExportValidation!.passed ? "PASSED" : "FAILED"}'
+                ' · decode: ${project.lastExportValidation!.decodeCheck}'
+                '${project.lastExportValidation!.avDriftSeconds != null ? ' · drift: ${project.lastExportValidation!.avDriftSeconds!.toStringAsFixed(2)}s' : ''}'
+                '${project.lastExportValidation!.warnings.isNotEmpty ? ' · ${project.lastExportValidation!.warnings.length} warning(s)' : ''}',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontFamily: 'monospace',
+                  color: _Palette.ink,
+                ),
+              ),
+            ),
+          ],
           if (isExporting) ...<Widget>[
             const SizedBox(height: 12),
             LinearProgressIndicator(

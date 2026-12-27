@@ -73,7 +73,15 @@ _PROJECT_SELECT = """
         music_ducking_enabled,
         music_duck_amount,
         production_mode,
-        aspect_ratio
+        aspect_ratio,
+        export_resolution,
+        export_fps,
+        export_crf,
+        export_audio_bitrate,
+        export_output_dir,
+        subtitle_mode,
+        subtitle_style_json,
+        last_export_validation_json
     FROM projects
 """
 
@@ -190,6 +198,22 @@ def _normalize_project(row: sqlite3.Row) -> dict[str, Any]:
         bool(data["music_ducking_enabled"]) if data.get("music_ducking_enabled") is not None else True
     )
     data["music_duck_amount"] = float(data["music_duck_amount"]) if data.get("music_duck_amount") is not None else 0.65
+    data["export_resolution"] = str(data.get("export_resolution") or "1280x720")
+    data["export_fps"] = int(data["export_fps"]) if data.get("export_fps") is not None else 24
+    data["export_crf"] = int(data["export_crf"]) if data.get("export_crf") is not None else 23
+    data["export_audio_bitrate"] = str(data.get("export_audio_bitrate") or "128k")
+    data["subtitle_mode"] = str(data.get("subtitle_mode") or "none")
+    try:
+        parsed_style = json.loads(str(data.get("subtitle_style_json") or "{}"))
+        data["subtitle_style"] = parsed_style if isinstance(parsed_style, dict) else {}
+    except (ValueError, TypeError):
+        data["subtitle_style"] = {}
+    try:
+        raw_val = data.get("last_export_validation_json")
+        parsed_val = json.loads(str(raw_val)) if raw_val else None
+        data["last_export_validation"] = parsed_val if isinstance(parsed_val, dict) else None
+    except (ValueError, TypeError):
+        data["last_export_validation"] = None
     return data
 
 
@@ -287,6 +311,38 @@ def init_db() -> None:
         _ensure_column(conn, "projects", "music_duck_amount", "REAL NOT NULL DEFAULT 0.65")
         _ensure_column(conn, "projects", "production_mode", "TEXT NOT NULL DEFAULT 'free_local'")
         _ensure_column(conn, "projects", "aspect_ratio", "TEXT NOT NULL DEFAULT '16:9'")
+        _ensure_column(conn, "projects", "export_resolution", "TEXT NOT NULL DEFAULT '1280x720'")
+        _ensure_column(conn, "projects", "export_fps", "INTEGER NOT NULL DEFAULT 24")
+        _ensure_column(conn, "projects", "export_crf", "INTEGER NOT NULL DEFAULT 23")
+        _ensure_column(conn, "projects", "export_audio_bitrate", "TEXT NOT NULL DEFAULT '128k'")
+        _ensure_column(conn, "projects", "export_output_dir", "TEXT")
+        _ensure_column(conn, "projects", "subtitle_mode", "TEXT NOT NULL DEFAULT 'none'")
+        _ensure_column(conn, "projects", "subtitle_style_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "projects", "last_export_validation_json", "TEXT")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS subtitles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                scene_number INTEGER NOT NULL,
+                cue_index INTEGER NOT NULL,
+                start_seconds REAL NOT NULL,
+                end_seconds REAL NOT NULL,
+                speaker TEXT,
+                text TEXT NOT NULL,
+                position TEXT NOT NULL DEFAULT 'bottom',
+                created_at TEXT,
+                updated_at TEXT,
+                FOREIGN KEY(project_id) REFERENCES projects(project_id)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_subtitles_proj_scene
+            ON subtitles(project_id, scene_number)
+            """
+        )
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS scenes (
@@ -2905,3 +2961,228 @@ def delete_audio_license(project_id: str, license_id: int) -> dict[str, Any] | N
             (project_id, int(license_id)),
         )
     return dict(row)
+
+
+# ---------------------------------------------------------------------------
+# Milestone F Helpers — Subtitles, Export Settings & Validation Persistence
+# ---------------------------------------------------------------------------
+
+
+def replace_subtitles(project_id: str, cues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    now = _now_iso()
+    with get_connection() as conn:
+        conn.execute("DELETE FROM subtitles WHERE project_id = ?", (project_id,))
+        for idx, cue in enumerate(cues, start=1):
+            conn.execute(
+                """
+                INSERT INTO subtitles (
+                    project_id, scene_number, cue_index, start_seconds, end_seconds,
+                    speaker, text, position, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    max(1, int(cue.get("scene_number") or 1)),
+                    int(cue.get("cue_index") or idx),
+                    max(0.0, float(cue.get("start_seconds") or 0.0)),
+                    max(0.1, float(cue.get("end_seconds") or 0.5)),
+                    cue.get("speaker"),
+                    str(cue.get("text") or ""),
+                    str(cue.get("position") or "bottom"),
+                    now,
+                    now,
+                ),
+            )
+        _mark_project_export_stale(conn, project_id)
+        rows = conn.execute(
+            "SELECT * FROM subtitles WHERE project_id = ? ORDER BY start_seconds ASC, cue_index ASC, id ASC",
+            (project_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_subtitles(project_id: str) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM subtitles WHERE project_id = ? ORDER BY start_seconds ASC, cue_index ASC, id ASC",
+            (project_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_subtitle_cue(
+    project_id: str,
+    *,
+    scene_number: int,
+    start_seconds: float,
+    end_seconds: float,
+    text: str,
+    speaker: str | None = None,
+    position: str = "bottom",
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        max_row = conn.execute(
+            "SELECT COALESCE(MAX(cue_index), 0) AS m FROM subtitles WHERE project_id = ? AND scene_number = ?",
+            (project_id, int(scene_number)),
+        ).fetchone()
+        next_idx = int(max_row["m"] or 0) + 1
+        s_sec = max(0.0, float(start_seconds))
+        e_sec = max(s_sec + 0.1, float(end_seconds))
+        cursor = conn.execute(
+            """
+            INSERT INTO subtitles (
+                project_id, scene_number, cue_index, start_seconds, end_seconds,
+                speaker, text, position, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                project_id,
+                max(1, int(scene_number)),
+                next_idx,
+                s_sec,
+                e_sec,
+                speaker,
+                str(text),
+                position or "bottom",
+                now,
+                now,
+            ),
+        )
+        _mark_project_export_stale(conn, project_id)
+        row = conn.execute(
+            "SELECT * FROM subtitles WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return dict(row)
+
+
+def update_subtitle_cue(
+    project_id: str,
+    cue_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    allowed = {"scene_number", "cue_index", "start_seconds", "end_seconds", "speaker", "text", "position"}
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM subtitles WHERE project_id = ? AND id = ?",
+                (project_id, int(cue_id)),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    updates["updated_at"] = _now_iso()
+    assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+    params = list(updates.values()) + [project_id, int(cue_id)]
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT id FROM subtitles WHERE project_id = ? AND id = ?",
+            (project_id, int(cue_id)),
+        ).fetchone()
+        if existing is None:
+            return None
+        conn.execute(
+            f"UPDATE subtitles SET {assignments} WHERE project_id = ? AND id = ?",
+            params,
+        )
+        _mark_project_export_stale(conn, project_id)
+        row = conn.execute(
+            "SELECT * FROM subtitles WHERE project_id = ? AND id = ?",
+            (project_id, int(cue_id)),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_subtitle_cue(project_id: str, cue_id: int) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT * FROM subtitles WHERE project_id = ? AND id = ?",
+            (project_id, int(cue_id)),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM subtitles WHERE project_id = ? AND id = ?",
+            (project_id, int(cue_id)),
+        )
+        _mark_project_export_stale(conn, project_id)
+    return dict(row)
+
+
+def update_project_export_settings(
+    project_id: str,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    allowed = {
+        "export_resolution",
+        "export_fps",
+        "export_crf",
+        "export_audio_bitrate",
+        "export_output_dir",
+        "subtitle_mode",
+        "subtitle_style",
+        "subtitle_style_json",
+    }
+    updates = {k: v for k, v in fields.items() if k in allowed}
+    if not updates:
+        return get_project(project_id)
+
+    db_updates: dict[str, Any] = {}
+    if "export_resolution" in updates and updates["export_resolution"]:
+        db_updates["export_resolution"] = str(updates["export_resolution"]).strip()
+    if "export_fps" in updates and updates["export_fps"] is not None:
+        fps = int(updates["export_fps"])
+        db_updates["export_fps"] = fps if fps in {24, 30, 60} else 24
+    if "export_crf" in updates and updates["export_crf"] is not None:
+        db_updates["export_crf"] = max(18, min(32, int(updates["export_crf"])))
+    if "export_audio_bitrate" in updates and updates["export_audio_bitrate"]:
+        br = str(updates["export_audio_bitrate"]).strip().lower()
+        db_updates["export_audio_bitrate"] = br if br in {"96k", "128k", "192k", "256k"} else "128k"
+    if "export_output_dir" in updates:
+        raw_dir = updates["export_output_dir"]
+        db_updates["export_output_dir"] = (str(raw_dir).strip() if raw_dir else None) or None
+    if "subtitle_mode" in updates and updates["subtitle_mode"]:
+        mode = str(updates["subtitle_mode"]).strip().lower()
+        db_updates["subtitle_mode"] = mode if mode in {"none", "burn_in", "soft_sub"} else "none"
+    if "subtitle_style" in updates:
+        db_updates["subtitle_style_json"] = json.dumps(updates["subtitle_style"] or {})
+    elif "subtitle_style_json" in updates:
+        db_updates["subtitle_style_json"] = str(updates["subtitle_style_json"] or "{}")
+
+    if not db_updates:
+        return get_project(project_id)
+
+    db_updates["export_stale"] = 1
+    db_updates["updated_at"] = _now_iso()
+    assignments = ", ".join(f"{col} = ?" for col in db_updates.keys())
+    params = list(db_updates.values()) + [project_id]
+    with get_connection() as conn:
+        existing = conn.execute(
+            "SELECT project_id FROM projects WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+        if existing is None:
+            return None
+        conn.execute(
+            f"UPDATE projects SET {assignments} WHERE project_id = ?",
+            params,
+        )
+        row = conn.execute(
+            f"{_PROJECT_SELECT} WHERE project_id = ?",
+            (project_id,),
+        ).fetchone()
+    return _normalize_project(row) if row is not None else None
+
+
+def save_export_validation(
+    project_id: str,
+    validation: dict[str, Any],
+) -> None:
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE projects SET last_export_validation_json = ?, updated_at = ? WHERE project_id = ?",
+            (json.dumps(validation), _now_iso(), project_id),
+        )
