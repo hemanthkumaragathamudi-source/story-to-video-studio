@@ -22,6 +22,10 @@ VIDEO_PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
         "supports_aspect_ratio": True,
         "supports_async_jobs": True,
         "supports_cancellation": True,
+        "supported_resolutions": ["720p", "1080p"],
+        "supports_native_audio": False,
+        "supports_last_frame": False,
+        "reference_forces_duration": None,
     },
     "mock": {
         "supports_text_to_video": False,
@@ -35,6 +39,10 @@ VIDEO_PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
         "supports_aspect_ratio": True,
         "supports_async_jobs": False,
         "supports_cancellation": False,
+        "supported_resolutions": ["720p"],
+        "supports_native_audio": False,
+        "supports_last_frame": False,
+        "reference_forces_duration": None,
     },
     "runway": {
         "supports_text_to_video": False,
@@ -48,6 +56,27 @@ VIDEO_PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
         "supports_aspect_ratio": True,
         "supports_async_jobs": True,
         "supports_cancellation": True,
+        "supported_resolutions": ["720p"],
+        "supports_native_audio": False,
+        "supports_last_frame": False,
+        "reference_forces_duration": None,
+    },
+    "veo": {
+        "supports_text_to_video": True,
+        "supports_image_to_video": True,
+        "supports_multi_reference": True,
+        "max_reference_images": 3,
+        "supports_character_identity": True,
+        "supports_multiple_characters": False,
+        "supports_negative_prompt": False,
+        "supports_duration": True,
+        "supports_aspect_ratio": True,
+        "supports_async_jobs": True,
+        "supports_cancellation": False,
+        "supported_resolutions": ["720p", "1080p"],
+        "supports_native_audio": True,
+        "supports_last_frame": True,
+        "reference_forces_duration": 8,
     },
 }
 
@@ -255,11 +284,13 @@ class MockVideoProvider(VideoProvider):
 
 def _get_registry() -> dict[str, type[VideoProvider]]:
     from app.providers.runway_provider import RunwayVideoProvider
+    from app.providers.veo_provider import VeoVideoProvider
 
     return {
         "ffmpeg": FFmpegLocalVideoProvider,
         "mock": MockVideoProvider,
         "runway": RunwayVideoProvider,
+        "veo": VeoVideoProvider,
     }
 
 
@@ -267,6 +298,7 @@ PROVIDER_REGISTRY: dict[str, str] = {
     "ffmpeg": "app.providers.base.FFmpegLocalVideoProvider",
     "mock": "app.providers.base.MockVideoProvider",
     "runway": "app.providers.runway_provider.RunwayVideoProvider",
+    "veo": "app.providers.veo_provider.VeoVideoProvider",
 }
 
 
@@ -308,6 +340,17 @@ def list_registered_video_providers() -> list[dict[str, Any]]:
             "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
             "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["runway"]),
             "notes": "Requires Premium mode, X-Runway-Key, and explicit X-Confirm-Paid: true.",
+        },
+        {
+            "provider_id": "veo",
+            "label": "Google Veo 3.1 (BYOK Gemini Premium)",
+            "is_paid": True,
+            "is_mock": False,
+            "available": True,
+            "supported_durations": [4, 6, 8],
+            "supported_aspect_ratios": ["16:9", "9:16"],
+            "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["veo"]),
+            "notes": "Supports 1-3 reference images (forces 8s duration); requires Premium mode, X-Gemini-Key, and explicit approval.",
         },
     ]
 
@@ -394,6 +437,15 @@ def validate_video_generation_request(
             )
             fallback_suggestion = fallback_suggestion or (
                 "Compose a single multi-character keyframe manually and animate it with image_to_video."
+            )
+
+    forced_dur = caps.get("reference_forces_duration")
+    if forced_dur is not None and ref_count > 0:
+        req_dur = int(round(float(request.duration_seconds or 0)))
+        if req_dur != int(forced_dur):
+            warnings.append(
+                f"Provider '{pid}' forces duration to {int(forced_dur)}s when reference images are attached "
+                f"(requested {req_dur}s)."
             )
 
     if (request.negative_prompt or "").strip() and not caps.get("supports_negative_prompt"):

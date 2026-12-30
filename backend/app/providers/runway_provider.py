@@ -23,7 +23,11 @@ RUNWAY_RATIO_MAP = {
     "9:16": "720:1280",
     "1:1": "960:960",
 }
-RUNWAY_EST_USD_PER_SEC = 0.05
+RUNWAY_MODEL_EST_USD_PER_SEC: dict[str, float] = {
+    "gen4.5": 0.12,
+    "gen4_turbo": 0.05,
+}
+RUNWAY_EST_USD_PER_SEC = RUNWAY_MODEL_EST_USD_PER_SEC[DEFAULT_RUNWAY_MODEL]
 
 
 def _redact(message: str, secret: str) -> str:
@@ -57,7 +61,11 @@ class RunwayVideoProvider(VideoProvider):
         aspect_ratio: str = "16:9",
     ) -> dict[str, Any]:
         billable_dur = 10 if int(duration_seconds) >= 8 else 5
-        est = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+        rate = RUNWAY_MODEL_EST_USD_PER_SEC.get(
+            (self.model or DEFAULT_RUNWAY_MODEL).strip().lower(),
+            RUNWAY_EST_USD_PER_SEC,
+        )
+        est = round(billable_dur * rate, 2)
         return {
             "provider": self.provider_id,
             "model": self.model,
@@ -67,7 +75,7 @@ class RunwayVideoProvider(VideoProvider):
             "aspect_ratio": aspect_ratio,
             "ratio": RUNWAY_RATIO_MAP.get(aspect_ratio, "1280:720"),
             "unit": "per_second_estimate",
-            "notes": "Estimated (verify with provider dashboard).",
+            "notes": f"Estimated at ${rate:.2f}/s for {self.model} (verify with provider dashboard).",
         }
 
     def __init__(
