@@ -1378,7 +1378,7 @@ def assemble_final_video(
                 "duration_seconds": None,
                 "segments": segments_meta,
                 "skipped_scenes": skipped_scenes,
-                "message": "FFmpeg final concatenation timed out after 180 seconds.",
+                "message": f"FFmpeg final concatenation timed out after {concat_timeout} seconds.",
             }
         except OSError as exc:
             return {

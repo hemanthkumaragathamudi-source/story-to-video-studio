@@ -1,5 +1,7 @@
 import unittest
+from unittest import mock
 
+from app.providers import registry
 from app.providers.registry import list_all_providers, ping_provider
 
 
@@ -21,6 +23,21 @@ class TestProviderRegistryH(unittest.TestCase):
         }
         for desc in providers:
             self.assertTrue(required_keys.issubset(desc.keys()))
+            self.assertIsInstance(desc["available"], bool)
+
+    def test_rapidocr_reports_bool_false_when_uninstalled(self) -> None:
+        with mock.patch.object(
+            registry,
+            "check_local_ocr_available",
+            return_value={"local_ocr_available": False, "engine": None},
+        ):
+            rapid = next(p for p in list_all_providers() if p["id"] == "rapidocr")
+            self.assertIs(rapid["available"], False)
+            self.assertNotIn("ready", rapid["notes"].lower())
+
+            ping = ping_provider("rapidocr")
+            self.assertIs(ping["available"], False)
+            self.assertEqual(ping["status"], "not_installed")
 
     def test_ping_local_offline_and_missing_key(self) -> None:
         local = ping_provider("rule_based")

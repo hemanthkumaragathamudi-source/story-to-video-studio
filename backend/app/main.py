@@ -1637,6 +1637,7 @@ async def analyze_project_panel(
     project_id: str,
     file: UploadFile = File(...),
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> dict[str, Any]:
     try:
         project_dir = _resolve_project_dir(project_id)
@@ -1645,6 +1646,15 @@ async def analyze_project_panel(
             raise HTTPException(
                 status_code=404,
                 detail=f"Project '{project_id}' not found.",
+            )
+
+        offline = bool(project.get("offline_mode")) or (
+            isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+        )
+        if offline:
+            raise HTTPException(
+                status_code=403,
+                detail="Offline mode is active; Gemini Vision panel analysis is disabled.",
             )
 
         clean_gemini_key = (x_gemini_key or "").strip()
@@ -2716,6 +2726,7 @@ def _worker_render_scene(
     scene: dict[str, Any],
     runway_key: str | None = None,
     on_process: Any = None,
+    confirm_paid: bool = False,
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     repo_root = REPO_ROOT.resolve()
@@ -2753,10 +2764,41 @@ def _worker_render_scene(
         project = get_project(project_id) or {}
         mode = str(project.get("production_mode") or "free_local").lower()
         aspect_ratio = str(project.get("aspect_ratio") or "16:9")
-        # Background batch jobs never silently invoke billed APIs unless mode is premium.
-        if mode == "premium" and (runway_key or "").strip() and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS:
+        offline = bool(project.get("offline_mode"))
+        # Background batch jobs never silently invoke billed APIs unless mode is premium,
+        # offline_mode is disabled, explicit confirmation is provided, and budget allows.
+        if (
+            not offline
+            and mode == "premium"
+            and (runway_key or "").strip()
+            and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
+        ):
             rw = RunwayVideoProvider(api_key=runway_key.strip())  # type: ignore[union-attr]
             est = rw.estimate_cost(eff, aspect_ratio)
+            if not confirm_paid:
+                return {
+                    "status": "approval_required",
+                    "rendered": False,
+                    "provider": "runway",
+                    "estimate": est,
+                    "message": "Paid Runway render in background job requires explicit confirmation (confirm_paid=true).",
+                }
+            budget_limit = project.get("budget_limit_usd")
+            if budget_limit is not None:
+                spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
+                if spent + float(est["estimated_usd"]) > float(budget_limit):
+                    return {
+                        "status": "budget_exceeded",
+                        "rendered": False,
+                        "provider": "runway",
+                        "estimate": est,
+                        "spent_usd": round(spent, 4),
+                        "budget_limit_usd": float(budget_limit),
+                        "message": (
+                            f"Project budget limit (${float(budget_limit):.2f} USD) would be exceeded "
+                            f"(spent ${spent:.2f} + est. ${est['estimated_usd']:.2f})."
+                        ),
+                    }
             render_res = rw.generate_clip(
                 keyframe_path=str(kf_file),
                 prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
@@ -2767,6 +2809,7 @@ def _worker_render_scene(
             log_provider_usage(
                 project_id=project_id,
                 provider="runway",
+                domain="video",
                 model=rw.model,
                 scene_number=sn,
                 duration_seconds=float(est["duration_seconds"]),
@@ -2947,6 +2990,7 @@ def _execute_background_job(
             scene,
             runway_key=keys.get("runway"),
             on_process=set_process_cb,
+            confirm_paid=bool(payload.get("confirm_paid")),
         )
         if not res.get("rendered"):
             raise RuntimeError(str(res.get("message") or "Render failed."))
@@ -2967,6 +3011,7 @@ def _execute_background_job(
                 scene,
                 runway_key=keys.get("runway"),
                 on_process=set_process_cb,
+                confirm_paid=bool(payload.get("confirm_paid")),
             )
             if res.get("rendered"):
                 rendered += 1
@@ -3019,6 +3064,7 @@ def _execute_background_job(
                     scene,
                     runway_key=keys.get("runway"),
                     on_process=set_process_cb,
+                    confirm_paid=bool(payload.get("confirm_paid")),
                 )
                 if not r.get("rendered"):
                     raise RuntimeError(f"Scene {sn} render failed: {r.get('message')}")
@@ -3321,8 +3367,10 @@ async def run_page_ocr(
     page_id: int,
     payload: PageOcrRequest = Body(default=PageOcrRequest()),
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
+    project = get_project(project_id) or {}
     page = get_document_page(project_id, page_id)
     if page is None:
         raise HTTPException(status_code=404, detail=f"Page {page_id} not found.")
@@ -3337,7 +3385,10 @@ async def run_page_ocr(
         raise HTTPException(status_code=404, detail="Page image not found on disk.")
     img_bytes = img_path.read_bytes()
     mime = "image/png" if img_path.suffix.lower() == ".png" else "image/jpeg"
-    clean_gemini = (x_gemini_key or "").strip()
+    offline = bool(project.get("offline_mode")) or (
+        isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    )
+    clean_gemini = "" if offline else (x_gemini_key or "").strip()
 
     if payload.prefer_gemini and clean_gemini:
         provider = GeminiVisionOCRProvider(
@@ -3359,7 +3410,10 @@ async def run_page_ocr(
     try:
         ocr_res = await asyncio.to_thread(provider.extract_regions, img_bytes, order)
     except ValueError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(
+            status_code=502,
+            detail=redact_secrets(str(exc), [x_gemini_key]),
+        ) from exc
 
     updated = update_document_page(
         project_id,
@@ -3436,9 +3490,11 @@ async def run_story_analysis(
     payload: AnalyzeStoryRequest = Body(default=AnalyzeStoryRequest()),
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
     x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
-    if get_project(project_id) is None:
+    project = get_project(project_id)
+    if project is None:
         raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
 
     source_filename = payload.filename
@@ -3468,12 +3524,18 @@ async def run_story_analysis(
     if not text:
         raise HTTPException(status_code=400, detail="No story text available to analyze.")
 
+    offline = bool(project.get("offline_mode")) or (
+        isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    )
+    eff_gemini = None if offline else x_gemini_key
+    eff_groq = None if offline else x_groq_key
+
     try:
         analysis, provider_used = await asyncio.to_thread(
             analyze_story,
             text,
-            gemini_key=x_gemini_key,
-            groq_key=x_groq_key,
+            gemini_key=eff_gemini,
+            groq_key=eff_groq,
         )
     except ValueError as exc:
         raise HTTPException(
