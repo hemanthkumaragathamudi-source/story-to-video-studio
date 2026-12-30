@@ -2941,4 +2941,199 @@ class StudioApiClient {
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }
+
+  // =========================================================================
+  // Stage 5 API Methods — Scene Character Memory & Dry-Run Video Prepare
+  // =========================================================================
+
+  Future<List<SceneCharacterAssignment>> listSceneCharacters({
+    required String projectId,
+    required int sceneId,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/characters',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load scene characters.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /scenes/characters.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(SceneCharacterAssignment.fromJson)
+        .toList();
+  }
+
+  Future<SceneCharacterAssignment> upsertSceneCharacter({
+    required String projectId,
+    required int sceneId,
+    required int characterId,
+    int? outfitId,
+    String? consistencyOverride,
+    String? appearanceOverride,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/characters',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'character_id': characterId,
+            'outfit_id': outfitId,
+            'consistency_override': consistencyOverride,
+            'appearance_override': appearanceOverride,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to assign character.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return SceneCharacterAssignment.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<SceneCharacterAssignment> updateSceneCharacter({
+    required String projectId,
+    required int sceneId,
+    required int assignmentId,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/characters/$assignmentId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update assignment.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return SceneCharacterAssignment.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteSceneCharacter({
+    required String projectId,
+    required int sceneId,
+    required int assignmentId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/characters/$assignmentId',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to remove character assignment.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<List<CharacterSuggestion>> suggestSceneCharacters({
+    required String projectId,
+    required int sceneId,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/characters/suggest',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to suggest characters.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    final raw = decoded is Map<String, dynamic> ? decoded['suggestions'] : null;
+    if (raw is! List) {
+      return const <CharacterSuggestion>[];
+    }
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(CharacterSuggestion.fromJson)
+        .toList();
+  }
+
+  Future<SceneReferenceBundle> getSceneReferenceBundle({
+    required String projectId,
+    required int sceneId,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/reference-bundle',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load reference bundle.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return SceneReferenceBundle.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<VideoPrepareResult> prepareSceneVideo({
+    required String projectId,
+    required int sceneId,
+    String providerId = 'ffmpeg',
+    String generationMode = 'image_to_video',
+    double? durationSeconds,
+    String negativePrompt = '',
+    bool useCharacterMemory = true,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneId/video/prepare',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'provider_id': providerId,
+            'generation_mode': generationMode,
+            'duration_seconds': ?durationSeconds,
+            'negative_prompt': negativePrompt,
+            'use_character_memory': useCharacterMemory,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to prepare video request.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return VideoPrepareResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
 }

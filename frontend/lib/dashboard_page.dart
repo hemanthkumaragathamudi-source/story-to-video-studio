@@ -14,6 +14,8 @@ import 'widgets/assets_panel.dart';
 import 'widgets/audio_studio_panel.dart';
 import 'widgets/character_outfits_section.dart';
 import 'widgets/character_refs_strip.dart';
+import 'widgets/scene_characters_section.dart';
+import 'widgets/video_prepare_panel.dart';
 import 'widgets/confirm_dialog.dart';
 import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
@@ -6079,6 +6081,36 @@ class _DashboardPageState extends State<DashboardPage> {
                         ),
                 ),
               ),
+            ),
+          ],
+          if (scene.id != null) ...<Widget>[
+            SceneCharactersSection(
+              api: _api,
+              projectId: project.id,
+              sceneId: scene.id!,
+              projectCharacters: project.characters,
+              surfaceColor: _Palette.surface,
+              subtleColor: _Palette.subtle,
+              borderColor: _Palette.border,
+              inkColor: _Palette.ink,
+              secondaryColor: _Palette.inkSecondary,
+              mutedColor: _Palette.inkMuted,
+              onChanged: () {
+                _fetchProjectScenes(project.id);
+              },
+            ),
+            VideoPreparePanel(
+              api: _api,
+              projectId: project.id,
+              sceneId: scene.id!,
+              defaultDurationSeconds: scene.effectiveDurationSeconds,
+              surfaceColor: _Palette.surface,
+              subtleColor: _Palette.subtle,
+              borderColor: _Palette.border,
+              inkColor: _Palette.ink,
+              secondaryColor: _Palette.inkSecondary,
+              mutedColor: _Palette.inkMuted,
+              onRenderLocal: () => _renderSceneClip(project, scene),
             ),
           ],
           ShotsSection(
