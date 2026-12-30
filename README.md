@@ -75,3 +75,19 @@ Open **Settings** (gear icon in the top bar) to configure optional keys:
 - **Runway API Key** — Cloud image-to-video clip generation (`X-Runway-Key`)
 
 Keys are stored **encrypted locally** in Windows Credential Manager via `flutter_secure_storage`, transmitted only as per-request HTTP headers, redacted in backend error responses, and never logged, saved to SQLite, or committed to Git. Leave any field empty to stay in Free / Mock mode for that provider.
+
+## Persistent Character Memory & Reference-Guided Video (v1.1-local)
+
+- **Character Profiles & Reference Gallery:** Extended character sheets (`facial_features`, `eye_color`, `character_role`, `consistency_mode`: `locked` / `unlocked` / `custom`, `consistency_instructions`), plus categorized multi-reference galleries (`face`, `full_body`, `front`, `side`, `back`, `expressions`, `outfit`, `custom`) with primary flag, dimension probing, atomic replacement, reordering, and orphan file cleanup on character delete.
+- **Outfit Management:** Per-character outfits (`character_outfits`) with single-default toggling and non-destructive deletion (detaching linked references without deleting image files).
+- **Scene Character Memory:** Stable `scenes(id)`-keyed character/outfit assignments (`scene_character_assignments`) surviving scene reordering, read-only `Suggest from Text` matching (never auto-assigns), and deterministic reference-bundle compilation (`primary → outfit match → remaining sorted`).
+- **Honest Video Provider Capability Matrix (`POST /projects/{id}/scenes/{scene_id}/video/prepare`, dry-run \$0.00):**
+
+| Provider | `image_to_video` | `multi_reference` | `max_reference_images` | `character_identity` | `negative_prompt` |
+|---|---|---|---|---|---|
+| `ffmpeg` (Local Ken Burns) | Yes *(static keyframe)* | No | `0` | No | No |
+| `mock` (Stub) | Yes *(no MP4)* | No | `0` | No | No |
+| `runway` (BYOK Paid) | Yes | No | `1` | No | No |
+
+Live paid AI generation is **never** executed automatically — all paid requests require `production_mode = premium`, `offline_mode = false`, sufficient `budget_limit_usd`, and explicit confirmation (`X-Confirm-Paid: true`).
+
