@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from fastapi import UploadFile
+from fastapi import HTTPException, UploadFile
 from fastapi.responses import JSONResponse
 
 from app import main
@@ -218,6 +218,165 @@ class TestCostAndOfflineH(unittest.TestCase):
         self.assertNotIn(vision_secret, serialized)
         self.assertNotIn(llm_gemini_secret, serialized)
         self.assertNotIn(llm_groq_secret, serialized)
+
+    def test_worker_render_scene_guards_offline_approval_and_budget(self) -> None:
+        # 1. Offline mode forces free local render even with premium + key + confirm_paid.
+        database.update_project_settings("p1", production_mode="premium", offline_mode=True)
+        with mock.patch.object(main, "RunwayVideoProvider") as rw_cls:
+            with mock.patch.object(
+                main,
+                "render_scene_clip",
+                return_value={"status": "rendered", "rendered": True, "provider": "ffmpeg", "message": "ok"},
+            ):
+                res_off = main._worker_render_scene(
+                    "p1",
+                    self.scene,
+                    runway_key="rk_secret",
+                    confirm_paid=True,
+                )
+        rw_cls.assert_not_called()
+        self.assertEqual(res_off["provider"], "ffmpeg")
+
+        # 2. Without confirm_paid, returns approval_required without generating.
+        database.update_project_settings("p1", production_mode="premium", offline_mode=False)
+        with mock.patch.object(main, "RunwayVideoProvider") as rw_cls:
+            rw_cls.return_value.estimate_cost.return_value = {"duration_seconds": 5, "estimated_usd": 0.25}
+            res_unconf = main._worker_render_scene(
+                "p1",
+                self.scene,
+                runway_key="rk_secret",
+                confirm_paid=False,
+            )
+        self.assertEqual(res_unconf["status"], "approval_required")
+        self.assertFalse(res_unconf["rendered"])
+        rw_cls.return_value.generate_clip.assert_not_called()
+
+        # 3. Over budget_limit_usd returns budget_exceeded without generating.
+        database.update_project_settings(
+            "p1",
+            production_mode="premium",
+            offline_mode=False,
+            budget_limit_usd=0.10,
+        )
+        with mock.patch.object(main, "RunwayVideoProvider") as rw_cls:
+            rw_cls.return_value.estimate_cost.return_value = {"duration_seconds": 5, "estimated_usd": 0.25}
+            res_budget = main._worker_render_scene(
+                "p1",
+                self.scene,
+                runway_key="rk_secret",
+                confirm_paid=True,
+            )
+        self.assertEqual(res_budget["status"], "budget_exceeded")
+        self.assertFalse(res_budget["rendered"])
+        rw_cls.return_value.generate_clip.assert_not_called()
+
+        # 4. When confirmed and within budget, logs usage with domain="video".
+        database.update_project_settings(
+            "p1",
+            production_mode="premium",
+            offline_mode=False,
+            budget_limit_usd=10.0,
+        )
+        with mock.patch.object(main, "RunwayVideoProvider") as rw_cls:
+            rw_inst = rw_cls.return_value
+            rw_inst.model = "gen4.5"
+            rw_inst.estimate_cost.return_value = {"duration_seconds": 5, "estimated_usd": 0.25}
+            rw_inst.generate_clip.return_value = {"status": "runway_error", "rendered": False, "message": "mocked"}
+            main._worker_render_scene(
+                "p1",
+                self.scene,
+                runway_key="rk_secret",
+                confirm_paid=True,
+            )
+        entries = database.get_provider_usage_summary("p1")["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["provider"], "runway")
+        self.assertEqual(entries[0]["domain"], "video")
+
+    def test_byok_routes_respect_offline_mode(self) -> None:
+        kf_bytes = (self.tmp_dir / self.kf_rel).read_bytes()
+        upload = UploadFile(filename="panel.png", file=io.BytesIO(kf_bytes))
+
+        # Seed a document page pointing to the existing PNG keyframe.
+        pages = database.replace_document_pages(
+            "p1",
+            "comic.pdf",
+            [
+                {
+                    "page_number": 1,
+                    "page_type": "scanned",
+                    "image_path": self.kf_rel,
+                    "extracted_text": "",
+                    "ocr_regions": [],
+                    "ocr_provider": "manual",
+                    "reading_order": "ltr",
+                }
+            ],
+        )
+        page_id = int(pages[0]["id"])
+
+        # Test via X-Offline-Mode header even when project.offline_mode is False.
+        with mock.patch.object(main, "analyze_manhwa_panel") as vis_mock:
+            with self.assertRaises(HTTPException) as ctx:
+                asyncio.run(
+                    main.analyze_project_panel(
+                        project_id="p1",
+                        file=upload,
+                        x_gemini_key="gm_secret",
+                        x_offline_mode="true",
+                    )
+                )
+        self.assertEqual(ctx.exception.status_code, 403)
+        vis_mock.assert_not_called()
+
+        with mock.patch.object(main, "GeminiVisionOCRProvider") as ocr_mock:
+            with mock.patch.object(
+                main,
+                "check_local_ocr_available",
+                return_value={"local_ocr_available": False, "engine": None},
+            ):
+                ocr_resp = asyncio.run(
+                    main.run_page_ocr(
+                        project_id="p1",
+                        page_id=page_id,
+                        payload=main.PageOcrRequest(prefer_gemini=True),
+                        x_gemini_key="gm_secret",
+                        x_offline_mode="true",
+                    )
+                )
+        ocr_mock.assert_not_called()
+        self.assertEqual(ocr_resp["ocr"]["provider"], "manual")
+
+        with mock.patch.object(
+            main,
+            "analyze_story",
+            return_value=({"characters": [], "locations": [], "emotions": []}, "rule_based"),
+        ) as story_mock:
+            asyncio.run(
+                main.run_story_analysis(
+                    project_id="p1",
+                    payload=main.AnalyzeStoryRequest(text="A quiet hall."),
+                    x_gemini_key="gm_secret",
+                    x_groq_key="gq_secret",
+                    x_offline_mode="true",
+                )
+            )
+        story_mock.assert_called_once_with("A quiet hall.", gemini_key=None, groq_key=None)
+
+        # Also verify persisted project.offline_mode=True blocks analyze_project_panel.
+        database.update_project_settings("p1", offline_mode=True)
+        upload2 = UploadFile(filename="panel.png", file=io.BytesIO(kf_bytes))
+        with mock.patch.object(main, "analyze_manhwa_panel") as vis_mock2:
+            with self.assertRaises(HTTPException) as ctx2:
+                asyncio.run(
+                    main.analyze_project_panel(
+                        project_id="p1",
+                        file=upload2,
+                        x_gemini_key="gm_secret",
+                    )
+                )
+        self.assertEqual(ctx2.exception.status_code, 403)
+        vis_mock2.assert_not_called()
 
 
 if __name__ == "__main__":

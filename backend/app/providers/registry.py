@@ -53,7 +53,7 @@ def list_all_providers() -> list[dict[str, Any]]:
     """Return canonical ProviderDescriptor list across all 6 domains."""
     ffmpeg_ok = shutil.which("ffmpeg") is not None
     edge_ok = _is_module_installed("edge_tts")
-    rapid_ok = check_local_ocr_available()
+    rapid_ok = bool(check_local_ocr_available().get("local_ocr_available"))
     piper_ok = PiperTTSAudioProvider.is_installed()
     kokoro_ok = KokoroONNXAudioProvider.is_installed()
 
@@ -262,7 +262,7 @@ def ping_provider(
         ok = shutil.which("ffmpeg") is not None
         return _result(ok, "ready" if ok else "missing", "FFmpeg found on PATH." if ok else "FFmpeg not installed on PATH.")
     if pid == "rapidocr":
-        ok = check_local_ocr_available()
+        ok = bool(check_local_ocr_available().get("local_ocr_available"))
         return _result(ok, "ready" if ok else "not_installed", "RapidOCR ready." if ok else "Optional rapidocr-onnxruntime not installed.")
     if pid == "piper":
         ok = PiperTTSAudioProvider.is_installed()
