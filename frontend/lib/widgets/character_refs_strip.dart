@@ -363,7 +363,7 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
   }
 
   Widget _buildRefCard(CharacterReferenceItem ref, int index) {
-    final thumbUrl = widget.api.characterReferenceUrl(
+    final thumbUrl = widget.api.characterReferenceThumbUrl(
       widget.projectId,
       ref.filename,
       version: _imgVersion,

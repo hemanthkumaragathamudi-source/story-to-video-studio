@@ -268,16 +268,40 @@ class StudioApiClient {
     }
   }
 
+  Future<Map<String, dynamic>> getSplitImpact(String projectId) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/split/impact',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to check story re-split impact.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw const ApiException('Unexpected response from /split/impact.');
+    }
+    return decoded;
+  }
+
   Future<SplitResult> splitStoryIntoScenes({
     required String projectId,
     String? filename,
     String? geminiKey,
     String? groqKey,
+    bool? confirmReplace,
   }) async {
     final trimmedFilename = filename?.trim();
-    final body = (trimmedFilename != null && trimmedFilename.isNotEmpty)
-        ? <String, dynamic>{'filename': trimmedFilename}
-        : <String, dynamic>{};
+    final body = <String, dynamic>{
+      if (trimmedFilename != null && trimmedFilename.isNotEmpty)
+        'filename': trimmedFilename,
+      'confirm_replace': ?confirmReplace,
+    };
 
     final headers = <String, String>{'Content-Type': 'application/json'};
     final cleanGemini = geminiKey?.trim();
@@ -549,6 +573,19 @@ class StudioApiClient {
   }) {
     final base =
         '$baseUrl/projects/${Uri.encodeComponent(projectId)}/characters/references/${Uri.encodeComponent(filename)}';
+    if (version == null) {
+      return base;
+    }
+    return '$base?v=$version';
+  }
+
+  String characterReferenceThumbUrl(
+    String projectId,
+    String filename, {
+    int? version,
+  }) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/characters/references/${Uri.encodeComponent(filename)}/thumb';
     if (version == null) {
       return base;
     }

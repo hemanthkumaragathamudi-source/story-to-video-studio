@@ -2557,6 +2557,36 @@ class _DashboardPageState extends State<DashboardPage> {
         ? manualFilename
         : project.latestStoryFilename;
 
+    bool? confirmReplace;
+    if (project.scenes.isNotEmpty) {
+      try {
+        final impact = await _api.getSplitImpact(project.id);
+        if (!mounted) {
+          return;
+        }
+        if (impact['has_destructive_impact'] == true) {
+          final sc = impact['scene_count'] ?? 0;
+          final sh = impact['shot_count'] ?? 0;
+          final ca = impact['assignment_count'] ?? 0;
+          final cl = impact['rendered_clip_count'] ?? 0;
+          final confirmed = await showConfirmDialog(
+            context,
+            title: 'Replace Existing Storyboard?',
+            message:
+                'Re-splitting this story will replace $sc scene(s), delete $sh shot(s) '
+                'and $ca character assignment(s), and unlink $cl rendered clip(s). Continue?',
+            confirmLabel: 'Replace',
+          );
+          if (!confirmed || !mounted) {
+            return;
+          }
+          confirmReplace = true;
+        }
+      } catch (_) {
+        // Proceed with normal backend handling if impact check fails.
+      }
+    }
+
     setState(() {
       _generatingScenes = true;
       _scenesError = null;
@@ -2568,6 +2598,7 @@ class _DashboardPageState extends State<DashboardPage> {
         filename: filename,
         geminiKey: _apiKeys[ApiKeyProvider.gemini],
         groqKey: _apiKeys[ApiKeyProvider.groq],
+        confirmReplace: confirmReplace,
       );
       if (!mounted) {
         return;

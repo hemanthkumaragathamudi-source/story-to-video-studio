@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ from app.models.database import (
     add_shot,
     append_scene,
     apply_scene_reorder,
+    count_project_split_impact,
     delete_character,
     delete_character_outfit,
     delete_character_reference,
@@ -262,6 +264,7 @@ class ProjectCreateRequest(BaseModel):
 
 class SplitStoryRequest(BaseModel):
     filename: str | None = None
+    confirm_replace: bool | None = None
 
 
 class VoicePreviewRequest(BaseModel):
@@ -369,6 +372,140 @@ def _clean_optional_text(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned if cleaned else None
+
+
+MAX_REFERENCE_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB hard cap
+REFERENCE_UPLOAD_CHUNK_BYTES = 64 * 1024
+REFERENCE_THUMB_MAX_WIDTH = 256
+
+
+async def _read_upload_with_limit(
+    file: UploadFile,
+    max_bytes: int = MAX_REFERENCE_IMAGE_BYTES,
+) -> bytes:
+    """Read an UploadFile in 64 KB chunks and abort with HTTP 413 if max_bytes is exceeded."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(REFERENCE_UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds maximum allowed size ({max_bytes // (1024 * 1024)} MB).",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _thumb_path_for(chars_dir: Path, filename: str) -> Path:
+    thumbs_dir = (chars_dir / ".thumbs").resolve()
+    stem = Path(filename).stem
+    return (thumbs_dir / f"{stem}_w{REFERENCE_THUMB_MAX_WIDTH}.png").resolve()
+
+
+def _remove_reference_thumb(chars_dir: Path, filename: str) -> None:
+    thumbs_dir = (chars_dir / ".thumbs").resolve()
+    if chars_dir not in thumbs_dir.parents or not thumbs_dir.is_dir():
+        return
+    stem = Path(filename).stem
+    for cand in thumbs_dir.glob(f"{stem}_w*.png"):
+        resolved = cand.resolve()
+        if thumbs_dir in resolved.parents and resolved.is_file():
+            try:
+                resolved.unlink()
+            except OSError as exc:
+                logger.warning("Failed removing thumbnail %s: %s", resolved.name, exc)
+
+
+def _generate_reference_thumb(src_file: Path, thumb_file: Path, max_width: int = REFERENCE_THUMB_MAX_WIDTH) -> bool:
+    """Generate a cached PNG thumbnail via FFmpeg without modifying the original image."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None or not src_file.is_file():
+        return False
+    thumb_file.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        prefix=".thumb_",
+        suffix=".png",
+        dir=str(thumb_file.parent),
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(src_file),
+        "-vf",
+        f"scale='min({int(max_width)},iw)':-2",
+        "-frames:v",
+        "1",
+        str(tmp_path),
+    ]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
+        if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+            os.replace(tmp_path, thumb_file)
+            return True
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        logger.warning("Thumbnail generation failed for %s: %s", src_file.name, exc)
+    try:
+        if tmp_path.exists():
+            tmp_path.unlink()
+    except OSError:
+        pass
+    return False
+
+
+def _compile_scene_render_context(
+    project_id: str,
+    scene: dict[str, Any],
+    provider_id: str,
+    keyframe_path: str,
+    duration_seconds: float,
+    aspect_ratio: str,
+) -> tuple[dict[str, Any], str, VideoGenerationRequest, dict[str, Any]]:
+    """Compile Stage 3 character reference bundle and validate against provider capabilities."""
+    sid = scene.get("id")
+    assignments = (
+        list_scene_character_assignments(project_id, int(sid))
+        if sid is not None
+        else []
+    )
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    bundle = build_scene_reference_bundle(
+        scene,
+        assignments,
+        chars_by_id,
+        outfits_by_id,
+        refs_by_char,
+        default_outfits_by_char_id=default_outfits,
+    )
+    fallback_prompt = str(scene.get("visual_prompt") or scene.get("title") or f"Scene {scene.get('scene_number')}")
+    compiled_prompt = (bundle.get("prompt_text") or "").strip() or fallback_prompt
+    ref_paths = [str(r["image_path"]) for r in bundle["reference_images"] if r.get("image_path")]
+    char_context = "\n".join(c["prompt_block"] for c in bundle["characters"] if c.get("prompt_block"))
+    mode = "character_guided" if assignments else "image_to_video"
+    req = VideoGenerationRequest(
+        keyframe_path=keyframe_path,
+        prompt_text=compiled_prompt,
+        output_path=f"storage/projects/{project_id}/clips/scene_{scene.get('scene_number')}.mp4",
+        duration_seconds=duration_seconds,
+        aspect_ratio=aspect_ratio,
+        generation_mode=mode,
+        reference_image_paths=ref_paths,
+        character_context=char_context,
+    )
+    caps = dict(VIDEO_PROVIDER_CAPABILITIES.get(provider_id, {}))
+    validation = validate_video_generation_request(
+        caps,
+        req,
+        provider_id=provider_id,
+        character_count=len(bundle["characters"]),
+    )
+    return bundle, compiled_prompt, req, validation
 
 
 def _format_character_summary(char: dict[str, Any]) -> str:
@@ -579,6 +716,24 @@ async def upload_project_file(
     }
 
 
+@app.get("/projects/{project_id}/split/impact")
+async def get_project_split_impact(project_id: str) -> dict[str, Any]:
+    """Read-only report of existing scenes, shots, assignments, and media wiped on re-split."""
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    impact = count_project_split_impact(project_id)
+    has_impact = any(
+        impact[k] > 0
+        for k in ("scene_count", "shot_count", "assignment_count", "rendered_clip_count", "audio_count", "keyframe_count")
+    )
+    return {
+        "project_id": project_id,
+        **impact,
+        "has_destructive_impact": has_impact,
+    }
+
+
 @app.post("/projects/{project_id}/split")
 async def split_project_story(
     project_id: str,
@@ -586,7 +741,7 @@ async def split_project_story(
     x_gemini_key: str | None = Header(default=None, alias="X-Gemini-Key"),
     x_groq_key: str | None = Header(default=None, alias="X-Groq-Key"),
     x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
-) -> dict[str, Any]:
+) -> Any:
     project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id)
     if project is None:
@@ -633,9 +788,28 @@ async def split_project_story(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if payload is not None and payload.confirm_replace is False:
+        impact = count_project_split_impact(project_id)
+        if any(
+            impact[k] > 0
+            for k in ("scene_count", "shot_count", "assignment_count", "rendered_clip_count", "audio_count", "keyframe_count")
+        ):
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "code": "confirm_replace_required",
+                    "detail": (
+                        f"Re-splitting replaces {impact['scene_count']} scene(s), "
+                        f"cascades {impact['shot_count']} shot(s) and {impact['assignment_count']} character assignment(s), "
+                        f"and unlinks {impact['rendered_clip_count']} rendered clip(s)."
+                    ),
+                    "impact": impact,
+                },
+            )
+
     offline = bool(project.get("offline_mode")) or (isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true")
-    eff_gemini = None if offline else x_gemini_key
-    eff_groq = None if offline else x_groq_key
+    eff_gemini = x_gemini_key if (not offline and isinstance(x_gemini_key, str)) else None
+    eff_groq = x_groq_key if (not offline and isinstance(x_groq_key, str)) else None
 
     try:
         generated_scenes, provider_used = await asyncio.to_thread(
@@ -884,7 +1058,7 @@ async def upload_character_reference(
                 detail="Only .png, .jpg, and .jpeg character reference images are allowed.",
             )
 
-        data = await file.read()
+        data = await _read_upload_with_limit(file, MAX_REFERENCE_IMAGE_BYTES)
         is_valid, reason = validate_image_bytes(data, ext)
         if not is_valid:
             raise HTTPException(status_code=400, detail=reason)
@@ -924,6 +1098,7 @@ async def upload_character_reference(
             output_file,
             (".png", ".jpg", ".jpeg"),
         )
+        _remove_reference_thumb(chars_dir, f"char_{character_id}.png")
 
         relative_path = output_file.relative_to(REPO_ROOT).as_posix()
         updated = update_character(
@@ -960,6 +1135,36 @@ async def get_character_reference(project_id: str, filename: str) -> FileRespons
     guessed, _ = mimetypes.guess_type(str(target_file))
     media_type = guessed or "application/octet-stream"
     return FileResponse(target_file, media_type=media_type)
+
+
+@app.get("/projects/{project_id}/characters/references/{filename}/thumb")
+async def get_character_reference_thumbnail(project_id: str, filename: str) -> FileResponse:
+    """Serve a cached 256px-wide thumbnail for a character reference image (original untouched)."""
+    project_dir = _resolve_project_dir(project_id)
+    safe_filename = _validate_filename(filename)
+
+    chars_dir = (project_dir / "characters").resolve()
+    if project_dir not in chars_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid characters path.")
+
+    src_file = (chars_dir / safe_filename).resolve()
+    if chars_dir not in src_file.parents or not src_file.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail=f"Reference image '{safe_filename}' not found in project '{project_id}'.",
+        )
+
+    thumb_file = _thumb_path_for(chars_dir, safe_filename)
+    thumbs_dir = (chars_dir / ".thumbs").resolve()
+    if thumbs_dir in thumb_file.parents:
+        if thumb_file.is_file() and thumb_file.stat().st_mtime >= src_file.stat().st_mtime:
+            return FileResponse(thumb_file, media_type="image/png")
+        generated = await asyncio.to_thread(_generate_reference_thumb, src_file, thumb_file)
+        if generated and thumb_file.is_file():
+            return FileResponse(thumb_file, media_type="image/png")
+
+    guessed, _ = mimetypes.guess_type(str(src_file))
+    return FileResponse(src_file, media_type=guessed or "application/octet-stream")
 
 
 @app.get("/projects/{project_id}/characters")
@@ -1001,6 +1206,7 @@ async def remove_project_character(
                 if chars_dir in resolved.parents and resolved.is_file():
                     try:
                         resolved.unlink()
+                        _remove_reference_thumb(chars_dir, resolved.name)
                         removed_files += 1
                     except OSError as exc:
                         logger.warning("Failed deleting character file %s: %s", resolved.name, exc)
@@ -1243,10 +1449,18 @@ async def render_project_scene_clip(
                         "estimate": estimate,
                     },
                 )
+            bundle, compiled_prompt, _req, validation = _compile_scene_render_context(
+                project_id=project_id,
+                scene=scene,
+                provider_id="runway",
+                keyframe_path=str(keyframe_file),
+                duration_seconds=effective_duration,
+                aspect_ratio=aspect_ratio,
+            )
             render_result = await asyncio.to_thread(
                 runway_provider.generate_clip,
                 keyframe_path=str(keyframe_file),
-                prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {scene_number}",
+                prompt_text=compiled_prompt[:1000],
                 output_path=str(output_file),
                 duration=int(math.ceil(effective_duration)),
                 aspect_ratio=aspect_ratio,
@@ -1262,7 +1476,24 @@ async def render_project_scene_clip(
                 status=str(render_result.get("status") or "attempted"),
             )
             render_result["estimated_cost_usd"] = estimate["estimated_usd"]
+            render_result["character_memory_used"] = bool(bundle["characters"])
+            render_result["character_count"] = len(bundle["characters"])
+            render_result["reference_bundle_warnings"] = bundle["warnings"]
+            render_result["validation"] = validation
+            render_result["provider_note"] = (
+                "Compiled character memory prompt guidance sent; Runway image_to_video consumes 1 keyframe image only."
+                if bundle["characters"]
+                else "Single-keyframe Runway image_to_video render."
+            )
         else:
+            bundle, _compiled_prompt, _req, validation = _compile_scene_render_context(
+                project_id=project_id,
+                scene=scene,
+                provider_id="ffmpeg",
+                keyframe_path=str(keyframe_file),
+                duration_seconds=effective_duration,
+                aspect_ratio=aspect_ratio,
+            )
             render_result = await asyncio.to_thread(
                 render_scene_clip,
                 keyframe_path=str(keyframe_file),
@@ -1273,6 +1504,15 @@ async def render_project_scene_clip(
             )
             render_result["provider"] = "ffmpeg"
             render_result["estimated_cost_usd"] = 0.0
+            render_result["character_memory_used"] = False
+            render_result["character_count"] = len(bundle["characters"])
+            render_result["character_memory_warnings"] = (
+                list(bundle["warnings"]) + list(validation["warnings"])
+            )
+            render_result["validation"] = validation
+            render_result["animation_note"] = (
+                "Local FFmpeg Ken Burns animates a static keyframe image only (not AI character video generation)."
+            )
             if production_mode != "premium" and clean_runway_key:
                 render_result["mode_note"] = (
                     f"Blocked paid Runway API because project is in '{production_mode}' mode."
@@ -2910,9 +3150,17 @@ def _worker_render_scene(
                             f"(spent ${spent:.2f} + est. ${est['estimated_usd']:.2f})."
                         ),
                     }
+            bundle, compiled_prompt, _req, validation = _compile_scene_render_context(
+                project_id=project_id,
+                scene=scene,
+                provider_id="runway",
+                keyframe_path=str(kf_file),
+                duration_seconds=eff,
+                aspect_ratio=aspect_ratio,
+            )
             render_res = rw.generate_clip(
                 keyframe_path=str(kf_file),
-                prompt_text=scene.get("visual_prompt") or scene.get("title") or f"Scene {sn}",
+                prompt_text=compiled_prompt[:1000],
                 output_path=str(out_file),
                 duration=int(math.ceil(eff)),
                 aspect_ratio=aspect_ratio,
@@ -2927,7 +3175,24 @@ def _worker_render_scene(
                 estimated_cost_usd=float(est["estimated_usd"]),
                 status=str(render_res.get("status") or "attempted"),
             )
+            render_res["character_memory_used"] = bool(bundle["characters"])
+            render_res["character_count"] = len(bundle["characters"])
+            render_res["reference_bundle_warnings"] = bundle["warnings"]
+            render_res["validation"] = validation
+            render_res["provider_note"] = (
+                "Compiled character memory prompt guidance sent; Runway image_to_video consumes 1 keyframe image only."
+                if bundle["characters"]
+                else "Single-keyframe Runway image_to_video render."
+            )
         else:
+            bundle, _compiled_prompt, _req, validation = _compile_scene_render_context(
+                project_id=project_id,
+                scene=scene,
+                provider_id="ffmpeg",
+                keyframe_path=str(kf_file),
+                duration_seconds=eff,
+                aspect_ratio=aspect_ratio,
+            )
             render_res = render_scene_clip(
                 str(kf_file),
                 str(out_file),
@@ -2935,6 +3200,15 @@ def _worker_render_scene(
                 effects=scene.get("effects") if isinstance(scene.get("effects"), dict) else None,
                 aspect_ratio=aspect_ratio,
                 on_process=on_process,
+            )
+            render_res["character_memory_used"] = False
+            render_res["character_count"] = len(bundle["characters"])
+            render_res["character_memory_warnings"] = (
+                list(bundle["warnings"]) + list(validation["warnings"])
+            )
+            render_res["validation"] = validation
+            render_res["animation_note"] = (
+                "Local FFmpeg Ken Burns animates a static keyframe image only (not AI character video generation)."
             )
 
     if render_res.get("rendered"):
@@ -3758,7 +4032,7 @@ async def upload_character_extra_reference(
         ext = Path(file.filename).suffix.lower()
         if ext not in KEYFRAME_IMAGE_EXTENSIONS:
             raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
-        data = await file.read()
+        data = await _read_upload_with_limit(file, MAX_REFERENCE_IMAGE_BYTES)
         ok, reason = validate_image_bytes(data, ext)
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
@@ -3848,7 +4122,7 @@ async def replace_character_extra_reference(
         ext = Path(file.filename).suffix.lower()
         if ext not in KEYFRAME_IMAGE_EXTENSIONS:
             raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
-        data = await file.read()
+        data = await _read_upload_with_limit(file, MAX_REFERENCE_IMAGE_BYTES)
         ok, reason = validate_image_bytes(data, ext)
         if not ok:
             raise HTTPException(status_code=400, detail=reason)
@@ -3876,6 +4150,7 @@ async def replace_character_extra_reference(
             if chars_dir in old_file.parents and old_file.is_file():
                 try:
                     old_file.unlink()
+                    _remove_reference_thumb(chars_dir, old_file.name)
                 except OSError as exc:
                     logger.warning("Failed removing replaced reference %s: %s", old_raw, exc)
         if updated is None:
@@ -4303,6 +4578,7 @@ async def remove_character_extra_reference(
         if project_dir in cand.parents and cand.is_file():
             try:
                 cand.unlink()
+                _remove_reference_thumb((project_dir / "characters").resolve(), cand.name)
             except OSError as exc:
                 logger.warning("Failed deleting character reference %s: %s", raw, exc)
     return {"deleted": True, "ref_id": ref_id}
