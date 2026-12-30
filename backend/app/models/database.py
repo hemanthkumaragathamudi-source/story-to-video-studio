@@ -790,6 +790,43 @@ def update_project_final_video(
     return _normalize_project(row) if row is not None else None
 
 
+def count_project_split_impact(project_id: str) -> dict[str, int]:
+    """Read-only count of scenes, dependent rows, and generated media wiped on re-split."""
+    with get_connection() as conn:
+        scene_row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS scene_count,
+                SUM(CASE WHEN clip_path IS NOT NULL AND TRIM(clip_path) != '' THEN 1 ELSE 0 END) AS rendered_clip_count,
+                SUM(CASE WHEN audio_path IS NOT NULL AND TRIM(audio_path) != '' THEN 1 ELSE 0 END) AS audio_count,
+                SUM(CASE WHEN keyframe_path IS NOT NULL AND TRIM(keyframe_path) != '' THEN 1 ELSE 0 END) AS keyframe_count
+            FROM scenes
+            WHERE project_id = ?
+            """,
+            (project_id,),
+        ).fetchone()
+        shot_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM shots WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()[0]
+        )
+        assignment_count = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM scene_character_assignments WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()[0]
+        )
+    return {
+        "scene_count": int(scene_row["scene_count"] or 0),
+        "shot_count": shot_count,
+        "assignment_count": assignment_count,
+        "rendered_clip_count": int(scene_row["rendered_clip_count"] or 0),
+        "audio_count": int(scene_row["audio_count"] or 0),
+        "keyframe_count": int(scene_row["keyframe_count"] or 0),
+    }
+
+
 def replace_scenes(
     project_id: str,
     scenes: list[dict[str, Any]],
