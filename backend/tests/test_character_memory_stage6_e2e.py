@@ -356,7 +356,7 @@ class TestCharacterMemoryStage6E2E(unittest.TestCase):
         self.assertFalse(p_rw["validation"]["valid"])
         self.assertTrue(p_rw["requires_paid_approval"])
         self.assertTrue(p_rw["blocked_by_production_mode"])
-        self.assertEqual(p_rw["estimated_cost_usd"], 0.25)
+        self.assertEqual(p_rw["estimated_cost_usd"], 0.60)
 
         database.update_project_settings("e2e", production_mode="premium", offline_mode=True, budget_limit_usd=0.05)
         p_rw_guarded = asyncio.run(

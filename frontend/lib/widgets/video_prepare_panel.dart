@@ -165,8 +165,12 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                           onChanged: _busy
                               ? null
                               : (v) {
-                                  if (v != null) {
-                                    setState(() => _providerId = v);
+                                  if (v != null && v != _providerId) {
+                                    setState(() {
+                                      _providerId = v;
+                                      _result = null;
+                                      _error = null;
+                                    });
                                   }
                                 },
                         ),
@@ -257,6 +261,14 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                         ),
                     ],
                   ),
+                  if (res == null && _providerId == 'veo') ...<Widget>[
+                    const SizedBox(height: 6),
+                    Text(
+                      'Veo 3.1 (BYOK X-Gemini-Key): up to 3 reference images, '
+                      'native audio, forces 8s duration with refs. Dry run validates only (\$0.00).',
+                      style: TextStyle(fontSize: 10, color: widget.mutedColor),
+                    ),
+                  ],
                   if (_error != null) ...<Widget>[
                     const SizedBox(height: 6),
                     Text(
@@ -282,6 +294,18 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                         _badge(
                           'max refs: ${res.capabilities.maxReferenceImages}',
                         ),
+                        if (res.capabilities.supportsNativeAudio)
+                          _badge('native audio: yes'),
+                        if (res.capabilities.supportsLastFrame)
+                          _badge('last frame: yes'),
+                        if (res.capabilities.supportedResolutions.isNotEmpty)
+                          _badge(
+                            'res: ${res.capabilities.supportedResolutions.join('/')}',
+                          ),
+                        if (res.capabilities.referenceForcesDuration != null)
+                          _badge(
+                            'forces ${res.capabilities.referenceForcesDuration}s w/ refs',
+                          ),
                         _badge(
                           'est: \$${res.estimatedCostUsd.toStringAsFixed(2)}',
                         ),
@@ -302,6 +326,33 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                         'Local FFmpeg Ken Burns animates a static keyframe only (not AI video generation).',
                         style:
                             TextStyle(fontSize: 10, color: widget.mutedColor),
+                      ),
+                    ],
+                    if (res.capabilities.referenceForcesDuration != null &&
+                        res.referenceImagePaths.isNotEmpty) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Text(
+                        'Duration note: ${res.providerId} forces '
+                        '${res.capabilities.referenceForcesDuration}s when reference images are attached '
+                        '(${res.referenceImagePaths.length} ref(s) included).',
+                        style: TextStyle(
+                          fontSize: 10,
+                          color: widget.secondaryColor,
+                        ),
+                      ),
+                    ],
+                    if (res.requiresPaidApproval ||
+                        res.blockedByOffline ||
+                        res.blockedByProductionMode ||
+                        res.wouldExceedBudget) ...<Widget>[
+                      const SizedBox(height: 6),
+                      Text(
+                        _buildGuardSummary(res),
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: widget.inkColor,
+                        ),
                       ),
                     ],
                     if (res.validation.errors.isNotEmpty) ...<Widget>[
@@ -344,6 +395,16 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
         ],
       ),
     );
+  }
+
+  String _buildGuardSummary(VideoPrepareResult res) {
+    final reasons = <String>[];
+    if (res.requiresPaidApproval) reasons.add('paid approval required');
+    if (res.blockedByProductionMode) reasons.add('switch to Premium mode');
+    if (res.blockedByOffline) reasons.add('disable Offline mode');
+    if (res.wouldExceedBudget) reasons.add('exceeds project budget');
+    return 'Dry-run only (no charge): \$${res.estimatedCostUsd.toStringAsFixed(2)} est. '
+        '— ${reasons.join(' · ')}.';
   }
 
   Widget _badge(String text) {
