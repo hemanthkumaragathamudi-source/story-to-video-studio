@@ -649,6 +649,32 @@ def init_db() -> None:
         )
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS scene_character_assignments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id TEXT NOT NULL,
+                scene_id INTEGER NOT NULL,
+                character_id INTEGER NOT NULL,
+                outfit_id INTEGER,
+                consistency_override TEXT,
+                appearance_override TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(scene_id, character_id),
+                FOREIGN KEY(project_id) REFERENCES projects(project_id),
+                FOREIGN KEY(scene_id) REFERENCES scenes(id) ON DELETE CASCADE,
+                FOREIGN KEY(character_id) REFERENCES characters(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_scene_char_assign_scene
+            ON scene_character_assignments(project_id, scene_id, sort_order, id)
+            """
+        )
+        conn.execute(
+            """
             CREATE INDEX IF NOT EXISTS idx_shots_scene_num
             ON shots(scene_id, shot_number)
             """
@@ -768,7 +794,12 @@ def replace_scenes(
     project_id: str,
     scenes: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Replace all saved scenes for a project inside one transaction."""
+    """Replace all saved scenes for a project inside one transaction.
+
+    WARNING: Deleting scenes cascades `shots` and `scene_character_assignments`
+    linked via `scenes(id) ON DELETE CASCADE`. Callers should warn or preserve
+    before re-splitting an already-configured storyboard.
+    """
     now = _now_iso()
     with get_connection() as conn:
         conn.execute("DELETE FROM scenes WHERE project_id = ?", (project_id,))
@@ -2719,10 +2750,232 @@ def delete_character_outfit(
             (project_id, character_id, outfit_id),
         )
         conn.execute(
+            "UPDATE scene_character_assignments SET outfit_id = NULL "
+            "WHERE project_id = ? AND character_id = ? AND outfit_id = ?",
+            (project_id, character_id, outfit_id),
+        )
+        conn.execute(
             "DELETE FROM character_outfits WHERE project_id = ? AND character_id = ? AND id = ?",
             (project_id, character_id, outfit_id),
         )
     return _normalize_character_outfit(row)
+
+
+# ---------------------------------------------------------------------------
+# Stage 3 Helpers — Scene Character Assignments (keyed on scenes.id)
+# ---------------------------------------------------------------------------
+
+_SCENE_CHAR_ASSIGN_SELECT = """
+    SELECT
+        id,
+        project_id,
+        scene_id,
+        character_id,
+        outfit_id,
+        consistency_override,
+        appearance_override,
+        sort_order,
+        created_at,
+        updated_at
+    FROM scene_character_assignments
+"""
+
+
+def get_scene_by_id(project_id: str, scene_id: int) -> dict[str, Any] | None:
+    """Fetch a single scene by project_id and stable primary key scene_id."""
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_SCENE_SELECT} WHERE project_id = ? AND id = ?",
+            (project_id, scene_id),
+        ).fetchone()
+    return _normalize_scene(row) if row is not None else None
+
+
+def _sync_scene_character_ids_conn(
+    conn: sqlite3.Connection,
+    project_id: str,
+    scene_id: int,
+) -> None:
+    rows = conn.execute(
+        "SELECT character_id FROM scene_character_assignments "
+        "WHERE project_id = ? AND scene_id = ? ORDER BY sort_order ASC, id ASC",
+        (project_id, scene_id),
+    ).fetchall()
+    ids = [int(r["character_id"]) for r in rows]
+    conn.execute(
+        "UPDATE scenes SET character_ids = ?, updated_at = ? WHERE project_id = ? AND id = ?",
+        (json.dumps(ids), _now_iso(), project_id, scene_id),
+    )
+
+
+def list_scene_character_assignments(
+    project_id: str,
+    scene_id: int,
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        rows = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE project_id = ? AND scene_id = ? "
+            "ORDER BY sort_order ASC, id ASC",
+            (project_id, scene_id),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE project_id = ? AND scene_id = ? AND id = ?",
+            (project_id, scene_id, assignment_id),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def upsert_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    character_id: int,
+    *,
+    outfit_id: int | None = None,
+    consistency_override: str | None = None,
+    appearance_override: str | None = None,
+    sort_order: int | None = None,
+) -> dict[str, Any]:
+    now = _now_iso()
+    with get_connection() as conn:
+        existing = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE project_id = ? AND scene_id = ? AND character_id = ?",
+            (project_id, scene_id, character_id),
+        ).fetchone()
+        if existing is not None:
+            new_order = int(existing["sort_order"]) if sort_order is None else int(sort_order)
+            conn.execute(
+                """
+                UPDATE scene_character_assignments
+                SET outfit_id = ?,
+                    consistency_override = ?,
+                    appearance_override = ?,
+                    sort_order = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    outfit_id,
+                    consistency_override,
+                    appearance_override,
+                    new_order,
+                    now,
+                    int(existing["id"]),
+                ),
+            )
+            row_id = int(existing["id"])
+        else:
+            if sort_order is None:
+                max_row = conn.execute(
+                    "SELECT COALESCE(MAX(sort_order), -1) FROM scene_character_assignments "
+                    "WHERE project_id = ? AND scene_id = ?",
+                    (project_id, scene_id),
+                ).fetchone()
+                next_order = int(max_row[0]) + 1 if max_row else 0
+            else:
+                next_order = int(sort_order)
+            cursor = conn.execute(
+                """
+                INSERT INTO scene_character_assignments (
+                    project_id, scene_id, character_id, outfit_id,
+                    consistency_override, appearance_override, sort_order,
+                    created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    project_id,
+                    scene_id,
+                    character_id,
+                    outfit_id,
+                    consistency_override,
+                    appearance_override,
+                    next_order,
+                    now,
+                    now,
+                ),
+            )
+            row_id = int(cursor.lastrowid)
+        _sync_scene_character_ids_conn(conn, project_id, scene_id)
+        row = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE id = ?",
+            (row_id,),
+        ).fetchone()
+    return dict(row)
+
+
+_SCENE_CHAR_ASSIGN_UPDATABLE_FIELDS = {
+    "outfit_id",
+    "consistency_override",
+    "appearance_override",
+    "sort_order",
+    "updated_at",
+}
+
+
+def update_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    updates = {
+        key: value
+        for key, value in fields.items()
+        if key in _SCENE_CHAR_ASSIGN_UPDATABLE_FIELDS
+    }
+    if not updates:
+        return get_scene_character_assignment(project_id, scene_id, assignment_id)
+    updates["updated_at"] = _now_iso()
+    with get_connection() as conn:
+        existing = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE project_id = ? AND scene_id = ? AND id = ?",
+            (project_id, scene_id, assignment_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+        params = list(updates.values()) + [project_id, scene_id, assignment_id]
+        conn.execute(
+            f"UPDATE scene_character_assignments SET {assignments} "
+            "WHERE project_id = ? AND scene_id = ? AND id = ?",
+            params,
+        )
+        _sync_scene_character_ids_conn(conn, project_id, scene_id)
+        row = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE id = ?",
+            (assignment_id,),
+        ).fetchone()
+    return dict(row) if row is not None else None
+
+
+def delete_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_SCENE_CHAR_ASSIGN_SELECT} WHERE project_id = ? AND scene_id = ? AND id = ?",
+            (project_id, scene_id, assignment_id),
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM scene_character_assignments "
+            "WHERE project_id = ? AND scene_id = ? AND id = ?",
+            (project_id, scene_id, assignment_id),
+        )
+        _sync_scene_character_ids_conn(conn, project_id, scene_id)
+    return dict(row)
 
 
 def set_scene_review_status(

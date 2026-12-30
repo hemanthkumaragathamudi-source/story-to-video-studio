@@ -37,6 +37,7 @@ from app.models.database import (
     delete_character_reference,
     delete_image_asset,
     delete_scene,
+    delete_scene_character_assignment,
     delete_shot,
     get_character,
     get_character_outfit,
@@ -48,6 +49,8 @@ from app.models.database import (
     get_project,
     get_provider_usage_summary,
     get_scene,
+    get_scene_by_id,
+    get_scene_character_assignment,
     get_shot,
     init_db,
     list_character_outfits,
@@ -58,6 +61,7 @@ from app.models.database import (
     list_jobs,
     list_project_shots,
     list_projects,
+    list_scene_character_assignments,
     list_scenes,
     list_shots,
     log_provider_usage,
@@ -95,6 +99,7 @@ from app.models.database import (
     update_project_settings,
     update_scene,
     update_scene_audio,
+    update_scene_character_assignment,
     update_scene_clip,
     update_scene_keyframe,
     update_sfx_event,
@@ -104,6 +109,7 @@ from app.models.database import (
     update_shot_sfx,
     update_subtitle_cue,
     upsert_project,
+    upsert_scene_character_assignment,
 )
 from app.providers.audio_provider import (
     DEFAULT_TTS_VOICES,
@@ -132,6 +138,10 @@ from app.providers.ocr_provider import (
 )
 from app.providers.registry import list_all_providers, ping_provider, redact_secrets
 from app.providers.runway_provider import RunwayVideoProvider
+from app.services.character_prompt_builder import (
+    build_scene_reference_bundle,
+    suggest_characters_in_scene_text,
+)
 from app.services.document_parser import (
     extract_document_text,
     validate_docx_bytes,
@@ -327,6 +337,20 @@ class CharacterOutfitUpdateRequest(BaseModel):
     name: str | None = None
     description: str | None = None
     is_default: bool | None = None
+
+
+class SceneCharacterAssignRequest(BaseModel):
+    character_id: int
+    outfit_id: int | None = None
+    consistency_override: str | None = None
+    appearance_override: str | None = None
+
+
+class SceneCharacterUpdateRequest(BaseModel):
+    outfit_id: int | None = None
+    consistency_override: str | None = None
+    appearance_override: str | None = None
+    sort_order: int | None = None
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -3942,6 +3966,199 @@ async def remove_character_outfit(
     if deleted is None:
         raise HTTPException(status_code=404, detail="Outfit not found.")
     return {"deleted": True, "outfit_id": outfit_id}
+
+
+# --- Stage 3: Scene Character Assignments & Reference Bundle ---
+
+
+def _collect_scene_memory_maps(
+    project_id: str,
+) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
+    chars = list_characters(project_id)
+    chars_by_id = {int(c["id"]): c for c in chars}
+    outfits_by_id: dict[int, dict[str, Any]] = {}
+    default_outfits_by_char: dict[int, dict[str, Any]] = {}
+    refs_by_char: dict[int, list[dict[str, Any]]] = {}
+    for c in chars:
+        cid = int(c["id"])
+        c_outfits = list_character_outfits(project_id, cid)
+        for o in c_outfits:
+            outfits_by_id[int(o["id"])] = o
+            if o.get("is_default"):
+                default_outfits_by_char[cid] = o
+        refs_by_char[cid] = list_character_references(project_id, cid)
+    return chars_by_id, outfits_by_id, refs_by_char, default_outfits_by_char
+
+
+def _enrich_scene_assignments(project_id: str, scene_id: int) -> list[dict[str, Any]]:
+    assignments = list_scene_character_assignments(project_id, scene_id)
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    enriched: list[dict[str, Any]] = []
+    for a in assignments:
+        cid = int(a["character_id"])
+        char = chars_by_id.get(cid)
+        if char is None:
+            continue
+        oid = a.get("outfit_id")
+        outfit = outfits_by_id.get(int(oid)) if oid is not None else default_outfits.get(cid)
+        item = dict(a)
+        item["character_name"] = char.get("name")
+        item["consistency_mode"] = a.get("consistency_override") or char.get("consistency_mode") or "locked"
+        item["resolved_outfit_id"] = int(outfit["id"]) if outfit else None
+        item["resolved_outfit_name"] = outfit.get("name") if outfit else None
+        item["resolved_outfit_description"] = (
+            outfit.get("description") if outfit else char.get("outfit")
+        )
+        item["reference_count"] = len(refs_by_char.get(cid) or [])
+        enriched.append(item)
+    return enriched
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/characters")
+async def get_scene_character_assignments(project_id: str, scene_id: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_scene_by_id(project_id, scene_id) is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    return _enrich_scene_assignments(project_id, scene_id)
+
+
+@app.post("/projects/{project_id}/scenes/{scene_id}/characters")
+async def assign_character_to_scene(
+    project_id: str,
+    scene_id: int,
+    payload: SceneCharacterAssignRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_scene_by_id(project_id, scene_id) is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    if get_character(project_id, int(payload.character_id)) is None:
+        raise HTTPException(status_code=400, detail="character_id does not belong to this project.")
+    if payload.outfit_id is not None:
+        if get_character_outfit(project_id, int(payload.character_id), int(payload.outfit_id)) is None:
+            raise HTTPException(
+                status_code=400,
+                detail="outfit_id does not belong to this character and project.",
+            )
+    override_mode = _clean_optional_text(payload.consistency_override)
+    if override_mode is not None:
+        override_mode = override_mode.lower()
+        if override_mode not in VALID_CONSISTENCY_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid consistency_override '{override_mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+            )
+    upsert_scene_character_assignment(
+        project_id,
+        scene_id,
+        int(payload.character_id),
+        outfit_id=int(payload.outfit_id) if payload.outfit_id is not None else None,
+        consistency_override=override_mode,
+        appearance_override=_clean_optional_text(payload.appearance_override),
+    )
+    enriched = _enrich_scene_assignments(project_id, scene_id)
+    for item in enriched:
+        if int(item["character_id"]) == int(payload.character_id):
+            return item
+    raise HTTPException(status_code=500, detail="Failed loading saved assignment.")
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/characters/suggest")
+async def suggest_scene_characters(project_id: str, scene_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    chars = list_characters(project_id)
+    assigned = {
+        int(a["character_id"])
+        for a in list_scene_character_assignments(project_id, scene_id)
+    }
+    return {
+        "scene_id": scene_id,
+        "suggestions": suggest_characters_in_scene_text(scene, chars, assigned),
+    }
+
+
+@app.patch("/projects/{project_id}/scenes/{scene_id}/characters/{assignment_id}")
+async def edit_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+    payload: SceneCharacterUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    existing = get_scene_character_assignment(project_id, scene_id, assignment_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    cid = int(existing["character_id"])
+    for key, value in raw_updates.items():
+        if key == "outfit_id":
+            if value is None:
+                cleaned["outfit_id"] = None
+            else:
+                oid = int(value)
+                if get_character_outfit(project_id, cid, oid) is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="outfit_id does not belong to this character and project.",
+                    )
+                cleaned["outfit_id"] = oid
+        elif key == "consistency_override":
+            if value is None or not str(value).strip():
+                cleaned["consistency_override"] = None
+            else:
+                mode = str(value).strip().lower()
+                if mode not in VALID_CONSISTENCY_MODES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid consistency_override '{mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+                    )
+                cleaned["consistency_override"] = mode
+        elif key == "sort_order":
+            if value is not None:
+                cleaned["sort_order"] = int(value)
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_scene_character_assignment(project_id, scene_id, assignment_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    for item in _enrich_scene_assignments(project_id, scene_id):
+        if int(item["id"]) == assignment_id:
+            return item
+    return updated
+
+
+@app.delete("/projects/{project_id}/scenes/{scene_id}/characters/{assignment_id}")
+async def remove_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    deleted = delete_scene_character_assignment(project_id, scene_id, assignment_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    return {"deleted": True, "assignment_id": assignment_id}
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/reference-bundle")
+async def get_scene_reference_bundle(project_id: str, scene_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    assignments = list_scene_character_assignments(project_id, scene_id)
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    return build_scene_reference_bundle(
+        scene,
+        assignments,
+        chars_by_id,
+        outfits_by_id,
+        refs_by_char,
+        default_outfits_by_char_id=default_outfits,
+    )
 
 
 @app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")
