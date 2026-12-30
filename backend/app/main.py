@@ -126,9 +126,13 @@ from app.providers.audio_provider import (
     synthesize_voice_preview,
 )
 from app.providers.base import (
+    VIDEO_PROVIDER_CAPABILITIES,
     FFmpegLocalVideoProvider,
+    VideoGenerationRequest,
     list_registered_video_providers,
+    validate_video_generation_request,
 )
+from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
 from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
@@ -137,7 +141,6 @@ from app.providers.ocr_provider import (
     check_local_ocr_available,
 )
 from app.providers.registry import list_all_providers, ping_provider, redact_secrets
-from app.providers.runway_provider import RunwayVideoProvider
 from app.services.character_prompt_builder import (
     build_scene_reference_bundle,
     suggest_characters_in_scene_text,
@@ -351,6 +354,14 @@ class SceneCharacterUpdateRequest(BaseModel):
     consistency_override: str | None = None
     appearance_override: str | None = None
     sort_order: int | None = None
+
+
+class VideoPrepareRequest(BaseModel):
+    provider_id: str = "ffmpeg"
+    generation_mode: str = "image_to_video"
+    duration_seconds: float | None = None
+    negative_prompt: str = ""
+    use_character_memory: bool = True
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -4159,6 +4170,121 @@ async def get_scene_reference_bundle(project_id: str, scene_id: int) -> dict[str
         refs_by_char,
         default_outfits_by_char_id=default_outfits,
     )
+
+
+@app.post("/projects/{project_id}/scenes/{scene_id}/video/prepare")
+async def prepare_scene_video_request(
+    project_id: str,
+    scene_id: int,
+    payload: VideoPrepareRequest = Body(default=VideoPrepareRequest()),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+) -> dict[str, Any]:
+    """Dry-run ($0.00) builder validating a reference-guided VideoGenerationRequest."""
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+
+    pid = (payload.provider_id or "ffmpeg").strip().lower()
+    if pid == "mock_video":
+        pid = "mock"
+    if pid not in VIDEO_PROVIDER_CAPABILITIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown video provider '{pid}'. Allowed: {', '.join(VIDEO_PROVIDER_CAPABILITIES.keys())}.",
+        )
+
+    caps = dict(VIDEO_PROVIDER_CAPABILITIES[pid])
+    mode = (payload.generation_mode or "image_to_video").strip().lower()
+    aspect_ratio = str(project.get("aspect_ratio") or "16:9")
+    duration = float(payload.duration_seconds or scene.get("duration_seconds") or 5.0)
+    duration = max(1.0, min(60.0, duration))
+
+    assignments = list_scene_character_assignments(project_id, scene_id) if payload.use_character_memory else []
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    bundle = build_scene_reference_bundle(
+        scene,
+        assignments,
+        chars_by_id,
+        outfits_by_id,
+        refs_by_char,
+        default_outfits_by_char_id=default_outfits,
+    )
+
+    ref_paths = [str(r["image_path"]) for r in bundle["reference_images"] if r.get("image_path")]
+    char_context = "\n".join(c["prompt_block"] for c in bundle["characters"] if c.get("prompt_block"))
+    keyframe_path = str(scene.get("keyframe_path") or "")
+
+    req = VideoGenerationRequest(
+        keyframe_path=keyframe_path,
+        prompt_text=bundle["prompt_text"] or str(scene.get("visual_prompt") or scene.get("title") or ""),
+        output_path=f"storage/projects/{project_id}/clips/scene_{scene['scene_number']}.mp4",
+        duration_seconds=duration,
+        aspect_ratio=aspect_ratio,
+        generation_mode=mode,
+        reference_image_paths=ref_paths,
+        character_context=char_context,
+        negative_prompt=(payload.negative_prompt or "").strip(),
+    )
+
+    validation = validate_video_generation_request(
+        caps,
+        req,
+        provider_id=pid,
+        character_count=len(bundle["characters"]),
+    )
+
+    is_paid = pid == "runway"
+    production_mode = str(project.get("production_mode") or "free_local").lower()
+    offline = bool(project.get("offline_mode")) or (
+        isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    )
+    if is_paid:
+        billable_dur = 10 if int(duration) >= 8 else 5
+        estimated_usd = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+    else:
+        estimated_usd = 0.0
+
+    budget_limit = project.get("budget_limit_usd")
+    spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
+    would_exceed_budget = (
+        is_paid
+        and budget_limit is not None
+        and (spent + estimated_usd > float(budget_limit))
+    )
+
+    return {
+        "scene_id": scene_id,
+        "scene_number": scene.get("scene_number"),
+        "provider_id": pid,
+        "capabilities": caps,
+        "request_preview": {
+            "generation_mode": req.generation_mode,
+            "keyframe_path": req.keyframe_path or None,
+            "prompt_text": req.prompt_text,
+            "character_context": req.character_context,
+            "reference_image_paths": req.reference_image_paths,
+            "negative_prompt": req.negative_prompt,
+            "duration_seconds": req.duration_seconds,
+            "aspect_ratio": req.aspect_ratio,
+            "output_path": req.output_path,
+        },
+        "reference_bundle_summary": {
+            "character_count": len(bundle["characters"]),
+            "reference_count": len(ref_paths),
+            "warnings": bundle["warnings"],
+        },
+        "validation": validation,
+        "estimated_cost_usd": estimated_usd,
+        "requires_paid_approval": is_paid,
+        "offline_mode": offline,
+        "blocked_by_offline": is_paid and offline,
+        "blocked_by_production_mode": is_paid and production_mode != "premium",
+        "would_exceed_budget": would_exceed_budget,
+    }
 
 
 @app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")

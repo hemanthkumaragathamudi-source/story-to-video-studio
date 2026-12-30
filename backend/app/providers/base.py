@@ -3,6 +3,55 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Callable
 
 
+VALID_VIDEO_GENERATION_MODES = (
+    "text_to_video",
+    "image_to_video",
+    "character_guided",
+)
+
+VIDEO_PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "ffmpeg": {
+        "supports_text_to_video": False,
+        "supports_image_to_video": True,
+        "supports_multi_reference": False,
+        "max_reference_images": 0,
+        "supports_character_identity": False,
+        "supports_multiple_characters": False,
+        "supports_negative_prompt": False,
+        "supports_duration": True,
+        "supports_aspect_ratio": True,
+        "supports_async_jobs": True,
+        "supports_cancellation": True,
+    },
+    "mock": {
+        "supports_text_to_video": False,
+        "supports_image_to_video": True,
+        "supports_multi_reference": False,
+        "max_reference_images": 0,
+        "supports_character_identity": False,
+        "supports_multiple_characters": False,
+        "supports_negative_prompt": False,
+        "supports_duration": True,
+        "supports_aspect_ratio": True,
+        "supports_async_jobs": False,
+        "supports_cancellation": False,
+    },
+    "runway": {
+        "supports_text_to_video": False,
+        "supports_image_to_video": True,
+        "supports_multi_reference": False,
+        "max_reference_images": 1,
+        "supports_character_identity": False,
+        "supports_multiple_characters": False,
+        "supports_negative_prompt": False,
+        "supports_duration": True,
+        "supports_aspect_ratio": True,
+        "supports_async_jobs": True,
+        "supports_cancellation": True,
+    },
+}
+
+
 @dataclass
 class VideoGenerationRequest:
     """Standardized input request for any local or AI video provider."""
@@ -17,6 +66,10 @@ class VideoGenerationRequest:
     effects: dict[str, Any] = field(default_factory=dict)
     sfx_path: str | None = None
     on_process: Callable[[Any], None] | None = None
+    generation_mode: str = "image_to_video"
+    reference_image_paths: list[str] = field(default_factory=list)
+    character_context: str = ""
+    negative_prompt: str = ""
 
 
 @dataclass
@@ -65,6 +118,10 @@ class VideoProvider(ABC):
     @property
     def supported_aspect_ratios(self) -> list[str]:
         return ["16:9", "9:16", "1:1"]
+
+    @property
+    def capabilities(self) -> dict[str, Any]:
+        return dict(VIDEO_PROVIDER_CAPABILITIES.get(self.provider_id, {}))
 
     @abstractmethod
     def estimate_cost(
@@ -227,6 +284,7 @@ def list_registered_video_providers() -> list[dict[str, Any]]:
             "available": ffmpeg_ok,
             "supported_durations": list(range(1, 61)),
             "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+            "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["ffmpeg"]),
             "notes": "Free local CPU rendering with Ken Burns motion and anime VFX.",
         },
         {
@@ -237,6 +295,7 @@ def list_registered_video_providers() -> list[dict[str, Any]]:
             "available": True,
             "supported_durations": [5, 10],
             "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+            "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["mock"]),
             "notes": "Dry-run stub only; does not produce MP4 files.",
         },
         {
@@ -247,6 +306,7 @@ def list_registered_video_providers() -> list[dict[str, Any]]:
             "available": True,
             "supported_durations": [5, 10],
             "supported_aspect_ratios": ["16:9", "9:16", "1:1"],
+            "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["runway"]),
             "notes": "Requires Premium mode, X-Runway-Key, and explicit X-Confirm-Paid: true.",
         },
     ]
@@ -259,3 +319,98 @@ def get_video_provider(provider_id: str, **kwargs: Any) -> VideoProvider:
     if cls is None:
         raise ValueError(f"Unknown video provider: {provider_id}")
     return cls(**kwargs)
+
+
+def validate_video_generation_request(
+    provider: VideoProvider | dict[str, Any],
+    request: VideoGenerationRequest,
+    *,
+    provider_id: str | None = None,
+    character_count: int = 0,
+) -> dict[str, Any]:
+    """Validate a VideoGenerationRequest honestly against declared provider capabilities.
+
+    Never silently drops reference images or fakes AI character consistency with FFmpeg.
+    """
+    if isinstance(provider, VideoProvider):
+        caps = dict(provider.capabilities)
+        pid = provider.provider_id
+    else:
+        caps = dict(provider)
+        pid = (provider_id or "unknown").strip().lower()
+
+    errors: list[str] = []
+    warnings: list[str] = []
+    fallback_suggestion: str | None = None
+
+    mode = (request.generation_mode or "image_to_video").strip().lower()
+    if mode not in VALID_VIDEO_GENERATION_MODES:
+        errors.append(
+            f"Invalid generation_mode '{mode}'. Allowed: {', '.join(VALID_VIDEO_GENERATION_MODES)}."
+        )
+        return {
+            "valid": False,
+            "errors": errors,
+            "warnings": warnings,
+            "fallback_suggestion": "image_to_video",
+        }
+
+    if mode == "text_to_video" and not caps.get("supports_text_to_video"):
+        errors.append(f"Provider '{pid}' does not support text_to_video generation.")
+        fallback_suggestion = "image_to_video"
+
+    if mode == "image_to_video":
+        if not caps.get("supports_image_to_video"):
+            errors.append(f"Provider '{pid}' does not support image_to_video generation.")
+        elif not (request.keyframe_path or "").strip():
+            errors.append("image_to_video requires a keyframe_path image.")
+
+    ref_count = len([p for p in (request.reference_image_paths or []) if str(p).strip()])
+    max_refs = int(caps.get("max_reference_images") or 0)
+    if ref_count > max_refs:
+        errors.append(
+            f"Provider '{pid}' supports at most {max_refs} reference image(s), "
+            f"but {ref_count} reference image(s) were requested."
+        )
+        fallback_suggestion = fallback_suggestion or (
+            "Import a composed scene keyframe and render with image_to_video on ffmpeg."
+            if max_refs == 0
+            else "Use a single primary keyframe with image_to_video, or switch to a multi-reference provider."
+        )
+
+    if mode == "character_guided":
+        if not caps.get("supports_character_identity"):
+            errors.append(
+                f"Provider '{pid}' does not support AI character-identity locking "
+                "(it cannot synthesize consistent characters from references)."
+            )
+            fallback_suggestion = fallback_suggestion or (
+                "Import a character-accurate scene keyframe and animate it via image_to_video (ffmpeg or single-image Runway)."
+            )
+        if character_count > 1 and not caps.get("supports_multiple_characters"):
+            errors.append(
+                f"Provider '{pid}' does not support multiple simultaneous character references "
+                f"({character_count} assigned)."
+            )
+            fallback_suggestion = fallback_suggestion or (
+                "Compose a single multi-character keyframe manually and animate it with image_to_video."
+            )
+
+    if (request.negative_prompt or "").strip() and not caps.get("supports_negative_prompt"):
+        warnings.append(f"Provider '{pid}' does not support negative_prompt; it will be ignored.")
+
+    if (request.character_context or "").strip() and not caps.get("supports_character_identity"):
+        warnings.append(
+            f"Provider '{pid}' does not enforce character identity natively; "
+            "character_context is prompt guidance only."
+        )
+
+    if pid == "mock":
+        warnings.append("Mock provider is a dry-run stub and does not produce real MP4 output.")
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "fallback_suggestion": fallback_suggestion,
+    }

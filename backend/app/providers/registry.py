@@ -10,6 +10,7 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable
 
+from app.providers.base import VIDEO_PROVIDER_CAPABILITIES
 from app.providers.audio_provider import KokoroONNXAudioProvider, PiperTTSAudioProvider
 from app.providers.ocr_provider import check_local_ocr_available
 
@@ -35,9 +36,13 @@ class ProviderDescriptor:
     requires_key: bool
     fallback_id: str | None
     notes: str = ""
+    capabilities: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if data.get("capabilities") is None:
+            data.pop("capabilities", None)
+        return data
 
 
 def _is_module_installed(name: str) -> bool:
@@ -150,6 +155,7 @@ def list_all_providers() -> list[dict[str, Any]]:
             requires_key=False,
             fallback_id=None,
             notes="Zero-cost CPU rendering on Windows." if ffmpeg_ok else "FFmpeg not found on PATH.",
+            capabilities=dict(VIDEO_PROVIDER_CAPABILITIES["ffmpeg"]),
         ),
         ProviderDescriptor(
             id="runway",
@@ -161,6 +167,7 @@ def list_all_providers() -> list[dict[str, Any]]:
             requires_key=True,
             fallback_id="ffmpeg",
             notes="Requires Premium mode + X-Runway-Key + explicit approval.",
+            capabilities=dict(VIDEO_PROVIDER_CAPABILITIES["runway"]),
         ),
         ProviderDescriptor(
             id="mock_video",
@@ -172,6 +179,7 @@ def list_all_providers() -> list[dict[str, Any]]:
             requires_key=False,
             fallback_id="ffmpeg",
             notes="Dry-run test stub (writes no MP4).",
+            capabilities=dict(VIDEO_PROVIDER_CAPABILITIES["mock"]),
         ),
         # Audio / TTS
         ProviderDescriptor(
