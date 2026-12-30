@@ -429,6 +429,13 @@ def init_db() -> None:
         _ensure_column(conn, "characters", "voice_pitch", "TEXT NOT NULL DEFAULT '+0Hz'")
         _ensure_column(conn, "characters", "voice_language", "TEXT NOT NULL DEFAULT 'en-US'")
         _ensure_column(conn, "characters", "voice_provider", "TEXT NOT NULL DEFAULT 'edge_tts'")
+        _ensure_column(conn, "characters", "facial_features", "TEXT")
+        _ensure_column(conn, "characters", "eye_color", "TEXT")
+        _ensure_column(conn, "characters", "character_role", "TEXT")
+        _ensure_column(conn, "characters", "consistency_mode", "TEXT NOT NULL DEFAULT 'locked'")
+        _ensure_column(conn, "characters", "consistency_instructions", "TEXT")
+        _ensure_column(conn, "characters", "created_at", "TEXT")
+        _ensure_column(conn, "characters", "updated_at", "TEXT")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS sfx_events (
@@ -608,6 +615,14 @@ def init_db() -> None:
             )
             """
         )
+        _ensure_column(conn, "character_references", "category", "TEXT NOT NULL DEFAULT 'custom'")
+        _ensure_column(conn, "character_references", "description", "TEXT")
+        _ensure_column(conn, "character_references", "is_primary", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "character_references", "sort_order", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "character_references", "mime_type", "TEXT")
+        _ensure_column(conn, "character_references", "width", "INTEGER")
+        _ensure_column(conn, "character_references", "height", "INTEGER")
+        _ensure_column(conn, "character_references", "size_bytes", "INTEGER")
         conn.execute(
             """
             CREATE INDEX IF NOT EXISTS idx_shots_scene_num
@@ -1000,6 +1015,18 @@ def update_scene_audio(
     return _normalize_scene(row) if row is not None else None
 
 
+VALID_CONSISTENCY_MODES = ("locked", "unlocked", "custom")
+VALID_REFERENCE_CATEGORIES = (
+    "face",
+    "full_body",
+    "front",
+    "side",
+    "back",
+    "expressions",
+    "outfit",
+    "custom",
+)
+
 _CHARACTER_SELECT = """
     SELECT
         id,
@@ -1018,7 +1045,14 @@ _CHARACTER_SELECT = """
         outfit,
         art_style,
         accessories,
-        personality
+        personality,
+        facial_features,
+        eye_color,
+        character_role,
+        consistency_mode,
+        consistency_instructions,
+        created_at,
+        updated_at
     FROM characters
 """
 
@@ -1038,6 +1072,12 @@ _CHARACTER_UPDATABLE_FIELDS = {
     "art_style",
     "accessories",
     "personality",
+    "facial_features",
+    "eye_color",
+    "character_role",
+    "consistency_mode",
+    "consistency_instructions",
+    "updated_at",
 }
 
 
@@ -1058,8 +1098,17 @@ def add_character(
     art_style: str | None = None,
     accessories: str | None = None,
     personality: str | None = None,
+    facial_features: str | None = None,
+    eye_color: str | None = None,
+    character_role: str | None = None,
+    consistency_mode: str = "locked",
+    consistency_instructions: str | None = None,
 ) -> dict[str, Any]:
     """Insert a character sheet record for a project."""
+    now = _now_iso()
+    mode = (consistency_mode or "locked").strip().lower()
+    if mode not in VALID_CONSISTENCY_MODES:
+        mode = "locked"
     with get_connection() as conn:
         cursor = conn.execute(
             """
@@ -1079,9 +1128,16 @@ def add_character(
                 outfit,
                 art_style,
                 accessories,
-                personality
+                personality,
+                facial_features,
+                eye_color,
+                character_role,
+                consistency_mode,
+                consistency_instructions,
+                created_at,
+                updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 project_id,
@@ -1100,6 +1156,13 @@ def add_character(
                 art_style,
                 accessories,
                 personality,
+                facial_features,
+                eye_color,
+                character_role,
+                mode,
+                consistency_instructions,
+                now,
+                now,
             ),
         )
         row = conn.execute(
@@ -1133,6 +1196,7 @@ def update_character(
     if not updates:
         return get_character(project_id, character_id)
 
+    updates["updated_at"] = _now_iso()
     assignments = ", ".join(f"{col} = ?" for col in updates.keys())
     params = list(updates.values()) + [project_id, character_id]
 
@@ -1177,13 +1241,36 @@ def list_characters(project_id: str) -> list[dict[str, Any]]:
 
 
 def delete_character(project_id: str, character_id: int) -> bool:
-    """Delete a character belonging to project_id. Returns True if deleted."""
+    """Delete a character belonging to project_id and scrub its ID from scenes.character_ids."""
+    now = _now_iso()
     with get_connection() as conn:
         cursor = conn.execute(
             "DELETE FROM characters WHERE project_id = ? AND id = ?",
             (project_id, character_id),
         )
-        return cursor.rowcount > 0
+        if cursor.rowcount <= 0:
+            return False
+        scene_rows = conn.execute(
+            "SELECT id, character_ids FROM scenes WHERE project_id = ? AND character_ids IS NOT NULL",
+            (project_id,),
+        ).fetchall()
+        for srow in scene_rows:
+            raw = srow["character_ids"]
+            if not raw:
+                continue
+            try:
+                parsed = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, list) and character_id in [
+                int(x) for x in parsed if str(x).isdigit()
+            ]:
+                cleaned = [int(x) for x in parsed if str(x).isdigit() and int(x) != character_id]
+                conn.execute(
+                    "UPDATE scenes SET character_ids = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(cleaned), now, int(srow["id"])),
+                )
+        return True
 
 
 # ---------------------------------------------------------------------------
@@ -2221,29 +2308,108 @@ def get_latest_story_analysis(project_id: str) -> dict[str, Any] | None:
     return data
 
 
+_CHARACTER_REF_SELECT = """
+    SELECT
+        id,
+        project_id,
+        character_id,
+        image_path,
+        label,
+        category,
+        description,
+        is_primary,
+        sort_order,
+        mime_type,
+        width,
+        height,
+        size_bytes,
+        created_at
+    FROM character_references
+"""
+
+
+def _normalize_character_ref(row: sqlite3.Row) -> dict[str, Any]:
+    data = dict(row)
+    data["is_primary"] = bool(data.get("is_primary"))
+    return data
+
+
 def add_character_reference(
     project_id: str,
     character_id: int,
     image_path: str,
     label: str | None = None,
+    *,
+    category: str = "custom",
+    description: str | None = None,
+    is_primary: bool = False,
+    sort_order: int | None = None,
+    mime_type: str | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    size_bytes: int | None = None,
 ) -> dict[str, Any]:
     now = _now_iso()
+    cat = (category or "custom").strip().lower()
+    if cat not in VALID_REFERENCE_CATEGORIES:
+        cat = "custom"
     with get_connection() as conn:
+        if is_primary:
+            conn.execute(
+                "UPDATE character_references SET is_primary = 0 WHERE project_id = ? AND character_id = ?",
+                (project_id, character_id),
+            )
+        if sort_order is None:
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) FROM character_references WHERE project_id = ? AND character_id = ?",
+                (project_id, character_id),
+            ).fetchone()
+            next_order = int(max_row[0]) + 1 if max_row else 0
+        else:
+            next_order = int(sort_order)
         cursor = conn.execute(
             """
             INSERT INTO character_references (
-                project_id, character_id, image_path, label, created_at
+                project_id, character_id, image_path, label,
+                category, description, is_primary, sort_order,
+                mime_type, width, height, size_bytes, created_at
             )
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (project_id, character_id, image_path, label, now),
+            (
+                project_id,
+                character_id,
+                image_path,
+                label,
+                cat,
+                description,
+                1 if is_primary else 0,
+                next_order,
+                mime_type,
+                width,
+                height,
+                size_bytes,
+                now,
+            ),
         )
         row = conn.execute(
-            "SELECT id, project_id, character_id, image_path, label, created_at "
-            "FROM character_references WHERE id = ?",
+            f"{_CHARACTER_REF_SELECT} WHERE id = ?",
             (cursor.lastrowid,),
         ).fetchone()
-    return dict(row)
+    return _normalize_character_ref(row)
+
+
+def get_character_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+) -> dict[str, Any] | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? AND id = ?",
+            (project_id, character_id, ref_id),
+        ).fetchone()
+    return _normalize_character_ref(row) if row is not None else None
 
 
 def list_character_references(
@@ -2252,12 +2418,86 @@ def list_character_references(
 ) -> list[dict[str, Any]]:
     with get_connection() as conn:
         rows = conn.execute(
-            "SELECT id, project_id, character_id, image_path, label, created_at "
-            "FROM character_references WHERE project_id = ? AND character_id = ? "
-            "ORDER BY id ASC",
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? "
+            "ORDER BY sort_order ASC, id ASC",
             (project_id, character_id),
         ).fetchall()
-    return [dict(r) for r in rows]
+    return [_normalize_character_ref(r) for r in rows]
+
+
+_CHARACTER_REF_UPDATABLE_FIELDS = {
+    "label",
+    "category",
+    "description",
+    "is_primary",
+    "sort_order",
+    "image_path",
+    "mime_type",
+    "width",
+    "height",
+    "size_bytes",
+}
+
+
+def update_character_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+    **fields: Any,
+) -> dict[str, Any] | None:
+    updates = {
+        key: value
+        for key, value in fields.items()
+        if key in _CHARACTER_REF_UPDATABLE_FIELDS
+    }
+    if not updates:
+        return get_character_reference(project_id, character_id, ref_id)
+    if "is_primary" in updates:
+        updates["is_primary"] = 1 if updates["is_primary"] else 0
+
+    with get_connection() as conn:
+        existing = conn.execute(
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? AND id = ?",
+            (project_id, character_id, ref_id),
+        ).fetchone()
+        if existing is None:
+            return None
+        if updates.get("is_primary") == 1:
+            conn.execute(
+                "UPDATE character_references SET is_primary = 0 WHERE project_id = ? AND character_id = ?",
+                (project_id, character_id),
+            )
+        assignments = ", ".join(f"{col} = ?" for col in updates.keys())
+        params = list(updates.values()) + [project_id, character_id, ref_id]
+        conn.execute(
+            f"UPDATE character_references SET {assignments} WHERE project_id = ? AND character_id = ? AND id = ?",
+            params,
+        )
+        row = conn.execute(
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? AND id = ?",
+            (project_id, character_id, ref_id),
+        ).fetchone()
+    return _normalize_character_ref(row) if row is not None else None
+
+
+def reorder_character_references(
+    project_id: str,
+    character_id: int,
+    ordered_ref_ids: list[int],
+) -> list[dict[str, Any]]:
+    with get_connection() as conn:
+        for order_idx, ref_id in enumerate(ordered_ref_ids):
+            conn.execute(
+                "UPDATE character_references SET sort_order = ? "
+                "WHERE project_id = ? AND character_id = ? AND id = ?",
+                (order_idx, project_id, character_id, int(ref_id)),
+            )
+        rows = conn.execute(
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? "
+            "ORDER BY sort_order ASC, id ASC",
+            (project_id, character_id),
+        ).fetchall()
+    return [_normalize_character_ref(r) for r in rows]
 
 
 def delete_character_reference(
@@ -2267,8 +2507,7 @@ def delete_character_reference(
 ) -> dict[str, Any] | None:
     with get_connection() as conn:
         row = conn.execute(
-            "SELECT id, project_id, character_id, image_path, label, created_at "
-            "FROM character_references WHERE project_id = ? AND character_id = ? AND id = ?",
+            f"{_CHARACTER_REF_SELECT} WHERE project_id = ? AND character_id = ? AND id = ?",
             (project_id, character_id, ref_id),
         ).fetchone()
         if row is None:
@@ -2277,7 +2516,7 @@ def delete_character_reference(
             "DELETE FROM character_references WHERE project_id = ? AND character_id = ? AND id = ?",
             (project_id, character_id, ref_id),
         )
-    return dict(row)
+    return _normalize_character_ref(row)
 
 
 def set_scene_review_status(

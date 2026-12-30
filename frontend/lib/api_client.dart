@@ -427,6 +427,11 @@ class StudioApiClient {
     String? artStyle,
     String? accessories,
     String? personality,
+    String? facialFeatures,
+    String? eyeColor,
+    String? characterRole,
+    String? consistencyMode,
+    String? consistencyInstructions,
   }) async {
     String? cleanOpt(String? v) {
       final t = v?.trim();
@@ -454,6 +459,11 @@ class StudioApiClient {
               'art_style': cleanOpt(artStyle),
               'accessories': cleanOpt(accessories),
               'personality': cleanOpt(personality),
+              'facial_features': cleanOpt(facialFeatures),
+              'eye_color': cleanOpt(eyeColor),
+              'character_role': cleanOpt(characterRole),
+              'consistency_mode': ?cleanOpt(consistencyMode),
+              'consistency_instructions': cleanOpt(consistencyInstructions),
             }),
           )
           .timeout(const Duration(seconds: 10));
@@ -2616,6 +2626,9 @@ class StudioApiClient {
     required int characterId,
     required String filePath,
     String? label,
+    String category = 'custom',
+    String? description,
+    bool isPrimary = false,
   }) async {
     final request = http.MultipartRequest(
       'POST',
@@ -2626,6 +2639,11 @@ class StudioApiClient {
     if (label != null && label.trim().isNotEmpty) {
       request.fields['label'] = label.trim();
     }
+    request.fields['category'] = category.trim().isEmpty ? 'custom' : category.trim();
+    if (description != null && description.trim().isNotEmpty) {
+      request.fields['description'] = description.trim();
+    }
+    request.fields['is_primary'] = isPrimary ? 'true' : 'false';
     request.files.add(await http.MultipartFile.fromPath('file', filePath));
     final streamed =
         await _client.send(request).timeout(const Duration(seconds: 60));
@@ -2639,6 +2657,89 @@ class StudioApiClient {
     return CharacterReferenceItem.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
+  }
+
+  Future<CharacterReferenceItem> updateCharacterReference({
+    required String projectId,
+    required int characterId,
+    required int refId,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references/$refId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update reference image.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CharacterReferenceItem.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<CharacterReferenceItem> replaceCharacterReference({
+    required String projectId,
+    required int characterId,
+    required int refId,
+    required String filePath,
+  }) async {
+    final request = http.MultipartRequest(
+      'POST',
+      _endpoint(
+        '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references/$refId/replace',
+      ),
+    );
+    request.files.add(await http.MultipartFile.fromPath('file', filePath));
+    final streamed =
+        await _client.send(request).timeout(const Duration(seconds: 60));
+    final response = await http.Response.fromStream(streamed);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to replace reference image.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CharacterReferenceItem.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<List<CharacterReferenceItem>> reorderCharacterReferences({
+    required String projectId,
+    required int characterId,
+    required List<int> refIds,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/references/reorder',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{'ref_ids': refIds}),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to reorder reference images.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /references/reorder.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(CharacterReferenceItem.fromJson)
+        .toList();
   }
 
   Future<void> deleteCharacterReference({

@@ -23,6 +23,8 @@ from pydantic import BaseModel, Field
 
 from app.models.database import (
     DuplicateJobError,
+    VALID_CONSISTENCY_MODES,
+    VALID_REFERENCE_CATEGORIES,
     add_character,
     add_character_reference,
     add_image_asset,
@@ -35,6 +37,7 @@ from app.models.database import (
     delete_scene,
     delete_shot,
     get_character,
+    get_character_reference as db_get_character_reference,
     get_document_page,
     get_image_asset,
     get_job,
@@ -66,6 +69,7 @@ from app.models.database import (
     list_audio_licenses,
     list_sfx_events,
     list_subtitles,
+    reorder_character_references,
     reorder_shots,
     replace_document_pages,
     replace_scenes,
@@ -77,6 +81,7 @@ from app.models.database import (
     split_scene_row,
     update_audio_license,
     update_character,
+    update_character_reference,
     update_document_page,
     update_project_export_settings,
     update_project_final_video,
@@ -265,6 +270,11 @@ class CharacterCreateRequest(BaseModel):
     art_style: str | None = None
     accessories: str | None = None
     personality: str | None = None
+    facial_features: str | None = None
+    eye_color: str | None = None
+    character_role: str | None = None
+    consistency_mode: str = "locked"
+    consistency_instructions: str | None = None
 
 
 class CharacterUpdateRequest(BaseModel):
@@ -283,10 +293,26 @@ class CharacterUpdateRequest(BaseModel):
     art_style: str | None = None
     accessories: str | None = None
     personality: str | None = None
+    facial_features: str | None = None
+    eye_color: str | None = None
+    character_role: str | None = None
+    consistency_mode: str | None = None
+    consistency_instructions: str | None = None
+
+
+class CharacterReferenceUpdateRequest(BaseModel):
+    label: str | None = None
+    category: str | None = None
+    description: str | None = None
+    is_primary: bool | None = None
+
+
+class CharacterReferenceReorderRequest(BaseModel):
+    ref_ids: list[int] = Field(..., min_length=1)
 
 
 def _clean_optional_text(value: str | None) -> str | None:
-    if value is None:
+    if not isinstance(value, str):
         return None
     cleaned = value.strip()
     return cleaned if cleaned else None
@@ -673,6 +699,12 @@ async def create_project_character(
         if payload.voice_preset and payload.voice_preset.strip()
         else None
     )
+    consistency_mode = (payload.consistency_mode or "locked").strip().lower()
+    if consistency_mode not in VALID_CONSISTENCY_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid consistency_mode '{consistency_mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+        )
     return add_character(
         project_id=project_id,
         name=name,
@@ -690,6 +722,11 @@ async def create_project_character(
         art_style=_clean_optional_text(payload.art_style),
         accessories=_clean_optional_text(payload.accessories),
         personality=_clean_optional_text(payload.personality),
+        facial_features=_clean_optional_text(payload.facial_features),
+        eye_color=_clean_optional_text(payload.eye_color),
+        character_role=_clean_optional_text(payload.character_role),
+        consistency_mode=consistency_mode,
+        consistency_instructions=_clean_optional_text(payload.consistency_instructions),
     )
 
 
@@ -734,6 +771,14 @@ async def edit_project_character(
             cleaned_updates["voice_language"] = (str(value).strip() if value else "") or "en-US"
         elif key == "voice_provider":
             cleaned_updates["voice_provider"] = (str(value).strip().lower() if value else "") or "edge_tts"
+        elif key == "consistency_mode":
+            mode = (str(value).strip().lower() if value else "locked")
+            if mode not in VALID_CONSISTENCY_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid consistency_mode '{mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+                )
+            cleaned_updates["consistency_mode"] = mode
         else:
             cleaned_updates[key] = _clean_optional_text(value)
 
@@ -881,7 +926,7 @@ async def remove_project_character(
     project_id: str,
     character_id: int,
 ) -> dict[str, Any]:
-    _validate_project_id(project_id)
+    project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id)
     if project is None:
         raise HTTPException(
@@ -894,10 +939,23 @@ async def remove_project_character(
             status_code=404,
             detail=f"Character '{character_id}' not found in project '{project_id}'.",
         )
+    chars_dir = (project_dir / "characters").resolve()
+    removed_files = 0
+    if project_dir in chars_dir.parents and chars_dir.is_dir():
+        for pattern in (f"char_{character_id}.*", f"char_{character_id}_*.*"):
+            for cand in chars_dir.glob(pattern):
+                resolved = cand.resolve()
+                if chars_dir in resolved.parents and resolved.is_file():
+                    try:
+                        resolved.unlink()
+                        removed_files += 1
+                    except OSError as exc:
+                        logger.warning("Failed deleting character file %s: %s", resolved.name, exc)
     return {
         "deleted": True,
         "project_id": project_id,
         "character_id": character_id,
+        "removed_files": removed_files,
     }
 
 
@@ -3615,11 +3673,21 @@ async def upload_character_extra_reference(
     character_id: int,
     file: UploadFile = File(...),
     label: str | None = Form(default=None),
+    category: str = Form(default="custom"),
+    description: str | None = Form(default=None),
+    is_primary: bool = Form(default=False),
 ) -> dict[str, Any]:
     try:
         project_dir = _resolve_project_dir(project_id)
         if get_character(project_id, character_id) is None:
             raise HTTPException(status_code=404, detail="Character not found.")
+        clean_category = (category.strip().lower() if isinstance(category, str) else "custom") or "custom"
+        clean_is_primary = bool(is_primary) if isinstance(is_primary, bool) else False
+        if clean_category not in VALID_REFERENCE_CATEGORIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid category '{clean_category}'. Allowed: {', '.join(VALID_REFERENCE_CATEGORIES)}.",
+            )
         if not file.filename:
             raise HTTPException(status_code=400, detail="Uploaded reference image must have a filename.")
         ext = Path(file.filename).suffix.lower()
@@ -3634,10 +3702,129 @@ async def upload_character_extra_reference(
         unique_name = f"char_{character_id}_{uuid.uuid4().hex[:8]}{ext}"
         out_file = (chars_dir / unique_name).resolve()
         _atomic_write_bytes(out_file, data, prefix=".cref_")
+        w, h = await asyncio.to_thread(probe_image_dimensions, out_file)
+        mime = "image/png" if ext == ".png" else "image/jpeg"
         rel = out_file.relative_to(REPO_ROOT).as_posix()
-        return add_character_reference(project_id, character_id, rel, label=_clean_optional_text(label))
+        return add_character_reference(
+            project_id,
+            character_id,
+            rel,
+            label=_clean_optional_text(label),
+            category=clean_category,
+            description=_clean_optional_text(description),
+            is_primary=clean_is_primary,
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=len(data),
+        )
     finally:
         await file.close()
+
+
+@app.patch("/projects/{project_id}/characters/{character_id}/references/{ref_id}")
+async def edit_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+    payload: CharacterReferenceUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_updates.items():
+        if key == "category":
+            cat = (str(value).strip().lower() if value else "custom")
+            if cat not in VALID_REFERENCE_CATEGORIES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid category '{cat}'. Allowed: {', '.join(VALID_REFERENCE_CATEGORIES)}.",
+                )
+            cleaned["category"] = cat
+        elif key == "is_primary":
+            if value is not None:
+                cleaned["is_primary"] = bool(value)
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_character_reference(project_id, character_id, ref_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Reference image not found.")
+    return updated
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/references/{ref_id}/replace")
+async def replace_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        existing = db_get_character_reference(project_id, character_id, ref_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Reference image not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded reference image must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
+        data = await file.read()
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        chars_dir = (project_dir / "characters").resolve()
+        chars_dir.mkdir(parents=True, exist_ok=True)
+        unique_name = f"char_{character_id}_{uuid.uuid4().hex[:8]}{ext}"
+        out_file = (chars_dir / unique_name).resolve()
+        _atomic_write_bytes(out_file, data, prefix=".cref_")
+        w, h = await asyncio.to_thread(probe_image_dimensions, out_file)
+        mime = "image/png" if ext == ".png" else "image/jpeg"
+        rel = out_file.relative_to(REPO_ROOT).as_posix()
+        updated = update_character_reference(
+            project_id,
+            character_id,
+            ref_id,
+            image_path=rel,
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=len(data),
+        )
+        old_raw = existing.get("image_path")
+        if old_raw and old_raw != rel:
+            old_file = (REPO_ROOT.resolve() / str(old_raw)).resolve()
+            if chars_dir in old_file.parents and old_file.is_file():
+                try:
+                    old_file.unlink()
+                except OSError as exc:
+                    logger.warning("Failed removing replaced reference %s: %s", old_raw, exc)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Reference image not found.")
+        return updated
+    finally:
+        await file.close()
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/references/reorder")
+async def reorder_character_extra_references(
+    project_id: str,
+    character_id: int,
+    payload: CharacterReferenceReorderRequest,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    existing = list_character_references(project_id, character_id)
+    existing_ids = [int(r["id"]) for r in existing]
+    if sorted(payload.ref_ids) != sorted(existing_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="ref_ids must be an exact permutation of this character's reference images.",
+        )
+    return reorder_character_references(project_id, character_id, payload.ref_ids)
 
 
 @app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")

@@ -74,6 +74,13 @@ class _DashboardPageState extends State<DashboardPage> {
   final TextEditingController _charHairController = TextEditingController();
   final TextEditingController _charOutfitController = TextEditingController();
   final TextEditingController _charArtStyleController = TextEditingController();
+  final TextEditingController _charFacialFeaturesController =
+      TextEditingController();
+  final TextEditingController _charEyeColorController = TextEditingController();
+  final TextEditingController _charRoleController = TextEditingController();
+  final TextEditingController _charConsistencyNotesController =
+      TextEditingController();
+  String _charConsistencyMode = 'locked';
   final TextEditingController _charVoiceRateController =
       TextEditingController(text: '+0%');
   final TextEditingController _charVoicePitchController =
@@ -175,6 +182,10 @@ class _DashboardPageState extends State<DashboardPage> {
     _charHairController.dispose();
     _charOutfitController.dispose();
     _charArtStyleController.dispose();
+    _charFacialFeaturesController.dispose();
+    _charEyeColorController.dispose();
+    _charRoleController.dispose();
+    _charConsistencyNotesController.dispose();
     _charVoiceRateController.dispose();
     _charVoicePitchController.dispose();
     if (_ownsApiClient) {
@@ -1468,6 +1479,11 @@ class _DashboardPageState extends State<DashboardPage> {
         hair: _charHairController.text.trim(),
         outfit: _charOutfitController.text.trim(),
         artStyle: _charArtStyleController.text.trim(),
+        facialFeatures: _charFacialFeaturesController.text.trim(),
+        eyeColor: _charEyeColorController.text.trim(),
+        characterRole: _charRoleController.text.trim(),
+        consistencyMode: _charConsistencyMode,
+        consistencyInstructions: _charConsistencyNotesController.text.trim(),
       );
       if (!mounted) {
         return;
@@ -1488,6 +1504,11 @@ class _DashboardPageState extends State<DashboardPage> {
         _charHairController.clear();
         _charOutfitController.clear();
         _charArtStyleController.clear();
+        _charFacialFeaturesController.clear();
+        _charEyeColorController.clear();
+        _charRoleController.clear();
+        _charConsistencyNotesController.clear();
+        _charConsistencyMode = 'locked';
         _selectedVoiceId = null;
       });
     } on ApiException catch (e) {
@@ -1663,6 +1684,16 @@ class _DashboardPageState extends State<DashboardPage> {
         TextEditingController(text: character.accessories ?? '');
     final personalityCtrl =
         TextEditingController(text: character.personality ?? '');
+    final facialFeaturesCtrl =
+        TextEditingController(text: character.facialFeatures ?? '');
+    final eyeColorCtrl = TextEditingController(text: character.eyeColor ?? '');
+    final roleCtrl = TextEditingController(text: character.characterRole ?? '');
+    final consistencyNotesCtrl =
+        TextEditingController(text: character.consistencyInstructions ?? '');
+    String selectedConsistencyMode =
+        kConsistencyModes.contains(character.consistencyMode)
+            ? character.consistencyMode
+            : 'locked';
     String? selectedVoice = _ttsVoices.any((v) => v.id == character.voicePreset)
         ? character.voicePreset
         : null;
@@ -1720,6 +1751,20 @@ class _DashboardPageState extends State<DashboardPage> {
                   'personality': personalityCtrl.text.trim().isEmpty
                       ? null
                       : personalityCtrl.text.trim(),
+                  'facial_features': facialFeaturesCtrl.text.trim().isEmpty
+                      ? null
+                      : facialFeaturesCtrl.text.trim(),
+                  'eye_color': eyeColorCtrl.text.trim().isEmpty
+                      ? null
+                      : eyeColorCtrl.text.trim(),
+                  'character_role': roleCtrl.text.trim().isEmpty
+                      ? null
+                      : roleCtrl.text.trim(),
+                  'consistency_mode': selectedConsistencyMode,
+                  'consistency_instructions':
+                      consistencyNotesCtrl.text.trim().isEmpty
+                          ? null
+                          : consistencyNotesCtrl.text.trim(),
                 };
 
                 try {
@@ -2082,6 +2127,81 @@ class _DashboardPageState extends State<DashboardPage> {
                             ),
                           ],
                         ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: TextField(
+                                controller: eyeColorCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Eye color',
+                                  hintText: 'e.g. sharp gray',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: TextField(
+                                controller: roleCtrl,
+                                enabled: !saving,
+                                decoration: const InputDecoration(
+                                  labelText: 'Character role',
+                                  hintText: 'e.g. protagonist',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: facialFeaturesCtrl,
+                          enabled: !saving,
+                          decoration: const InputDecoration(
+                            labelText: 'Facial features',
+                            hintText: 'e.g. faint scar over left eyebrow',
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        DropdownButtonFormField<String>(
+                          initialValue: selectedConsistencyMode,
+                          isExpanded: true,
+                          dropdownColor: _Palette.surface,
+                          decoration: const InputDecoration(
+                            labelText: 'Consistency mode',
+                          ),
+                          items: kConsistencyModes
+                              .map(
+                                (m) => DropdownMenuItem<String>(
+                                  value: m,
+                                  child: Text(
+                                    m,
+                                    style: const TextStyle(fontSize: 12),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                          onChanged: saving
+                              ? null
+                              : (v) {
+                                  if (v != null) {
+                                    setDialogState(
+                                      () => selectedConsistencyMode = v,
+                                    );
+                                  }
+                                },
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: consistencyNotesCtrl,
+                          enabled: !saving,
+                          minLines: 1,
+                          maxLines: 2,
+                          decoration: const InputDecoration(
+                            labelText: 'Consistency instructions',
+                            hintText: 'e.g. Always keep high collar and scar visible',
+                          ),
+                        ),
                         const SizedBox(height: 12),
                         CharacterRefsStrip(
                           api: _api,
@@ -2150,6 +2270,10 @@ class _DashboardPageState extends State<DashboardPage> {
       styleCtrl.dispose();
       accessoriesCtrl.dispose();
       personalityCtrl.dispose();
+      facialFeaturesCtrl.dispose();
+      eyeColorCtrl.dispose();
+      roleCtrl.dispose();
+      consistencyNotesCtrl.dispose();
     }
   }
 
@@ -4348,6 +4472,79 @@ class _DashboardPageState extends State<DashboardPage> {
                                   setState(() => _charVoiceProvider = v);
                                 }
                               },
+                      ),
+                    ),
+                    SizedBox(
+                      width: 145,
+                      child: TextField(
+                        controller: _charEyeColorController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Eye color',
+                          hintText: 'e.g. gray',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 160,
+                      child: TextField(
+                        controller: _charRoleController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Role',
+                          hintText: 'e.g. protagonist',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 220,
+                      child: TextField(
+                        controller: _charFacialFeaturesController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Facial features',
+                          hintText: 'e.g. scar over brow',
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      width: 150,
+                      child: DropdownButtonFormField<String>(
+                        initialValue: _charConsistencyMode,
+                        isExpanded: true,
+                        dropdownColor: _Palette.surface,
+                        decoration: const InputDecoration(
+                          labelText: 'Consistency',
+                        ),
+                        items: kConsistencyModes
+                            .map(
+                              (m) => DropdownMenuItem<String>(
+                                value: m,
+                                child: Text(
+                                  m,
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ),
+                            )
+                            .toList(),
+                        onChanged: _savingCharacter
+                            ? null
+                            : (v) {
+                                if (v != null) {
+                                  setState(() => _charConsistencyMode = v);
+                                }
+                              },
+                      ),
+                    ),
+                    SizedBox(
+                      width: 260,
+                      child: TextField(
+                        controller: _charConsistencyNotesController,
+                        enabled: !_savingCharacter,
+                        decoration: const InputDecoration(
+                          labelText: 'Consistency notes',
+                          hintText: 'e.g. Keep coat collar up',
+                        ),
                       ),
                     ),
                   ],

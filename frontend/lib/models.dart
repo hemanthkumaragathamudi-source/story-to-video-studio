@@ -70,6 +70,23 @@ class UploadResult {
   }
 }
 
+const List<String> kConsistencyModes = <String>[
+  'locked',
+  'unlocked',
+  'custom',
+];
+
+const List<String> kReferenceCategories = <String>[
+  'face',
+  'full_body',
+  'front',
+  'side',
+  'back',
+  'expressions',
+  'outfit',
+  'custom',
+];
+
 @immutable
 class Character {
   const Character({
@@ -90,6 +107,13 @@ class Character {
     this.artStyle,
     this.accessories,
     this.personality,
+    this.facialFeatures,
+    this.eyeColor,
+    this.characterRole,
+    this.consistencyMode = 'locked',
+    this.consistencyInstructions,
+    this.createdAt,
+    this.updatedAt,
   });
 
   final int id;
@@ -109,6 +133,13 @@ class Character {
   final String? artStyle;
   final String? accessories;
   final String? personality;
+  final String? facialFeatures;
+  final String? eyeColor;
+  final String? characterRole;
+  final String consistencyMode;
+  final String? consistencyInstructions;
+  final String? createdAt;
+  final String? updatedAt;
 
   String? get referenceImageFilename {
     final raw = referenceImagePath?.trim();
@@ -121,15 +152,21 @@ class Character {
 
   String get traitSummary {
     final parts = <String>[
+      if (characterRole != null && characterRole!.isNotEmpty)
+        'Role: $characterRole',
       if (bodyType != null && bodyType!.isNotEmpty) 'Build: $bodyType',
       if (height != null && height!.isNotEmpty) 'Height: $height',
       if (hair != null && hair!.isNotEmpty) 'Hair: $hair',
+      if (eyeColor != null && eyeColor!.isNotEmpty) 'Eyes: $eyeColor',
+      if (facialFeatures != null && facialFeatures!.isNotEmpty)
+        'Face: $facialFeatures',
       if (outfit != null && outfit!.isNotEmpty) 'Outfit: $outfit',
       if (accessories != null && accessories!.isNotEmpty)
         'Accessories: $accessories',
       if (personality != null && personality!.isNotEmpty)
         'Personality: $personality',
       if (artStyle != null && artStyle!.isNotEmpty) 'Style: $artStyle',
+      if (consistencyMode != 'locked') 'Consistency: $consistencyMode',
     ];
     return parts.join(' • ');
   }
@@ -146,6 +183,11 @@ class Character {
         : rawId is num
             ? rawId.toInt()
             : int.tryParse(rawId?.toString() ?? '') ?? 0;
+
+    final rawMode = cleanOpt(json['consistency_mode'])?.toLowerCase();
+    final mode = (rawMode != null && kConsistencyModes.contains(rawMode))
+        ? rawMode
+        : 'locked';
 
     return Character(
       id: id,
@@ -165,6 +207,13 @@ class Character {
       artStyle: cleanOpt(json['art_style']),
       accessories: cleanOpt(json['accessories']),
       personality: cleanOpt(json['personality']),
+      facialFeatures: cleanOpt(json['facial_features']),
+      eyeColor: cleanOpt(json['eye_color']),
+      characterRole: cleanOpt(json['character_role']),
+      consistencyMode: mode,
+      consistencyInstructions: cleanOpt(json['consistency_instructions']),
+      createdAt: cleanOpt(json['created_at']),
+      updatedAt: cleanOpt(json['updated_at']),
     );
   }
 }
@@ -1667,6 +1716,15 @@ class CharacterReferenceItem {
     required this.characterId,
     required this.imagePath,
     this.label,
+    this.category = 'custom',
+    this.description,
+    this.isPrimary = false,
+    this.sortOrder = 0,
+    this.mimeType,
+    this.width,
+    this.height,
+    this.sizeBytes,
+    this.createdAt,
   });
 
   final int id;
@@ -1674,15 +1732,53 @@ class CharacterReferenceItem {
   final int characterId;
   final String imagePath;
   final String? label;
+  final String category;
+  final String? description;
+  final bool isPrimary;
+  final int sortOrder;
+  final String? mimeType;
+  final int? width;
+  final int? height;
+  final int? sizeBytes;
+  final String? createdAt;
+
+  String get filename {
+    final segments = imagePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? imagePath : segments.last;
+  }
 
   factory CharacterReferenceItem.fromJson(Map<String, dynamic> json) {
+    String? cleanOpt(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    int? optInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '');
+    }
+
+    final rawCat = cleanOpt(json['category'])?.toLowerCase();
+    final cat = (rawCat != null && kReferenceCategories.contains(rawCat))
+        ? rawCat
+        : 'custom';
+
     return CharacterReferenceItem(
-      id: json['id'] is num ? (json['id'] as num).toInt() : 0,
+      id: optInt(json['id']) ?? 0,
       projectId: (json['project_id'] ?? '').toString(),
-      characterId:
-          json['character_id'] is num ? (json['character_id'] as num).toInt() : 0,
+      characterId: optInt(json['character_id']) ?? 0,
       imagePath: (json['image_path'] ?? '').toString(),
-      label: json['label']?.toString(),
+      label: cleanOpt(json['label']),
+      category: cat,
+      description: cleanOpt(json['description']),
+      isPrimary: json['is_primary'] == true || json['is_primary'] == 1,
+      sortOrder: optInt(json['sort_order']) ?? 0,
+      mimeType: cleanOpt(json['mime_type']),
+      width: optInt(json['width']),
+      height: optInt(json['height']),
+      sizeBytes: optInt(json['size_bytes']),
+      createdAt: cleanOpt(json['created_at']),
     );
   }
 }
