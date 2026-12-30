@@ -77,6 +77,8 @@ VIDEO_PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
         "supports_native_audio": True,
         "supports_last_frame": True,
         "reference_forces_duration": 8,
+        "model_configuration_required": True,
+        "deprecated_models": ["veo-3.1-generate-preview"],
     },
 }
 
@@ -350,7 +352,11 @@ def list_registered_video_providers() -> list[dict[str, Any]]:
             "supported_durations": [4, 6, 8],
             "supported_aspect_ratios": ["16:9", "9:16"],
             "capabilities": dict(VIDEO_PROVIDER_CAPABILITIES["veo"]),
-            "notes": "Supports 1-3 reference images (forces 8s duration); requires Premium mode, X-Gemini-Key, and explicit approval.",
+            "notes": (
+                "Supports 1-3 reference images (forces 8s duration). Note: veo-3.1-generate-preview "
+                "was sunset on Oct 22, 2026; configure an active VEO_MODEL (Gemini API or Vertex AI GA) "
+                "plus Premium mode and explicit approval before live generation."
+            ),
         },
     ]
 
@@ -455,6 +461,12 @@ def validate_video_generation_request(
         warnings.append(
             f"Provider '{pid}' does not enforce character identity natively; "
             "character_context is prompt guidance only."
+        )
+
+    if pid == "veo" and caps.get("model_configuration_required"):
+        warnings.append(
+            "Veo live model configuration required: 'veo-3.1-generate-preview' was sunset on Oct 22, 2026. "
+            "Configure VEO_MODEL (active Gemini Developer API replacement or Vertex AI GA) before live generation."
         )
 
     if pid == "mock":

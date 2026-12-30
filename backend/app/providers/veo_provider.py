@@ -24,13 +24,52 @@ from app.providers.base import (
     VideoProvider,
 )
 
+# NOTE: Google shut down `veo-3.1-generate-preview` (and fast/lite preview variants)
+# on the Gemini Developer API on October 22, 2026 (live calls return HTTP 404).
+# Set the `VEO_MODEL` environment variable (or pass `model=`) to an active GA /
+# Vertex AI model ID before running live Veo generation.
 VEO_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
-DEFAULT_VEO_MODEL = "veo-3.1-generate-preview"
+DEPRECATED_VEO_PREVIEW_MODEL = "veo-3.1-generate-preview"
+DEPRECATED_VEO_MODELS: frozenset[str] = frozenset(
+    {
+        "veo-3.1-generate-preview",
+        "veo-3.1-fast-generate-preview",
+        "veo-3.1-lite-generate-preview",
+    }
+)
+DEFAULT_VEO_MODEL = os.getenv("VEO_MODEL", "").strip() or DEPRECATED_VEO_PREVIEW_MODEL
 VEO_EST_USD_PER_SEC = 0.40
 VEO_MAX_REFERENCE_IMAGES = 3
 VEO_FORCED_REF_DURATION = 8
 VEO_SUPPORTED_DURATIONS = (4, 6, 8)
 VEO_SUPPORTED_ASPECT_RATIOS = ("16:9", "9:16")
+
+
+def resolve_veo_model(model: str | None = None) -> tuple[str, bool, str | None]:
+    """Return (model_id, needs_configuration, warning_message)."""
+    explicit = (model or "").strip()
+    env_val = os.getenv("VEO_MODEL", "").strip()
+    chosen = explicit or env_val
+    if not chosen:
+        return (
+            DEPRECATED_VEO_PREVIEW_MODEL,
+            True,
+            (
+                "Veo model is unconfigured: 'veo-3.1-generate-preview' was sunset on Oct 22, 2026. "
+                "Set VEO_MODEL to an active Gemini Developer API replacement or Vertex AI GA model ID "
+                "before running live Veo generation."
+            ),
+        )
+    if chosen in DEPRECATED_VEO_MODELS:
+        return (
+            chosen,
+            True,
+            (
+                f"Configured Veo model '{chosen}' is deprecated/sunset (Oct 22, 2026) and returns HTTP 404. "
+                "Configure an active replacement model via VEO_MODEL (or Vertex AI GA) before live generation."
+            ),
+        )
+    return chosen, False, None
 
 
 def _redact(message: str, secret: str) -> str:
@@ -53,7 +92,10 @@ class VeoVideoProvider(VideoProvider):
         if not cleaned:
             raise ValueError("Gemini API key must not be empty for Veo.")
         self._api_key = cleaned
-        self.model = (model or DEFAULT_VEO_MODEL).strip()
+        resolved_model, needs_cfg, model_warn = resolve_veo_model(model)
+        self.model = resolved_model
+        self.needs_model_configuration = needs_cfg
+        self.model_warning = model_warn
         self.poll_interval_seconds = max(0.5, poll_interval_seconds)
         self.max_wait_seconds = max(5.0, max_wait_seconds)
 
@@ -114,6 +156,8 @@ class VeoVideoProvider(VideoProvider):
 
     def _build_payload(self, request: VideoGenerationRequest) -> tuple[dict[str, Any], int, list[str]]:
         warnings: list[str] = []
+        if self.model_warning:
+            warnings.append(self.model_warning)
         raw_refs = [Path(p) for p in (request.reference_image_paths or []) if str(p).strip()]
         if len(raw_refs) > VEO_MAX_REFERENCE_IMAGES:
             raise ValueError(

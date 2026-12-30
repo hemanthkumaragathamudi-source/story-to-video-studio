@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import '../api_client.dart';
 import '../models.dart';
+import 'confirm_dialog.dart';
 
 class VideoPreparePanel extends StatefulWidget {
   const VideoPreparePanel({
@@ -9,6 +10,7 @@ class VideoPreparePanel extends StatefulWidget {
     required this.api,
     required this.projectId,
     required this.sceneId,
+    this.sceneNumber,
     required this.surfaceColor,
     required this.subtleColor,
     required this.borderColor,
@@ -18,11 +20,15 @@ class VideoPreparePanel extends StatefulWidget {
     this.defaultDurationSeconds,
     this.initiallyExpanded = false,
     this.onRenderLocal,
+    this.onPreviewStaged,
+    this.onStagedClipChanged,
+    this.initialStagedClip,
   });
 
   final StudioApiClient api;
   final String projectId;
   final int sceneId;
+  final int? sceneNumber;
   final Color surfaceColor;
   final Color subtleColor;
   final Color borderColor;
@@ -32,6 +38,9 @@ class VideoPreparePanel extends StatefulWidget {
   final double? defaultDurationSeconds;
   final bool initiallyExpanded;
   final VoidCallback? onRenderLocal;
+  final ValueChanged<StagedClipInfo>? onPreviewStaged;
+  final VoidCallback? onStagedClipChanged;
+  final StagedClipInfo? initialStagedClip;
 
   @override
   State<VideoPreparePanel> createState() => _VideoPreparePanelState();
@@ -44,17 +53,103 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
   bool _busy = false;
   bool _useCharMemory = true;
   String _providerId = 'ffmpeg';
+  String _runwayModel = 'gen4_turbo';
   String _generationMode = 'image_to_video';
   VideoPrepareResult? _result;
   String? _error;
+  StagedClipInfo? _stagedClip;
+  bool _stagedBusy = false;
+  String? _stagedMessage;
 
   @override
   void initState() {
     super.initState();
     _expanded = widget.initiallyExpanded;
+    _stagedClip = widget.initialStagedClip;
     if (widget.defaultDurationSeconds != null) {
       _durCtrl.text = widget.defaultDurationSeconds!.toStringAsFixed(0);
     }
+    if (widget.initialStagedClip == null && widget.sceneNumber != null) {
+      _loadStagedClip();
+    }
+  }
+
+  Future<void> _loadStagedClip() async {
+    final sn = widget.sceneNumber;
+    if (sn == null) return;
+    try {
+      final info = await widget.api.getStagedClip(widget.projectId, sn);
+      if (mounted) {
+        setState(() => _stagedClip = info.exists ? info : null);
+      }
+    } catch (_) {
+      // Quietly skip when offline or endpoint unavailable in legacy tests.
+    }
+  }
+
+  Future<void> _acceptStaged() async {
+    final sn = widget.sceneNumber ?? _stagedClip?.sceneNumber;
+    if (sn == null) return;
+    setState(() {
+      _stagedBusy = true;
+      _stagedMessage = null;
+    });
+    try {
+      await widget.api.acceptStagedClip(widget.projectId, sn);
+      if (!mounted) return;
+      setState(() {
+        _stagedClip = null;
+        _stagedBusy = false;
+        _stagedMessage = 'Accepted staged clip into active scene clip.';
+      });
+      widget.onStagedClipChanged?.call();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _stagedBusy = false;
+        _stagedMessage = 'Accept failed: $e';
+      });
+    }
+  }
+
+  Future<void> _rejectStaged() async {
+    final sn = widget.sceneNumber ?? _stagedClip?.sceneNumber;
+    if (sn == null) return;
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Reject Staged Clip',
+      message:
+          'Delete the staged paid clip for Scene $sn? Your active scene clip will not be modified.',
+      confirmLabel: 'Reject',
+      cancelLabel: 'Cancel',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _stagedBusy = true;
+      _stagedMessage = null;
+    });
+    try {
+      await widget.api.rejectStagedClip(widget.projectId, sn);
+      if (!mounted) return;
+      setState(() {
+        _stagedClip = null;
+        _stagedBusy = false;
+        _stagedMessage = 'Rejected and removed staged clip.';
+      });
+      widget.onStagedClipChanged?.call();
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _stagedBusy = false;
+        _stagedMessage = 'Reject failed: $e';
+      });
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   @override
@@ -79,6 +174,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
         durationSeconds: dur,
         negativePrompt: _negPromptCtrl.text.trim(),
         useCharacterMemory: _useCharMemory,
+        model: _providerId == 'runway' ? _runwayModel : null,
       );
       if (mounted) {
         setState(() => _result = res);
@@ -107,6 +203,16 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (_stagedClip != null && _stagedClip!.exists)
+            _buildStagedBanner(_stagedClip!),
+          if (_stagedMessage != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 6, 10, 0),
+              child: Text(
+                _stagedMessage!,
+                style: TextStyle(fontSize: 10, color: widget.inkColor),
+              ),
+            ),
           InkWell(
             onTap: () => setState(() => _expanded = !_expanded),
             child: Padding(
@@ -175,6 +281,36 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                                 },
                         ),
                       ),
+                      if (_providerId == 'runway')
+                        SizedBox(
+                          width: 135,
+                          child: DropdownButtonFormField<String>(
+                            initialValue: _runwayModel,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration:
+                                const InputDecoration(labelText: 'Model'),
+                            items: kRunwayModels
+                                .map(
+                                  (m) => DropdownMenuItem<String>(
+                                    value: m,
+                                    child: Text(m,
+                                        style: const TextStyle(fontSize: 11)),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: _busy
+                                ? null
+                                : (v) {
+                                    if (v != null && v != _runwayModel) {
+                                      setState(() {
+                                        _runwayModel = v;
+                                        _result = null;
+                                      });
+                                    }
+                                  },
+                          ),
+                        ),
                       SizedBox(
                         width: 155,
                         child: DropdownButtonFormField<String>(
@@ -309,6 +445,8 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                         _badge(
                           'est: \$${res.estimatedCostUsd.toStringAsFixed(2)}',
                         ),
+                        if (res.model != null && res.model!.isNotEmpty)
+                          _badge('model: ${res.model}'),
                         if (res.requiresPaidApproval)
                           _badge('requires paid approval'),
                         if (res.blockedByOffline)
@@ -392,6 +530,75 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                 ],
               ),
             ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStagedBanner(StagedClipInfo info) {
+    final durLabel = info.durationSeconds != null
+        ? '${info.durationSeconds!.toStringAsFixed(1)}s'
+        : '—';
+    return Container(
+      margin: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: widget.surfaceColor,
+        border: Border.all(color: widget.inkColor, width: 1.0),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text(
+            'STAGED CLIP PENDING APPROVAL',
+            style: TextStyle(
+              fontSize: 10,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.8,
+              color: widget.inkColor,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: <Widget>[
+              _badge('provider: ${info.provider ?? 'paid'}'),
+              if (info.model != null) _badge('model: ${info.model}'),
+              _badge('dur: $durLabel'),
+              _badge('size: ${_formatBytes(info.sizeBytes)}'),
+              _badge('est: \$${info.estimatedCostUsd.toStringAsFixed(2)}'),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: <Widget>[
+              if (widget.onPreviewStaged != null)
+                OutlinedButton.icon(
+                  onPressed: _stagedBusy
+                      ? null
+                      : () => widget.onPreviewStaged!(info),
+                  icon: const Icon(Icons.play_arrow, size: 14),
+                  label: const Text('Preview', style: TextStyle(fontSize: 11)),
+                ),
+              FilledButton.icon(
+                onPressed: _stagedBusy ? null : _acceptStaged,
+                icon: const Icon(Icons.check, size: 14),
+                label: Text(
+                  _stagedBusy ? 'Working...' : 'Accept Clip',
+                  style: const TextStyle(fontSize: 11),
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _stagedBusy ? null : _rejectStaged,
+                icon: const Icon(Icons.close, size: 14),
+                label: const Text('Reject', style: TextStyle(fontSize: 11)),
+              ),
+            ],
+          ),
         ],
       ),
     );

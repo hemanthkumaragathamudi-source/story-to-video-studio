@@ -135,8 +135,19 @@ from app.providers.base import (
     validate_video_generation_request,
 )
 from app.logging_setup import configure_backend_logging
-from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
-from app.providers.veo_provider import VEO_EST_USD_PER_SEC, VEO_FORCED_REF_DURATION, VEO_SUPPORTED_DURATIONS
+from app.providers.runway_provider import (
+    RUNWAY_EST_USD_PER_SEC,
+    RUNWAY_MODEL_EST_USD_PER_SEC,
+    RUNWAY_SAFE_DEFAULT_MODEL,
+    RUNWAY_SUPPORTED_MODELS,
+    RunwayVideoProvider,
+)
+from app.providers.veo_provider import (
+    VEO_EST_USD_PER_SEC,
+    VEO_FORCED_REF_DURATION,
+    VEO_SUPPORTED_DURATIONS,
+    resolve_veo_model,
+)
 from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
@@ -368,6 +379,19 @@ class VideoPrepareRequest(BaseModel):
     duration_seconds: float | None = None
     negative_prompt: str = ""
     use_character_memory: bool = True
+    model: str | None = None
+
+
+def _resolve_runway_model(model: str | None) -> str:
+    """Resolve optional Runway model, defaulting to cost-safe gen4_turbo."""
+    cleaned = (model or "").strip().lower() if isinstance(model, str) else ""
+    if not cleaned:
+        return RUNWAY_SAFE_DEFAULT_MODEL
+    if cleaned not in RUNWAY_SUPPORTED_MODELS:
+        raise ValueError(
+            f"Unsupported Runway model '{cleaned}'. Allowed: {', '.join(RUNWAY_SUPPORTED_MODELS)}."
+        )
+    return cleaned
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -1329,6 +1353,7 @@ async def render_project_scene_clip(
     x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
     x_confirm_paid: str | None = Header(default=None, alias="X-Confirm-Paid"),
     x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+    x_runway_model: str | None = Header(default=None, alias="X-Runway-Model"),
 ) -> Any:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -1418,11 +1443,20 @@ async def render_project_scene_clip(
             and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
         )
         if wants_paid:
-            runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
+            try:
+                selected_runway_model = _resolve_runway_model(x_runway_model)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            runway_provider = RunwayVideoProvider(
+                api_key=clean_runway_key,
+                model=selected_runway_model,
+            )
             estimate = runway_provider.estimate_cost(effective_duration, aspect_ratio)
             confirmed = (x_confirm_paid or "").strip().lower() == "true"
             budget_limit = project.get("budget_limit_usd")
-            if budget_limit is not None and not confirmed:
+            # Strictly enforce project budget cap even when X-Confirm-Paid: true
+            # (matches _worker_render_scene behavior).
+            if budget_limit is not None:
                 spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
                 if spent + float(estimate["estimated_usd"]) > float(budget_limit):
                     return JSONResponse(
@@ -1432,7 +1466,7 @@ async def render_project_scene_clip(
                             "detail": (
                                 f"Project budget limit (${float(budget_limit):.2f} USD) would be exceeded "
                                 f"(spent ${spent:.2f} + est. ${estimate['estimated_usd']:.2f}). "
-                                "Send X-Confirm-Paid: true to override explicitly."
+                                "Raise the project budget limit to proceed."
                             ),
                             "estimate": estimate,
                             "spent_usd": round(spent, 4),
@@ -1460,11 +1494,17 @@ async def render_project_scene_clip(
                 duration_seconds=effective_duration,
                 aspect_ratio=aspect_ratio,
             )
+            staging_dir = _resolve_staging_dir(project_dir)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            stage_tag = uuid.uuid4().hex[:8]
+            staged_file = (staging_dir / f"scene_{scene_number}_{stage_tag}.mp4").resolve()
+            if staging_dir not in staged_file.parents:
+                raise HTTPException(status_code=400, detail="Invalid staging output path.")
             render_result = await asyncio.to_thread(
                 runway_provider.generate_clip,
                 keyframe_path=str(keyframe_file),
-                prompt_text=compiled_prompt[:1000],
-                output_path=str(output_file),
+                prompt_text=compiled_prompt[:2048],
+                output_path=str(staged_file),
                 duration=int(math.ceil(effective_duration)),
                 aspect_ratio=aspect_ratio,
             )
@@ -1479,6 +1519,7 @@ async def render_project_scene_clip(
                 status=str(render_result.get("status") or "attempted"),
             )
             render_result["estimated_cost_usd"] = estimate["estimated_usd"]
+            render_result["model"] = runway_provider.model
             render_result["character_memory_used"] = bool(bundle["characters"])
             render_result["character_count"] = len(bundle["characters"])
             render_result["reference_bundle_warnings"] = bundle["warnings"]
@@ -1488,6 +1529,30 @@ async def render_project_scene_clip(
                 if bundle["characters"]
                 else "Single-keyframe Runway image_to_video render."
             )
+            if render_result.get("rendered"):
+                staged_rel = staged_file.relative_to(REPO_ROOT).as_posix()
+                staged_dur = render_result.get("duration_seconds")
+                if staged_dur is None:
+                    staged_dur = await asyncio.to_thread(probe_media_duration, staged_file)
+                    if staged_dur is not None:
+                        render_result["duration_seconds"] = staged_dur
+                _write_staged_clip_meta(
+                    staging_dir=staging_dir,
+                    scene_number=scene_number,
+                    filename=staged_file.name,
+                    provider="runway",
+                    model=runway_provider.model,
+                    estimated_cost_usd=float(estimate["estimated_usd"]),
+                    duration_seconds=staged_dur,
+                    task_id=render_result.get("task_id"),
+                )
+                render_result["staged"] = True
+                render_result["staged_filename"] = staged_file.name
+                render_result["output_path"] = staged_rel
+                render_result["status"] = "staged_pending_approval"
+                render_result["message"] = (
+                    "Paid Runway clip staged for preview. Accept to replace the active scene clip or Reject to discard."
+                )
         else:
             bundle, _compiled_prompt, _req, validation = _compile_scene_render_context(
                 project_id=project_id,
@@ -1525,7 +1590,7 @@ async def render_project_scene_clip(
         render_result["effective_audio_duration"] = probed_audio_duration
 
     updated_scene = scene
-    if render_result.get("rendered"):
+    if render_result.get("rendered") and not render_result.get("staged"):
         relative_clip_path = output_file.relative_to(REPO_ROOT).as_posix()
         saved_clip_duration = render_result.get("duration_seconds")
         if saved_clip_duration is None:
@@ -3081,6 +3146,7 @@ def _worker_render_scene(
     runway_key: str | None = None,
     on_process: Any = None,
     confirm_paid: bool = False,
+    runway_model: str | None = None,
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     repo_root = REPO_ROOT.resolve()
@@ -3127,7 +3193,11 @@ def _worker_render_scene(
             and (runway_key or "").strip()
             and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
         ):
-            rw = RunwayVideoProvider(api_key=runway_key.strip())  # type: ignore[union-attr]
+            selected_runway_model = _resolve_runway_model(runway_model)
+            rw = RunwayVideoProvider(
+                api_key=runway_key.strip(),  # type: ignore[union-attr]
+                model=selected_runway_model,
+            )
             est = rw.estimate_cost(eff, aspect_ratio)
             if not confirm_paid:
                 return {
@@ -3161,10 +3231,16 @@ def _worker_render_scene(
                 duration_seconds=eff,
                 aspect_ratio=aspect_ratio,
             )
+            staging_dir = _resolve_staging_dir(project_dir)
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            stage_tag = uuid.uuid4().hex[:8]
+            staged_file = (staging_dir / f"scene_{sn}_{stage_tag}.mp4").resolve()
+            if staging_dir not in staged_file.parents:
+                return {"status": "invalid_path", "rendered": False, "message": "Invalid staging path."}
             render_res = rw.generate_clip(
                 keyframe_path=str(kf_file),
-                prompt_text=compiled_prompt[:1000],
-                output_path=str(out_file),
+                prompt_text=compiled_prompt[:2048],
+                output_path=str(staged_file),
                 duration=int(math.ceil(eff)),
                 aspect_ratio=aspect_ratio,
             )
@@ -3178,6 +3254,7 @@ def _worker_render_scene(
                 estimated_cost_usd=float(est["estimated_usd"]),
                 status=str(render_res.get("status") or "attempted"),
             )
+            render_res["model"] = rw.model
             render_res["character_memory_used"] = bool(bundle["characters"])
             render_res["character_count"] = len(bundle["characters"])
             render_res["reference_bundle_warnings"] = bundle["warnings"]
@@ -3187,6 +3264,26 @@ def _worker_render_scene(
                 if bundle["characters"]
                 else "Single-keyframe Runway image_to_video render."
             )
+            if render_res.get("rendered"):
+                staged_rel = staged_file.relative_to(REPO_ROOT).as_posix()
+                staged_dur = render_res.get("duration_seconds") or probe_media_duration(staged_file)
+                _write_staged_clip_meta(
+                    staging_dir=staging_dir,
+                    scene_number=sn,
+                    filename=staged_file.name,
+                    provider="runway",
+                    model=rw.model,
+                    estimated_cost_usd=float(est["estimated_usd"]),
+                    duration_seconds=staged_dur,
+                    task_id=render_res.get("task_id"),
+                )
+                render_res["staged"] = True
+                render_res["staged_filename"] = staged_file.name
+                render_res["output_path"] = staged_rel
+                render_res["status"] = "staged_pending_approval"
+                render_res["message"] = (
+                    "Paid Runway clip staged for preview. Accept to replace the active scene clip or Reject to discard."
+                )
         else:
             bundle, _compiled_prompt, _req, validation = _compile_scene_render_context(
                 project_id=project_id,
@@ -3214,7 +3311,7 @@ def _worker_render_scene(
                 "Local FFmpeg Ken Burns animates a static keyframe image only (not AI character video generation)."
             )
 
-    if render_res.get("rendered"):
+    if render_res.get("rendered") and not render_res.get("staged"):
         rel = out_file.relative_to(REPO_ROOT).as_posix()
         dur = render_res.get("duration_seconds") or probe_media_duration(out_file)
         update_scene_clip(project_id, sn, rel, clip_duration_seconds=dur)
@@ -3379,6 +3476,7 @@ def _execute_background_job(
             runway_key=keys.get("runway"),
             on_process=set_process_cb,
             confirm_paid=bool(payload.get("confirm_paid")),
+            runway_model=payload.get("runway_model"),
         )
         if not res.get("rendered"):
             raise RuntimeError(str(res.get("message") or "Render failed."))
@@ -3400,6 +3498,7 @@ def _execute_background_job(
                 runway_key=keys.get("runway"),
                 on_process=set_process_cb,
                 confirm_paid=bool(payload.get("confirm_paid")),
+                runway_model=payload.get("runway_model"),
             )
             if res.get("rendered"):
                 rendered += 1
@@ -3453,6 +3552,7 @@ def _execute_background_job(
                     runway_key=keys.get("runway"),
                     on_process=set_process_cb,
                     confirm_paid=bool(payload.get("confirm_paid")),
+                    runway_model=payload.get("runway_model"),
                 )
                 if not r.get("rendered"):
                     raise RuntimeError(f"Scene {sn} render failed: {r.get('message')}")
@@ -4520,10 +4620,20 @@ async def prepare_scene_video_request(
     offline = bool(project.get("offline_mode")) or (
         isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
     )
+    selected_model: str | None = None
     if pid == "runway":
+        try:
+            selected_model = _resolve_runway_model(payload.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         billable_dur = 10 if int(duration) >= 8 else 5
-        estimated_usd = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+        rate = RUNWAY_MODEL_EST_USD_PER_SEC.get(selected_model, RUNWAY_EST_USD_PER_SEC)
+        estimated_usd = round(billable_dur * rate, 2)
     elif pid == "veo":
+        resolved_veo_model, _needs_cfg, veo_warn = resolve_veo_model(payload.model)
+        selected_model = resolved_veo_model
+        if veo_warn and veo_warn not in validation["warnings"]:
+            validation["warnings"].append(veo_warn)
         if ref_paths:
             billable_dur = VEO_FORCED_REF_DURATION
         else:
@@ -4545,6 +4655,7 @@ async def prepare_scene_video_request(
         "scene_id": scene_id,
         "scene_number": scene.get("scene_number"),
         "provider_id": pid,
+        "model": selected_model,
         "capabilities": caps,
         "request_preview": {
             "generation_mode": req.generation_mode,
@@ -5777,3 +5888,260 @@ async def clear_project_cache(
         "remaining_bytes": remaining,
         "skipped_files": skipped,
     }
+
+
+_STAGED_FILENAME_RE = re.compile(r"^scene_(\d+)_[A-Za-z0-9_-]+\.mp4$")
+
+
+def _resolve_staging_dir(project_dir: Path) -> Path:
+    clips_dir = (project_dir / "clips").resolve()
+    staging_dir = (clips_dir / ".staging").resolve()
+    if project_dir not in staging_dir.parents:
+        raise HTTPException(status_code=400, detail="Invalid staging directory path.")
+    return staging_dir
+
+
+def _staged_meta_path(staging_dir: Path, scene_number: int) -> Path:
+    return (staging_dir / f"scene_{int(scene_number)}.meta.json").resolve()
+
+
+def _write_staged_clip_meta(
+    *,
+    staging_dir: Path,
+    scene_number: int,
+    filename: str,
+    provider: str,
+    model: str | None,
+    estimated_cost_usd: float,
+    duration_seconds: float | None,
+    task_id: str | None = None,
+) -> None:
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = _staged_meta_path(staging_dir, scene_number)
+    if staging_dir not in meta_path.parents:
+        raise HTTPException(status_code=400, detail="Invalid staging metadata path.")
+    payload = {
+        "scene_number": int(scene_number),
+        "filename": filename,
+        "provider": provider,
+        "model": model,
+        "estimated_cost_usd": float(estimated_cost_usd),
+        "duration_seconds": duration_seconds,
+        "task_id": task_id,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        prefix=".meta_",
+        suffix=".json",
+        dir=str(staging_dir),
+        delete=False,
+    ) as tmp:
+        tmp_path = Path(tmp.name)
+        json.dump(payload, tmp, indent=2)
+    os.replace(tmp_path, meta_path)
+
+
+def _read_staged_clip_meta(staging_dir: Path, scene_number: int) -> tuple[dict[str, Any] | None, Path | None]:
+    if not staging_dir.is_dir():
+        return None, None
+    meta_path = _staged_meta_path(staging_dir, scene_number)
+    if staging_dir not in meta_path.parents or not meta_path.is_file():
+        return None, None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(data, dict):
+        return None, None
+    raw_name = str(data.get("filename") or "").strip()
+    if (
+        not raw_name
+        or "/" in raw_name
+        or "\\" in raw_name
+        or ".." in raw_name
+        or not _STAGED_FILENAME_RE.match(raw_name)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid staged clip filename.")
+    staged_file = (staging_dir / raw_name).resolve()
+    if staging_dir not in staged_file.parents:
+        raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
+    if not staged_file.is_file():
+        return None, None
+    return data, staged_file
+
+
+def _cleanup_scene_staging(staging_dir: Path, scene_number: int, keep_meta: bool = False) -> int:
+    if not staging_dir.is_dir():
+        return 0
+    removed = 0
+    if not keep_meta:
+        meta_path = _staged_meta_path(staging_dir, scene_number)
+        if staging_dir in meta_path.parents and meta_path.is_file():
+            try:
+                meta_path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    for cand in list(staging_dir.glob(f"scene_{int(scene_number)}_*.mp4")):
+        resolved = cand.resolve()
+        if staging_dir in resolved.parents and resolved.is_file():
+            try:
+                resolved.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip")
+async def get_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
+    """Return metadata for a scene's staged paid clip, if one exists."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    if meta is None or staged_file is None:
+        return {"exists": False, "scene_number": scene_number}
+    return {
+        "exists": True,
+        "scene_number": scene_number,
+        "filename": staged_file.name,
+        "size_bytes": staged_file.stat().st_size,
+        "provider": meta.get("provider"),
+        "model": meta.get("model"),
+        "estimated_cost_usd": meta.get("estimated_cost_usd", 0.0),
+        "duration_seconds": meta.get("duration_seconds"),
+        "task_id": meta.get("task_id"),
+        "created_at": meta.get("created_at"),
+    }
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip/file")
+async def get_staged_scene_clip_file(project_id: str, scene_number: int) -> FileResponse:
+    """Read-only endpoint serving a scene's staged paid MP4 inside clips/.staging/."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    if meta is None or staged_file is None:
+        raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
+    if staging_dir not in staged_file.resolve().parents:
+        raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
+    return FileResponse(staged_file, media_type="video/mp4", filename=staged_file.name)
+
+
+@app.post("/projects/{project_id}/scenes/{scene_number}/staged-clip/accept")
+async def accept_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
+    """Atomically promote a scene's staged paid clip to clips/scene_{n}.mp4."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    clips_dir = (project_dir / "clips").resolve()
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    if meta is None or staged_file is None:
+        raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
+
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    target_clip = (clips_dir / f"scene_{scene_number}.mp4").resolve()
+    if clips_dir not in target_clip.parents:
+        raise HTTPException(status_code=400, detail="Invalid clip destination path.")
+    try:
+        os.replace(staged_file, target_clip)
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot replace {target_clip.name} while another app holds it open.",
+        ) from exc
+
+    rel_clip_path = target_clip.relative_to(REPO_ROOT).as_posix()
+    clip_dur = meta.get("duration_seconds")
+    if clip_dur is None:
+        clip_dur = await asyncio.to_thread(probe_media_duration, target_clip)
+    updated_scene = update_scene_clip(
+        project_id=project_id,
+        scene_number=scene_number,
+        clip_path=rel_clip_path,
+        clip_duration_seconds=clip_dur,
+    )
+    _cleanup_scene_staging(staging_dir, scene_number, keep_meta=False)
+    return {
+        "accepted": True,
+        "scene_number": scene_number,
+        "clip_path": rel_clip_path,
+        "scene": updated_scene,
+    }
+
+
+@app.delete("/projects/{project_id}/scenes/{scene_number}/staged-clip")
+async def reject_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
+    """Reject and delete a scene's staged paid clip without touching the active clip."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    if meta is None and staged_file is None:
+        raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
+    removed = _cleanup_scene_staging(staging_dir, scene_number, keep_meta=False)
+    return {
+        "rejected": True,
+        "scene_number": scene_number,
+        "removed_files": removed,
+    }
+
+
+@app.post("/projects/{project_id}/videos/runway/cancel/{task_id}")
+async def cancel_runway_video_task(
+    project_id: str,
+    task_id: str,
+    x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+) -> dict[str, Any]:
+    """Request cancellation of an in-flight Runway remote task using BYOK X-Runway-Key."""
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if not SAFE_ID_PATTERN.match((task_id or "").strip()):
+        raise HTTPException(status_code=400, detail="Invalid task_id format.")
+    offline = bool(project.get("offline_mode")) or (
+        isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    )
+    if offline:
+        raise HTTPException(
+            status_code=409,
+            detail="Offline mode is enabled; remote Runway task cancellation is blocked.",
+        )
+    clean_key = (x_runway_key or "").strip() if isinstance(x_runway_key, str) else ""
+    if not clean_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing X-Runway-Key header required to cancel a Runway task.",
+        )
+    rw = RunwayVideoProvider(api_key=clean_key)
+    return await asyncio.to_thread(rw.cancel_task, task_id.strip())
