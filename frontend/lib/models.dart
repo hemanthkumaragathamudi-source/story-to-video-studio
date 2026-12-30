@@ -70,6 +70,23 @@ class UploadResult {
   }
 }
 
+const List<String> kConsistencyModes = <String>[
+  'locked',
+  'unlocked',
+  'custom',
+];
+
+const List<String> kReferenceCategories = <String>[
+  'face',
+  'full_body',
+  'front',
+  'side',
+  'back',
+  'expressions',
+  'outfit',
+  'custom',
+];
+
 @immutable
 class Character {
   const Character({
@@ -90,6 +107,13 @@ class Character {
     this.artStyle,
     this.accessories,
     this.personality,
+    this.facialFeatures,
+    this.eyeColor,
+    this.characterRole,
+    this.consistencyMode = 'locked',
+    this.consistencyInstructions,
+    this.createdAt,
+    this.updatedAt,
   });
 
   final int id;
@@ -109,6 +133,13 @@ class Character {
   final String? artStyle;
   final String? accessories;
   final String? personality;
+  final String? facialFeatures;
+  final String? eyeColor;
+  final String? characterRole;
+  final String consistencyMode;
+  final String? consistencyInstructions;
+  final String? createdAt;
+  final String? updatedAt;
 
   String? get referenceImageFilename {
     final raw = referenceImagePath?.trim();
@@ -121,15 +152,21 @@ class Character {
 
   String get traitSummary {
     final parts = <String>[
+      if (characterRole != null && characterRole!.isNotEmpty)
+        'Role: $characterRole',
       if (bodyType != null && bodyType!.isNotEmpty) 'Build: $bodyType',
       if (height != null && height!.isNotEmpty) 'Height: $height',
       if (hair != null && hair!.isNotEmpty) 'Hair: $hair',
+      if (eyeColor != null && eyeColor!.isNotEmpty) 'Eyes: $eyeColor',
+      if (facialFeatures != null && facialFeatures!.isNotEmpty)
+        'Face: $facialFeatures',
       if (outfit != null && outfit!.isNotEmpty) 'Outfit: $outfit',
       if (accessories != null && accessories!.isNotEmpty)
         'Accessories: $accessories',
       if (personality != null && personality!.isNotEmpty)
         'Personality: $personality',
       if (artStyle != null && artStyle!.isNotEmpty) 'Style: $artStyle',
+      if (consistencyMode != 'locked') 'Consistency: $consistencyMode',
     ];
     return parts.join(' • ');
   }
@@ -146,6 +183,11 @@ class Character {
         : rawId is num
             ? rawId.toInt()
             : int.tryParse(rawId?.toString() ?? '') ?? 0;
+
+    final rawMode = cleanOpt(json['consistency_mode'])?.toLowerCase();
+    final mode = (rawMode != null && kConsistencyModes.contains(rawMode))
+        ? rawMode
+        : 'locked';
 
     return Character(
       id: id,
@@ -165,6 +207,13 @@ class Character {
       artStyle: cleanOpt(json['art_style']),
       accessories: cleanOpt(json['accessories']),
       personality: cleanOpt(json['personality']),
+      facialFeatures: cleanOpt(json['facial_features']),
+      eyeColor: cleanOpt(json['eye_color']),
+      characterRole: cleanOpt(json['character_role']),
+      consistencyMode: mode,
+      consistencyInstructions: cleanOpt(json['consistency_instructions']),
+      createdAt: cleanOpt(json['created_at']),
+      updatedAt: cleanOpt(json['updated_at']),
     );
   }
 }
@@ -1660,6 +1709,56 @@ class StoryAnalysisRecord {
 }
 
 @immutable
+class CharacterOutfit {
+  const CharacterOutfit({
+    required this.id,
+    required this.projectId,
+    required this.characterId,
+    required this.name,
+    this.description,
+    this.isDefault = false,
+    this.sortOrder = 0,
+    this.createdAt,
+    this.updatedAt,
+  });
+
+  final int id;
+  final String projectId;
+  final int characterId;
+  final String name;
+  final String? description;
+  final bool isDefault;
+  final int sortOrder;
+  final String? createdAt;
+  final String? updatedAt;
+
+  factory CharacterOutfit.fromJson(Map<String, dynamic> json) {
+    String? cleanOpt(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    int? optInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '');
+    }
+
+    return CharacterOutfit(
+      id: optInt(json['id']) ?? 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      characterId: optInt(json['character_id']) ?? 0,
+      name: (json['name'] ?? '').toString(),
+      description: cleanOpt(json['description']),
+      isDefault: json['is_default'] == true || json['is_default'] == 1,
+      sortOrder: optInt(json['sort_order']) ?? 0,
+      createdAt: cleanOpt(json['created_at']),
+      updatedAt: cleanOpt(json['updated_at']),
+    );
+  }
+}
+
+@immutable
 class CharacterReferenceItem {
   const CharacterReferenceItem({
     required this.id,
@@ -1667,6 +1766,16 @@ class CharacterReferenceItem {
     required this.characterId,
     required this.imagePath,
     this.label,
+    this.category = 'custom',
+    this.description,
+    this.isPrimary = false,
+    this.sortOrder = 0,
+    this.mimeType,
+    this.width,
+    this.height,
+    this.sizeBytes,
+    this.outfitId,
+    this.createdAt,
   });
 
   final int id;
@@ -1674,15 +1783,55 @@ class CharacterReferenceItem {
   final int characterId;
   final String imagePath;
   final String? label;
+  final String category;
+  final String? description;
+  final bool isPrimary;
+  final int sortOrder;
+  final String? mimeType;
+  final int? width;
+  final int? height;
+  final int? sizeBytes;
+  final int? outfitId;
+  final String? createdAt;
+
+  String get filename {
+    final segments = imagePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return segments.isEmpty ? imagePath : segments.last;
+  }
 
   factory CharacterReferenceItem.fromJson(Map<String, dynamic> json) {
+    String? cleanOpt(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    int? optInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '');
+    }
+
+    final rawCat = cleanOpt(json['category'])?.toLowerCase();
+    final cat = (rawCat != null && kReferenceCategories.contains(rawCat))
+        ? rawCat
+        : 'custom';
+
     return CharacterReferenceItem(
-      id: json['id'] is num ? (json['id'] as num).toInt() : 0,
+      id: optInt(json['id']) ?? 0,
       projectId: (json['project_id'] ?? '').toString(),
-      characterId:
-          json['character_id'] is num ? (json['character_id'] as num).toInt() : 0,
+      characterId: optInt(json['character_id']) ?? 0,
       imagePath: (json['image_path'] ?? '').toString(),
-      label: json['label']?.toString(),
+      label: cleanOpt(json['label']),
+      category: cat,
+      description: cleanOpt(json['description']),
+      isPrimary: json['is_primary'] == true || json['is_primary'] == 1,
+      sortOrder: optInt(json['sort_order']) ?? 0,
+      mimeType: cleanOpt(json['mime_type']),
+      width: optInt(json['width']),
+      height: optInt(json['height']),
+      sizeBytes: optInt(json['size_bytes']),
+      outfitId: optInt(json['outfit_id']),
+      createdAt: cleanOpt(json['created_at']),
     );
   }
 }
@@ -2261,6 +2410,334 @@ class ProviderPingResult {
           ? (json['latency_ms'] as num).toDouble()
           : 0.0,
       message: (json['message'] ?? '').toString(),
+    );
+  }
+}
+
+// ===========================================================================
+// Stage 5 Models — Scene Character Memory & Video Prepare Preview
+// ===========================================================================
+
+const List<String> kVideoGenerationModes = <String>[
+  'image_to_video',
+  'text_to_video',
+  'character_guided',
+];
+
+const List<String> kVideoPrepareProviders = <String>[
+  'ffmpeg',
+  'mock',
+  'runway',
+];
+
+int? _optIntSafe(dynamic v) {
+  if (v is int) return v;
+  if (v is num) return v.toInt();
+  return int.tryParse(v?.toString() ?? '');
+}
+
+String? _optStrSafe(dynamic v) {
+  final t = v?.toString().trim();
+  return (t == null || t.isEmpty) ? null : t;
+}
+
+@immutable
+class SceneCharacterAssignment {
+  const SceneCharacterAssignment({
+    required this.id,
+    required this.projectId,
+    required this.sceneId,
+    required this.characterId,
+    required this.characterName,
+    this.outfitId,
+    this.consistencyOverride,
+    this.appearanceOverride,
+    this.sortOrder = 0,
+    this.consistencyMode = 'locked',
+    this.resolvedOutfitId,
+    this.resolvedOutfitName,
+    this.resolvedOutfitDescription,
+    this.referenceCount = 0,
+  });
+
+  final int id;
+  final String projectId;
+  final int sceneId;
+  final int characterId;
+  final String characterName;
+  final int? outfitId;
+  final String? consistencyOverride;
+  final String? appearanceOverride;
+  final int sortOrder;
+  final String consistencyMode;
+  final int? resolvedOutfitId;
+  final String? resolvedOutfitName;
+  final String? resolvedOutfitDescription;
+  final int referenceCount;
+
+  factory SceneCharacterAssignment.fromJson(Map<String, dynamic> json) {
+    return SceneCharacterAssignment(
+      id: _optIntSafe(json['id']) ?? 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      sceneId: _optIntSafe(json['scene_id']) ?? 0,
+      characterId: _optIntSafe(json['character_id']) ?? 0,
+      characterName: (json['character_name'] ?? 'Character').toString(),
+      outfitId: _optIntSafe(json['outfit_id']),
+      consistencyOverride: _optStrSafe(json['consistency_override']),
+      appearanceOverride: _optStrSafe(json['appearance_override']),
+      sortOrder: _optIntSafe(json['sort_order']) ?? 0,
+      consistencyMode: _optStrSafe(json['consistency_mode']) ?? 'locked',
+      resolvedOutfitId: _optIntSafe(json['resolved_outfit_id']),
+      resolvedOutfitName: _optStrSafe(json['resolved_outfit_name']),
+      resolvedOutfitDescription:
+          _optStrSafe(json['resolved_outfit_description']),
+      referenceCount: _optIntSafe(json['reference_count']) ?? 0,
+    );
+  }
+}
+
+@immutable
+class CharacterSuggestion {
+  const CharacterSuggestion({
+    required this.characterId,
+    required this.name,
+    this.characterRole,
+    this.matchCount = 0,
+    this.alreadyAssigned = false,
+    this.reason = '',
+  });
+
+  final int characterId;
+  final String name;
+  final String? characterRole;
+  final int matchCount;
+  final bool alreadyAssigned;
+  final String reason;
+
+  factory CharacterSuggestion.fromJson(Map<String, dynamic> json) {
+    return CharacterSuggestion(
+      characterId: _optIntSafe(json['character_id']) ?? 0,
+      name: (json['name'] ?? '').toString(),
+      characterRole: _optStrSafe(json['character_role']),
+      matchCount: _optIntSafe(json['match_count']) ?? 0,
+      alreadyAssigned: json['already_assigned'] == true,
+      reason: (json['reason'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
+class SceneReferenceImageEntry {
+  const SceneReferenceImageEntry({
+    required this.characterId,
+    required this.characterName,
+    required this.refId,
+    required this.imagePath,
+    this.label,
+    this.category = 'custom',
+    this.isPrimary = false,
+    this.matchesAssignedOutfit = false,
+  });
+
+  final int characterId;
+  final String characterName;
+  final int refId;
+  final String imagePath;
+  final String? label;
+  final String category;
+  final bool isPrimary;
+  final bool matchesAssignedOutfit;
+
+  String get filename {
+    final parts = imagePath.split(RegExp(r'[/\\]')).where((s) => s.isNotEmpty);
+    return parts.isEmpty ? imagePath : parts.last;
+  }
+
+  factory SceneReferenceImageEntry.fromJson(Map<String, dynamic> json) {
+    return SceneReferenceImageEntry(
+      characterId: _optIntSafe(json['character_id']) ?? 0,
+      characterName: (json['character_name'] ?? '').toString(),
+      refId: _optIntSafe(json['ref_id']) ?? 0,
+      imagePath: (json['image_path'] ?? '').toString(),
+      label: _optStrSafe(json['label']),
+      category: _optStrSafe(json['category']) ?? 'custom',
+      isPrimary: json['is_primary'] == true,
+      matchesAssignedOutfit: json['matches_assigned_outfit'] == true,
+    );
+  }
+}
+
+@immutable
+class SceneReferenceBundle {
+  const SceneReferenceBundle({
+    required this.sceneId,
+    this.sceneNumber,
+    required this.promptText,
+    this.referenceImages = const <SceneReferenceImageEntry>[],
+    this.warnings = const <String>[],
+    this.note = '',
+  });
+
+  final int sceneId;
+  final int? sceneNumber;
+  final String promptText;
+  final List<SceneReferenceImageEntry> referenceImages;
+  final List<String> warnings;
+  final String note;
+
+  factory SceneReferenceBundle.fromJson(Map<String, dynamic> json) {
+    final rawRefs = json['reference_images'];
+    final rawWarnings = json['warnings'];
+    return SceneReferenceBundle(
+      sceneId: _optIntSafe(json['scene_id']) ?? 0,
+      sceneNumber: _optIntSafe(json['scene_number']),
+      promptText: (json['prompt_text'] ?? '').toString(),
+      referenceImages: rawRefs is List
+          ? rawRefs
+              .whereType<Map<String, dynamic>>()
+              .map(SceneReferenceImageEntry.fromJson)
+              .toList()
+          : const <SceneReferenceImageEntry>[],
+      warnings: rawWarnings is List
+          ? rawWarnings.map((e) => e.toString()).toList()
+          : const <String>[],
+      note: (json['note'] ?? '').toString(),
+    );
+  }
+}
+
+@immutable
+class VideoCapabilities {
+  const VideoCapabilities({
+    this.supportsTextToVideo = false,
+    this.supportsImageToVideo = false,
+    this.supportsMultiReference = false,
+    this.maxReferenceImages = 0,
+    this.supportsCharacterIdentity = false,
+    this.supportsMultipleCharacters = false,
+    this.supportsNegativePrompt = false,
+    this.supportsDuration = false,
+    this.supportsAspectRatio = false,
+    this.supportsAsyncJobs = false,
+    this.supportsCancellation = false,
+  });
+
+  final bool supportsTextToVideo;
+  final bool supportsImageToVideo;
+  final bool supportsMultiReference;
+  final int maxReferenceImages;
+  final bool supportsCharacterIdentity;
+  final bool supportsMultipleCharacters;
+  final bool supportsNegativePrompt;
+  final bool supportsDuration;
+  final bool supportsAspectRatio;
+  final bool supportsAsyncJobs;
+  final bool supportsCancellation;
+
+  factory VideoCapabilities.fromJson(Map<String, dynamic> json) {
+    return VideoCapabilities(
+      supportsTextToVideo: json['supports_text_to_video'] == true,
+      supportsImageToVideo: json['supports_image_to_video'] == true,
+      supportsMultiReference: json['supports_multi_reference'] == true,
+      maxReferenceImages: _optIntSafe(json['max_reference_images']) ?? 0,
+      supportsCharacterIdentity: json['supports_character_identity'] == true,
+      supportsMultipleCharacters: json['supports_multiple_characters'] == true,
+      supportsNegativePrompt: json['supports_negative_prompt'] == true,
+      supportsDuration: json['supports_duration'] == true,
+      supportsAspectRatio: json['supports_aspect_ratio'] == true,
+      supportsAsyncJobs: json['supports_async_jobs'] == true,
+      supportsCancellation: json['supports_cancellation'] == true,
+    );
+  }
+}
+
+@immutable
+class VideoPrepareValidation {
+  const VideoPrepareValidation({
+    required this.valid,
+    this.errors = const <String>[],
+    this.warnings = const <String>[],
+    this.fallbackSuggestion,
+  });
+
+  final bool valid;
+  final List<String> errors;
+  final List<String> warnings;
+  final String? fallbackSuggestion;
+
+  factory VideoPrepareValidation.fromJson(Map<String, dynamic> json) {
+    final rawErrors = json['errors'];
+    final rawWarnings = json['warnings'];
+    return VideoPrepareValidation(
+      valid: json['valid'] == true,
+      errors: rawErrors is List
+          ? rawErrors.map((e) => e.toString()).toList()
+          : const <String>[],
+      warnings: rawWarnings is List
+          ? rawWarnings.map((e) => e.toString()).toList()
+          : const <String>[],
+      fallbackSuggestion: _optStrSafe(json['fallback_suggestion']),
+    );
+  }
+}
+
+@immutable
+class VideoPrepareResult {
+  const VideoPrepareResult({
+    required this.sceneId,
+    required this.providerId,
+    required this.capabilities,
+    required this.validation,
+    this.promptText = '',
+    this.referenceImagePaths = const <String>[],
+    this.estimatedCostUsd = 0.0,
+    this.requiresPaidApproval = false,
+    this.offlineMode = false,
+    this.blockedByOffline = false,
+    this.blockedByProductionMode = false,
+    this.wouldExceedBudget = false,
+  });
+
+  final int sceneId;
+  final String providerId;
+  final VideoCapabilities capabilities;
+  final VideoPrepareValidation validation;
+  final String promptText;
+  final List<String> referenceImagePaths;
+  final double estimatedCostUsd;
+  final bool requiresPaidApproval;
+  final bool offlineMode;
+  final bool blockedByOffline;
+  final bool blockedByProductionMode;
+  final bool wouldExceedBudget;
+
+  factory VideoPrepareResult.fromJson(Map<String, dynamic> json) {
+    final capsRaw = json['capabilities'];
+    final valRaw = json['validation'];
+    final reqRaw = json['request_preview'];
+    final reqMap = reqRaw is Map<String, dynamic> ? reqRaw : const <String, dynamic>{};
+    final rawRefs = reqMap['reference_image_paths'];
+    return VideoPrepareResult(
+      sceneId: _optIntSafe(json['scene_id']) ?? 0,
+      providerId: (json['provider_id'] ?? 'ffmpeg').toString(),
+      capabilities: VideoCapabilities.fromJson(
+        capsRaw is Map<String, dynamic> ? capsRaw : const <String, dynamic>{},
+      ),
+      validation: VideoPrepareValidation.fromJson(
+        valRaw is Map<String, dynamic> ? valRaw : const <String, dynamic>{},
+      ),
+      promptText: (reqMap['prompt_text'] ?? '').toString(),
+      referenceImagePaths: rawRefs is List
+          ? rawRefs.map((e) => e.toString()).toList()
+          : const <String>[],
+      estimatedCostUsd: json['estimated_cost_usd'] is num
+          ? (json['estimated_cost_usd'] as num).toDouble()
+          : 0.0,
+      requiresPaidApproval: json['requires_paid_approval'] == true,
+      offlineMode: json['offline_mode'] == true,
+      blockedByOffline: json['blocked_by_offline'] == true,
+      blockedByProductionMode: json['blocked_by_production_mode'] == true,
+      wouldExceedBudget: json['would_exceed_budget'] == true,
     );
   }
 }

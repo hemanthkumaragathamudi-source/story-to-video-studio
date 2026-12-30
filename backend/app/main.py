@@ -23,18 +23,25 @@ from pydantic import BaseModel, Field
 
 from app.models.database import (
     DuplicateJobError,
+    VALID_CONSISTENCY_MODES,
+    VALID_REFERENCE_CATEGORIES,
     add_character,
+    add_character_outfit,
     add_character_reference,
     add_image_asset,
     add_shot,
     append_scene,
     apply_scene_reorder,
     delete_character,
+    delete_character_outfit,
     delete_character_reference,
     delete_image_asset,
     delete_scene,
+    delete_scene_character_assignment,
     delete_shot,
     get_character,
+    get_character_outfit,
+    get_character_reference as db_get_character_reference,
     get_document_page,
     get_image_asset,
     get_job,
@@ -42,8 +49,11 @@ from app.models.database import (
     get_project,
     get_provider_usage_summary,
     get_scene,
+    get_scene_by_id,
+    get_scene_character_assignment,
     get_shot,
     init_db,
+    list_character_outfits,
     list_character_references,
     list_characters,
     list_document_pages,
@@ -51,6 +61,7 @@ from app.models.database import (
     list_jobs,
     list_project_shots,
     list_projects,
+    list_scene_character_assignments,
     list_scenes,
     list_shots,
     log_provider_usage,
@@ -66,6 +77,7 @@ from app.models.database import (
     list_audio_licenses,
     list_sfx_events,
     list_subtitles,
+    reorder_character_references,
     reorder_shots,
     replace_document_pages,
     replace_scenes,
@@ -77,6 +89,8 @@ from app.models.database import (
     split_scene_row,
     update_audio_license,
     update_character,
+    update_character_outfit,
+    update_character_reference,
     update_document_page,
     update_project_export_settings,
     update_project_final_video,
@@ -85,6 +99,7 @@ from app.models.database import (
     update_project_settings,
     update_scene,
     update_scene_audio,
+    update_scene_character_assignment,
     update_scene_clip,
     update_scene_keyframe,
     update_sfx_event,
@@ -94,6 +109,7 @@ from app.models.database import (
     update_shot_sfx,
     update_subtitle_cue,
     upsert_project,
+    upsert_scene_character_assignment,
 )
 from app.providers.audio_provider import (
     DEFAULT_TTS_VOICES,
@@ -110,9 +126,13 @@ from app.providers.audio_provider import (
     synthesize_voice_preview,
 )
 from app.providers.base import (
+    VIDEO_PROVIDER_CAPABILITIES,
     FFmpegLocalVideoProvider,
+    VideoGenerationRequest,
     list_registered_video_providers,
+    validate_video_generation_request,
 )
+from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
 from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
@@ -121,7 +141,10 @@ from app.providers.ocr_provider import (
     check_local_ocr_available,
 )
 from app.providers.registry import list_all_providers, ping_provider, redact_secrets
-from app.providers.runway_provider import RunwayVideoProvider
+from app.services.character_prompt_builder import (
+    build_scene_reference_bundle,
+    suggest_characters_in_scene_text,
+)
 from app.services.document_parser import (
     extract_document_text,
     validate_docx_bytes,
@@ -265,6 +288,11 @@ class CharacterCreateRequest(BaseModel):
     art_style: str | None = None
     accessories: str | None = None
     personality: str | None = None
+    facial_features: str | None = None
+    eye_color: str | None = None
+    character_role: str | None = None
+    consistency_mode: str = "locked"
+    consistency_instructions: str | None = None
 
 
 class CharacterUpdateRequest(BaseModel):
@@ -283,10 +311,61 @@ class CharacterUpdateRequest(BaseModel):
     art_style: str | None = None
     accessories: str | None = None
     personality: str | None = None
+    facial_features: str | None = None
+    eye_color: str | None = None
+    character_role: str | None = None
+    consistency_mode: str | None = None
+    consistency_instructions: str | None = None
+
+
+class CharacterReferenceUpdateRequest(BaseModel):
+    label: str | None = None
+    category: str | None = None
+    description: str | None = None
+    is_primary: bool | None = None
+    outfit_id: int | None = None
+
+
+class CharacterReferenceReorderRequest(BaseModel):
+    ref_ids: list[int] = Field(..., min_length=1)
+
+
+class CharacterOutfitCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    description: str | None = None
+    is_default: bool = False
+
+
+class CharacterOutfitUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    is_default: bool | None = None
+
+
+class SceneCharacterAssignRequest(BaseModel):
+    character_id: int
+    outfit_id: int | None = None
+    consistency_override: str | None = None
+    appearance_override: str | None = None
+
+
+class SceneCharacterUpdateRequest(BaseModel):
+    outfit_id: int | None = None
+    consistency_override: str | None = None
+    appearance_override: str | None = None
+    sort_order: int | None = None
+
+
+class VideoPrepareRequest(BaseModel):
+    provider_id: str = "ffmpeg"
+    generation_mode: str = "image_to_video"
+    duration_seconds: float | None = None
+    negative_prompt: str = ""
+    use_character_memory: bool = True
 
 
 def _clean_optional_text(value: str | None) -> str | None:
-    if value is None:
+    if not isinstance(value, str):
         return None
     cleaned = value.strip()
     return cleaned if cleaned else None
@@ -673,6 +752,12 @@ async def create_project_character(
         if payload.voice_preset and payload.voice_preset.strip()
         else None
     )
+    consistency_mode = (payload.consistency_mode or "locked").strip().lower()
+    if consistency_mode not in VALID_CONSISTENCY_MODES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid consistency_mode '{consistency_mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+        )
     return add_character(
         project_id=project_id,
         name=name,
@@ -690,6 +775,11 @@ async def create_project_character(
         art_style=_clean_optional_text(payload.art_style),
         accessories=_clean_optional_text(payload.accessories),
         personality=_clean_optional_text(payload.personality),
+        facial_features=_clean_optional_text(payload.facial_features),
+        eye_color=_clean_optional_text(payload.eye_color),
+        character_role=_clean_optional_text(payload.character_role),
+        consistency_mode=consistency_mode,
+        consistency_instructions=_clean_optional_text(payload.consistency_instructions),
     )
 
 
@@ -734,6 +824,14 @@ async def edit_project_character(
             cleaned_updates["voice_language"] = (str(value).strip() if value else "") or "en-US"
         elif key == "voice_provider":
             cleaned_updates["voice_provider"] = (str(value).strip().lower() if value else "") or "edge_tts"
+        elif key == "consistency_mode":
+            mode = (str(value).strip().lower() if value else "locked")
+            if mode not in VALID_CONSISTENCY_MODES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid consistency_mode '{mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+                )
+            cleaned_updates["consistency_mode"] = mode
         else:
             cleaned_updates[key] = _clean_optional_text(value)
 
@@ -881,7 +979,7 @@ async def remove_project_character(
     project_id: str,
     character_id: int,
 ) -> dict[str, Any]:
-    _validate_project_id(project_id)
+    project_dir = _resolve_project_dir(project_id)
     project = get_project(project_id)
     if project is None:
         raise HTTPException(
@@ -894,10 +992,23 @@ async def remove_project_character(
             status_code=404,
             detail=f"Character '{character_id}' not found in project '{project_id}'.",
         )
+    chars_dir = (project_dir / "characters").resolve()
+    removed_files = 0
+    if project_dir in chars_dir.parents and chars_dir.is_dir():
+        for pattern in (f"char_{character_id}.*", f"char_{character_id}_*.*"):
+            for cand in chars_dir.glob(pattern):
+                resolved = cand.resolve()
+                if chars_dir in resolved.parents and resolved.is_file():
+                    try:
+                        resolved.unlink()
+                        removed_files += 1
+                    except OSError as exc:
+                        logger.warning("Failed deleting character file %s: %s", resolved.name, exc)
     return {
         "deleted": True,
         "project_id": project_id,
         "character_id": character_id,
+        "removed_files": removed_files,
     }
 
 
@@ -3615,11 +3726,33 @@ async def upload_character_extra_reference(
     character_id: int,
     file: UploadFile = File(...),
     label: str | None = Form(default=None),
+    category: str = Form(default="custom"),
+    description: str | None = Form(default=None),
+    is_primary: bool = Form(default=False),
+    outfit_id: str | None = Form(default=None),
 ) -> dict[str, Any]:
     try:
         project_dir = _resolve_project_dir(project_id)
         if get_character(project_id, character_id) is None:
             raise HTTPException(status_code=404, detail="Character not found.")
+        clean_category = (category.strip().lower() if isinstance(category, str) else "custom") or "custom"
+        clean_is_primary = bool(is_primary) if isinstance(is_primary, bool) else False
+        clean_outfit_id: int | None = None
+        if isinstance(outfit_id, str) and outfit_id.strip():
+            try:
+                clean_outfit_id = int(outfit_id.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="outfit_id must be an integer.") from exc
+            if get_character_outfit(project_id, character_id, clean_outfit_id) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="outfit_id does not belong to this character and project.",
+                )
+        if clean_category not in VALID_REFERENCE_CATEGORIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid category '{clean_category}'. Allowed: {', '.join(VALID_REFERENCE_CATEGORIES)}.",
+            )
         if not file.filename:
             raise HTTPException(status_code=400, detail="Uploaded reference image must have a filename.")
         ext = Path(file.filename).suffix.lower()
@@ -3634,10 +3767,524 @@ async def upload_character_extra_reference(
         unique_name = f"char_{character_id}_{uuid.uuid4().hex[:8]}{ext}"
         out_file = (chars_dir / unique_name).resolve()
         _atomic_write_bytes(out_file, data, prefix=".cref_")
+        w, h = await asyncio.to_thread(probe_image_dimensions, out_file)
+        mime = "image/png" if ext == ".png" else "image/jpeg"
         rel = out_file.relative_to(REPO_ROOT).as_posix()
-        return add_character_reference(project_id, character_id, rel, label=_clean_optional_text(label))
+        return add_character_reference(
+            project_id,
+            character_id,
+            rel,
+            label=_clean_optional_text(label),
+            category=clean_category,
+            description=_clean_optional_text(description),
+            is_primary=clean_is_primary,
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=len(data),
+            outfit_id=clean_outfit_id,
+        )
     finally:
         await file.close()
+
+
+@app.patch("/projects/{project_id}/characters/{character_id}/references/{ref_id}")
+async def edit_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+    payload: CharacterReferenceUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_updates.items():
+        if key == "category":
+            cat = (str(value).strip().lower() if value else "custom")
+            if cat not in VALID_REFERENCE_CATEGORIES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid category '{cat}'. Allowed: {', '.join(VALID_REFERENCE_CATEGORIES)}.",
+                )
+            cleaned["category"] = cat
+        elif key == "is_primary":
+            if value is not None:
+                cleaned["is_primary"] = bool(value)
+        elif key == "outfit_id":
+            if value is None:
+                cleaned["outfit_id"] = None
+            else:
+                oid = int(value)
+                if get_character_outfit(project_id, character_id, oid) is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="outfit_id does not belong to this character and project.",
+                    )
+                cleaned["outfit_id"] = oid
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_character_reference(project_id, character_id, ref_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Reference image not found.")
+    return updated
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/references/{ref_id}/replace")
+async def replace_character_extra_reference(
+    project_id: str,
+    character_id: int,
+    ref_id: int,
+    file: UploadFile = File(...),
+) -> dict[str, Any]:
+    try:
+        project_dir = _resolve_project_dir(project_id)
+        existing = db_get_character_reference(project_id, character_id, ref_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Reference image not found.")
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded reference image must have a filename.")
+        ext = Path(file.filename).suffix.lower()
+        if ext not in KEYFRAME_IMAGE_EXTENSIONS:
+            raise HTTPException(status_code=400, detail="Only .png, .jpg, and .jpeg images are allowed.")
+        data = await file.read()
+        ok, reason = validate_image_bytes(data, ext)
+        if not ok:
+            raise HTTPException(status_code=400, detail=reason)
+        chars_dir = (project_dir / "characters").resolve()
+        chars_dir.mkdir(parents=True, exist_ok=True)
+        unique_name = f"char_{character_id}_{uuid.uuid4().hex[:8]}{ext}"
+        out_file = (chars_dir / unique_name).resolve()
+        _atomic_write_bytes(out_file, data, prefix=".cref_")
+        w, h = await asyncio.to_thread(probe_image_dimensions, out_file)
+        mime = "image/png" if ext == ".png" else "image/jpeg"
+        rel = out_file.relative_to(REPO_ROOT).as_posix()
+        updated = update_character_reference(
+            project_id,
+            character_id,
+            ref_id,
+            image_path=rel,
+            mime_type=mime,
+            width=w,
+            height=h,
+            size_bytes=len(data),
+        )
+        old_raw = existing.get("image_path")
+        if old_raw and old_raw != rel:
+            old_file = (REPO_ROOT.resolve() / str(old_raw)).resolve()
+            if chars_dir in old_file.parents and old_file.is_file():
+                try:
+                    old_file.unlink()
+                except OSError as exc:
+                    logger.warning("Failed removing replaced reference %s: %s", old_raw, exc)
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Reference image not found.")
+        return updated
+    finally:
+        await file.close()
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/references/reorder")
+async def reorder_character_extra_references(
+    project_id: str,
+    character_id: int,
+    payload: CharacterReferenceReorderRequest,
+) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    existing = list_character_references(project_id, character_id)
+    existing_ids = [int(r["id"]) for r in existing]
+    if sorted(payload.ref_ids) != sorted(existing_ids):
+        raise HTTPException(
+            status_code=400,
+            detail="ref_ids must be an exact permutation of this character's reference images.",
+        )
+    return reorder_character_references(project_id, character_id, payload.ref_ids)
+
+
+# --- Stage 2: Character Outfits ---
+
+
+@app.get("/projects/{project_id}/characters/{character_id}/outfits")
+async def get_character_outfits(project_id: str, character_id: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    return list_character_outfits(project_id, character_id)
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/outfits", status_code=201)
+async def create_character_outfit(
+    project_id: str,
+    character_id: int,
+    payload: CharacterOutfitCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Outfit name must not be empty.")
+    return add_character_outfit(
+        project_id,
+        character_id,
+        name=name,
+        description=_clean_optional_text(payload.description),
+        is_default=bool(payload.is_default),
+    )
+
+
+@app.patch("/projects/{project_id}/characters/{character_id}/outfits/{outfit_id}")
+async def edit_character_outfit(
+    project_id: str,
+    character_id: int,
+    outfit_id: int,
+    payload: CharacterOutfitUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_updates.items():
+        if key == "name":
+            if value is None or not str(value).strip():
+                raise HTTPException(status_code=400, detail="Outfit name must not be empty.")
+            cleaned["name"] = str(value).strip()
+        elif key == "is_default":
+            if value is not None:
+                cleaned["is_default"] = bool(value)
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_character_outfit(project_id, character_id, outfit_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Outfit not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/characters/{character_id}/outfits/{outfit_id}")
+async def remove_character_outfit(
+    project_id: str,
+    character_id: int,
+    outfit_id: int,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    deleted = delete_character_outfit(project_id, character_id, outfit_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Outfit not found.")
+    return {"deleted": True, "outfit_id": outfit_id}
+
+
+# --- Stage 3: Scene Character Assignments & Reference Bundle ---
+
+
+def _collect_scene_memory_maps(
+    project_id: str,
+) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]], dict[int, list[dict[str, Any]]], dict[int, dict[str, Any]]]:
+    chars = list_characters(project_id)
+    chars_by_id = {int(c["id"]): c for c in chars}
+    outfits_by_id: dict[int, dict[str, Any]] = {}
+    default_outfits_by_char: dict[int, dict[str, Any]] = {}
+    refs_by_char: dict[int, list[dict[str, Any]]] = {}
+    for c in chars:
+        cid = int(c["id"])
+        c_outfits = list_character_outfits(project_id, cid)
+        for o in c_outfits:
+            outfits_by_id[int(o["id"])] = o
+            if o.get("is_default"):
+                default_outfits_by_char[cid] = o
+        refs_by_char[cid] = list_character_references(project_id, cid)
+    return chars_by_id, outfits_by_id, refs_by_char, default_outfits_by_char
+
+
+def _enrich_scene_assignments(project_id: str, scene_id: int) -> list[dict[str, Any]]:
+    assignments = list_scene_character_assignments(project_id, scene_id)
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    enriched: list[dict[str, Any]] = []
+    for a in assignments:
+        cid = int(a["character_id"])
+        char = chars_by_id.get(cid)
+        if char is None:
+            continue
+        oid = a.get("outfit_id")
+        outfit = outfits_by_id.get(int(oid)) if oid is not None else default_outfits.get(cid)
+        item = dict(a)
+        item["character_name"] = char.get("name")
+        item["consistency_mode"] = a.get("consistency_override") or char.get("consistency_mode") or "locked"
+        item["resolved_outfit_id"] = int(outfit["id"]) if outfit else None
+        item["resolved_outfit_name"] = outfit.get("name") if outfit else None
+        item["resolved_outfit_description"] = (
+            outfit.get("description") if outfit else char.get("outfit")
+        )
+        item["reference_count"] = len(refs_by_char.get(cid) or [])
+        enriched.append(item)
+    return enriched
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/characters")
+async def get_scene_character_assignments(project_id: str, scene_id: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_scene_by_id(project_id, scene_id) is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    return _enrich_scene_assignments(project_id, scene_id)
+
+
+@app.post("/projects/{project_id}/scenes/{scene_id}/characters")
+async def assign_character_to_scene(
+    project_id: str,
+    scene_id: int,
+    payload: SceneCharacterAssignRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_scene_by_id(project_id, scene_id) is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    if get_character(project_id, int(payload.character_id)) is None:
+        raise HTTPException(status_code=400, detail="character_id does not belong to this project.")
+    if payload.outfit_id is not None:
+        if get_character_outfit(project_id, int(payload.character_id), int(payload.outfit_id)) is None:
+            raise HTTPException(
+                status_code=400,
+                detail="outfit_id does not belong to this character and project.",
+            )
+    override_mode = _clean_optional_text(payload.consistency_override)
+    if override_mode is not None:
+        override_mode = override_mode.lower()
+        if override_mode not in VALID_CONSISTENCY_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid consistency_override '{override_mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+            )
+    upsert_scene_character_assignment(
+        project_id,
+        scene_id,
+        int(payload.character_id),
+        outfit_id=int(payload.outfit_id) if payload.outfit_id is not None else None,
+        consistency_override=override_mode,
+        appearance_override=_clean_optional_text(payload.appearance_override),
+    )
+    enriched = _enrich_scene_assignments(project_id, scene_id)
+    for item in enriched:
+        if int(item["character_id"]) == int(payload.character_id):
+            return item
+    raise HTTPException(status_code=500, detail="Failed loading saved assignment.")
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/characters/suggest")
+async def suggest_scene_characters(project_id: str, scene_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    chars = list_characters(project_id)
+    assigned = {
+        int(a["character_id"])
+        for a in list_scene_character_assignments(project_id, scene_id)
+    }
+    return {
+        "scene_id": scene_id,
+        "suggestions": suggest_characters_in_scene_text(scene, chars, assigned),
+    }
+
+
+@app.patch("/projects/{project_id}/scenes/{scene_id}/characters/{assignment_id}")
+async def edit_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+    payload: SceneCharacterUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    existing = get_scene_character_assignment(project_id, scene_id, assignment_id)
+    if existing is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    cid = int(existing["character_id"])
+    for key, value in raw_updates.items():
+        if key == "outfit_id":
+            if value is None:
+                cleaned["outfit_id"] = None
+            else:
+                oid = int(value)
+                if get_character_outfit(project_id, cid, oid) is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="outfit_id does not belong to this character and project.",
+                    )
+                cleaned["outfit_id"] = oid
+        elif key == "consistency_override":
+            if value is None or not str(value).strip():
+                cleaned["consistency_override"] = None
+            else:
+                mode = str(value).strip().lower()
+                if mode not in VALID_CONSISTENCY_MODES:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid consistency_override '{mode}'. Allowed: {', '.join(VALID_CONSISTENCY_MODES)}.",
+                    )
+                cleaned["consistency_override"] = mode
+        elif key == "sort_order":
+            if value is not None:
+                cleaned["sort_order"] = int(value)
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_scene_character_assignment(project_id, scene_id, assignment_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    for item in _enrich_scene_assignments(project_id, scene_id):
+        if int(item["id"]) == assignment_id:
+            return item
+    return updated
+
+
+@app.delete("/projects/{project_id}/scenes/{scene_id}/characters/{assignment_id}")
+async def remove_scene_character_assignment(
+    project_id: str,
+    scene_id: int,
+    assignment_id: int,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    deleted = delete_scene_character_assignment(project_id, scene_id, assignment_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Scene character assignment not found.")
+    return {"deleted": True, "assignment_id": assignment_id}
+
+
+@app.get("/projects/{project_id}/scenes/{scene_id}/reference-bundle")
+async def get_scene_reference_bundle(project_id: str, scene_id: int) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+    assignments = list_scene_character_assignments(project_id, scene_id)
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    return build_scene_reference_bundle(
+        scene,
+        assignments,
+        chars_by_id,
+        outfits_by_id,
+        refs_by_char,
+        default_outfits_by_char_id=default_outfits,
+    )
+
+
+@app.post("/projects/{project_id}/scenes/{scene_id}/video/prepare")
+async def prepare_scene_video_request(
+    project_id: str,
+    scene_id: int,
+    payload: VideoPrepareRequest = Body(default=VideoPrepareRequest()),
+    x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+) -> dict[str, Any]:
+    """Dry-run ($0.00) builder validating a reference-guided VideoGenerationRequest."""
+    _validate_project_id(project_id)
+    project = get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    scene = get_scene_by_id(project_id, scene_id)
+    if scene is None:
+        raise HTTPException(status_code=404, detail=f"Scene id={scene_id} not found.")
+
+    pid = (payload.provider_id or "ffmpeg").strip().lower()
+    if pid == "mock_video":
+        pid = "mock"
+    if pid not in VIDEO_PROVIDER_CAPABILITIES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown video provider '{pid}'. Allowed: {', '.join(VIDEO_PROVIDER_CAPABILITIES.keys())}.",
+        )
+
+    caps = dict(VIDEO_PROVIDER_CAPABILITIES[pid])
+    mode = (payload.generation_mode or "image_to_video").strip().lower()
+    aspect_ratio = str(project.get("aspect_ratio") or "16:9")
+    duration = float(payload.duration_seconds or scene.get("duration_seconds") or 5.0)
+    duration = max(1.0, min(60.0, duration))
+
+    assignments = list_scene_character_assignments(project_id, scene_id) if payload.use_character_memory else []
+    chars_by_id, outfits_by_id, refs_by_char, default_outfits = _collect_scene_memory_maps(project_id)
+    bundle = build_scene_reference_bundle(
+        scene,
+        assignments,
+        chars_by_id,
+        outfits_by_id,
+        refs_by_char,
+        default_outfits_by_char_id=default_outfits,
+    )
+
+    ref_paths = [str(r["image_path"]) for r in bundle["reference_images"] if r.get("image_path")]
+    char_context = "\n".join(c["prompt_block"] for c in bundle["characters"] if c.get("prompt_block"))
+    keyframe_path = str(scene.get("keyframe_path") or "")
+
+    req = VideoGenerationRequest(
+        keyframe_path=keyframe_path,
+        prompt_text=bundle["prompt_text"] or str(scene.get("visual_prompt") or scene.get("title") or ""),
+        output_path=f"storage/projects/{project_id}/clips/scene_{scene['scene_number']}.mp4",
+        duration_seconds=duration,
+        aspect_ratio=aspect_ratio,
+        generation_mode=mode,
+        reference_image_paths=ref_paths,
+        character_context=char_context,
+        negative_prompt=(payload.negative_prompt or "").strip(),
+    )
+
+    validation = validate_video_generation_request(
+        caps,
+        req,
+        provider_id=pid,
+        character_count=len(bundle["characters"]),
+    )
+
+    is_paid = pid == "runway"
+    production_mode = str(project.get("production_mode") or "free_local").lower()
+    offline = bool(project.get("offline_mode")) or (
+        isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
+    )
+    if is_paid:
+        billable_dur = 10 if int(duration) >= 8 else 5
+        estimated_usd = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+    else:
+        estimated_usd = 0.0
+
+    budget_limit = project.get("budget_limit_usd")
+    spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
+    would_exceed_budget = (
+        is_paid
+        and budget_limit is not None
+        and (spent + estimated_usd > float(budget_limit))
+    )
+
+    return {
+        "scene_id": scene_id,
+        "scene_number": scene.get("scene_number"),
+        "provider_id": pid,
+        "capabilities": caps,
+        "request_preview": {
+            "generation_mode": req.generation_mode,
+            "keyframe_path": req.keyframe_path or None,
+            "prompt_text": req.prompt_text,
+            "character_context": req.character_context,
+            "reference_image_paths": req.reference_image_paths,
+            "negative_prompt": req.negative_prompt,
+            "duration_seconds": req.duration_seconds,
+            "aspect_ratio": req.aspect_ratio,
+            "output_path": req.output_path,
+        },
+        "reference_bundle_summary": {
+            "character_count": len(bundle["characters"]),
+            "reference_count": len(ref_paths),
+            "warnings": bundle["warnings"],
+        },
+        "validation": validation,
+        "estimated_cost_usd": estimated_usd,
+        "requires_paid_approval": is_paid,
+        "offline_mode": offline,
+        "blocked_by_offline": is_paid and offline,
+        "blocked_by_production_mode": is_paid and production_mode != "premium",
+        "would_exceed_budget": would_exceed_budget,
+    }
 
 
 @app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")
