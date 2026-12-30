@@ -135,8 +135,19 @@ from app.providers.base import (
     validate_video_generation_request,
 )
 from app.logging_setup import configure_backend_logging
-from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
-from app.providers.veo_provider import VEO_EST_USD_PER_SEC, VEO_FORCED_REF_DURATION, VEO_SUPPORTED_DURATIONS
+from app.providers.runway_provider import (
+    RUNWAY_EST_USD_PER_SEC,
+    RUNWAY_MODEL_EST_USD_PER_SEC,
+    RUNWAY_SAFE_DEFAULT_MODEL,
+    RUNWAY_SUPPORTED_MODELS,
+    RunwayVideoProvider,
+)
+from app.providers.veo_provider import (
+    VEO_EST_USD_PER_SEC,
+    VEO_FORCED_REF_DURATION,
+    VEO_SUPPORTED_DURATIONS,
+    resolve_veo_model,
+)
 from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
@@ -368,6 +379,19 @@ class VideoPrepareRequest(BaseModel):
     duration_seconds: float | None = None
     negative_prompt: str = ""
     use_character_memory: bool = True
+    model: str | None = None
+
+
+def _resolve_runway_model(model: str | None) -> str:
+    """Resolve optional Runway model, defaulting to cost-safe gen4_turbo."""
+    cleaned = (model or "").strip().lower() if isinstance(model, str) else ""
+    if not cleaned:
+        return RUNWAY_SAFE_DEFAULT_MODEL
+    if cleaned not in RUNWAY_SUPPORTED_MODELS:
+        raise ValueError(
+            f"Unsupported Runway model '{cleaned}'. Allowed: {', '.join(RUNWAY_SUPPORTED_MODELS)}."
+        )
+    return cleaned
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -1329,6 +1353,7 @@ async def render_project_scene_clip(
     x_runway_key: str | None = Header(default=None, alias="X-Runway-Key"),
     x_confirm_paid: str | None = Header(default=None, alias="X-Confirm-Paid"),
     x_offline_mode: str | None = Header(default=None, alias="X-Offline-Mode"),
+    x_runway_model: str | None = Header(default=None, alias="X-Runway-Model"),
 ) -> Any:
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -1418,11 +1443,20 @@ async def render_project_scene_clip(
             and keyframe_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
         )
         if wants_paid:
-            runway_provider = RunwayVideoProvider(api_key=clean_runway_key)
+            try:
+                selected_runway_model = _resolve_runway_model(x_runway_model)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            runway_provider = RunwayVideoProvider(
+                api_key=clean_runway_key,
+                model=selected_runway_model,
+            )
             estimate = runway_provider.estimate_cost(effective_duration, aspect_ratio)
             confirmed = (x_confirm_paid or "").strip().lower() == "true"
             budget_limit = project.get("budget_limit_usd")
-            if budget_limit is not None and not confirmed:
+            # Strictly enforce project budget cap even when X-Confirm-Paid: true
+            # (matches _worker_render_scene behavior).
+            if budget_limit is not None:
                 spent = float(get_provider_usage_summary(project_id).get("total_estimated_usd") or 0.0)
                 if spent + float(estimate["estimated_usd"]) > float(budget_limit):
                     return JSONResponse(
@@ -1432,7 +1466,7 @@ async def render_project_scene_clip(
                             "detail": (
                                 f"Project budget limit (${float(budget_limit):.2f} USD) would be exceeded "
                                 f"(spent ${spent:.2f} + est. ${estimate['estimated_usd']:.2f}). "
-                                "Send X-Confirm-Paid: true to override explicitly."
+                                "Raise the project budget limit to proceed."
                             ),
                             "estimate": estimate,
                             "spent_usd": round(spent, 4),
@@ -3081,6 +3115,7 @@ def _worker_render_scene(
     runway_key: str | None = None,
     on_process: Any = None,
     confirm_paid: bool = False,
+    runway_model: str | None = None,
 ) -> dict[str, Any]:
     project_dir = _resolve_project_dir(project_id)
     repo_root = REPO_ROOT.resolve()
@@ -3127,7 +3162,11 @@ def _worker_render_scene(
             and (runway_key or "").strip()
             and kf_file.suffix.lower() in KEYFRAME_IMAGE_EXTENSIONS
         ):
-            rw = RunwayVideoProvider(api_key=runway_key.strip())  # type: ignore[union-attr]
+            selected_runway_model = _resolve_runway_model(runway_model)
+            rw = RunwayVideoProvider(
+                api_key=runway_key.strip(),  # type: ignore[union-attr]
+                model=selected_runway_model,
+            )
             est = rw.estimate_cost(eff, aspect_ratio)
             if not confirm_paid:
                 return {
@@ -3379,6 +3418,7 @@ def _execute_background_job(
             runway_key=keys.get("runway"),
             on_process=set_process_cb,
             confirm_paid=bool(payload.get("confirm_paid")),
+            runway_model=payload.get("runway_model"),
         )
         if not res.get("rendered"):
             raise RuntimeError(str(res.get("message") or "Render failed."))
@@ -3400,6 +3440,7 @@ def _execute_background_job(
                 runway_key=keys.get("runway"),
                 on_process=set_process_cb,
                 confirm_paid=bool(payload.get("confirm_paid")),
+                runway_model=payload.get("runway_model"),
             )
             if res.get("rendered"):
                 rendered += 1
@@ -3453,6 +3494,7 @@ def _execute_background_job(
                     runway_key=keys.get("runway"),
                     on_process=set_process_cb,
                     confirm_paid=bool(payload.get("confirm_paid")),
+                    runway_model=payload.get("runway_model"),
                 )
                 if not r.get("rendered"):
                     raise RuntimeError(f"Scene {sn} render failed: {r.get('message')}")
@@ -4520,10 +4562,20 @@ async def prepare_scene_video_request(
     offline = bool(project.get("offline_mode")) or (
         isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
     )
+    selected_model: str | None = None
     if pid == "runway":
+        try:
+            selected_model = _resolve_runway_model(payload.model)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         billable_dur = 10 if int(duration) >= 8 else 5
-        estimated_usd = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+        rate = RUNWAY_MODEL_EST_USD_PER_SEC.get(selected_model, RUNWAY_EST_USD_PER_SEC)
+        estimated_usd = round(billable_dur * rate, 2)
     elif pid == "veo":
+        resolved_veo_model, _needs_cfg, veo_warn = resolve_veo_model(payload.model)
+        selected_model = resolved_veo_model
+        if veo_warn and veo_warn not in validation["warnings"]:
+            validation["warnings"].append(veo_warn)
         if ref_paths:
             billable_dur = VEO_FORCED_REF_DURATION
         else:
@@ -4545,6 +4597,7 @@ async def prepare_scene_video_request(
         "scene_id": scene_id,
         "scene_number": scene.get("scene_number"),
         "provider_id": pid,
+        "model": selected_model,
         "capabilities": caps,
         "request_preview": {
             "generation_mode": req.generation_mode,

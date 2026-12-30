@@ -27,7 +27,18 @@ RUNWAY_MODEL_EST_USD_PER_SEC: dict[str, float] = {
     "gen4.5": 0.12,
     "gen4_turbo": 0.05,
 }
+RUNWAY_SUPPORTED_MODELS: tuple[str, ...] = ("gen4_turbo", "gen4.5")
+RUNWAY_SAFE_DEFAULT_MODEL = "gen4_turbo"
+RUNWAY_MAX_PROMPT_BYTES = 2048
 RUNWAY_EST_USD_PER_SEC = RUNWAY_MODEL_EST_USD_PER_SEC[DEFAULT_RUNWAY_MODEL]
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int = RUNWAY_MAX_PROMPT_BYTES) -> str:
+    """Truncate text to at most max_bytes UTF-8 bytes without splitting multi-byte chars."""
+    raw = str(text or "").encode("utf-8")
+    if len(raw) <= max_bytes:
+        return str(text or "")
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _redact(message: str, secret: str) -> str:
@@ -110,6 +121,48 @@ class RunwayVideoProvider(VideoProvider):
         encoded = base64.b64encode(keyframe_path.read_bytes()).decode("ascii")
         return f"data:{mime};base64,{encoded}"
 
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Request cancellation/deletion of a remote Runway task (DELETE /v1/tasks/{id})."""
+        clean_id = (task_id or "").strip()
+        if not clean_id:
+            return {
+                "cancelled": False,
+                "task_id": "",
+                "status": "invalid_request",
+                "message": "Task ID must not be empty.",
+            }
+        req = urllib.request.Request(
+            f"{RUNWAY_BASE_URL}/tasks/{clean_id}",
+            headers=self._headers(),
+            method="DELETE",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20):
+                return {
+                    "cancelled": True,
+                    "task_id": clean_id,
+                    "status": "cancelled",
+                    "message": f"Cancellation requested for Runway task {clean_id}.",
+                }
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")
+            return {
+                "cancelled": False,
+                "task_id": clean_id,
+                "status": "runway_error",
+                "message": _redact(
+                    f"Runway cancel error (HTTP {exc.code}): {err_body[:240]}",
+                    self._api_key,
+                ),
+            }
+        except (urllib.error.URLError, TimeoutError) as exc:
+            return {
+                "cancelled": False,
+                "task_id": clean_id,
+                "status": "runway_error",
+                "message": _redact(f"Runway cancel request failed: {exc}", self._api_key),
+            }
+
     def generate_clip(
         self,
         request: VideoGenerationRequest | None = None,
@@ -176,13 +229,20 @@ class RunwayVideoProvider(VideoProvider):
 
         target.parent.mkdir(parents=True, exist_ok=True)
         runway_duration = 10 if int(duration) >= 8 else 5
-        body = {
+        prompt_trimmed = truncate_utf8_bytes(
+            (prompt_text or "").strip(),
+            RUNWAY_MAX_PROMPT_BYTES,
+        )
+        body: dict[str, Any] = {
             "model": self.model,
             "promptImage": self._to_data_uri(source),
-            "promptText": (prompt_text or "").strip()[:1000] or "Subtle cinematic motion",
+            "promptText": prompt_trimmed or "Subtle cinematic motion",
             "duration": runway_duration,
-            "ratio": ratio,
         }
+        # Runway Gen-4.5 image_to_video automatically inherits aspect ratio from
+        # promptImage and rejects an explicit "ratio" field.
+        if (self.model or "").strip().lower() != "gen4.5":
+            body["ratio"] = ratio
 
         create_req = urllib.request.Request(
             f"{RUNWAY_BASE_URL}/image_to_video",

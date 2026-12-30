@@ -172,7 +172,7 @@ class TestCharacterMemoryStage4(unittest.TestCase):
             )
         rw_cls.assert_not_called()
         self.assertEqual(database.get_provider_usage_summary("p1")["count"], 0)
-        self.assertEqual(prep_rw["estimated_cost_usd"], 0.60)
+        self.assertEqual(prep_rw["estimated_cost_usd"], 0.25)
         self.assertTrue(prep_rw["requires_paid_approval"])
         self.assertTrue(prep_rw["blocked_by_production_mode"])
         self.assertFalse(prep_rw["validation"]["valid"])
