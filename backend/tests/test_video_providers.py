@@ -54,9 +54,13 @@ class TestVideoProviders(unittest.TestCase):
         self.assertTrue(rw.is_paid)
         est5 = rw.estimate_cost(5.0, "16:9")
         est9 = rw.estimate_cost(9.0, "9:16")
-        self.assertEqual(est5["estimated_usd"], 0.25)
-        self.assertEqual(est9["estimated_usd"], 0.50)
+        self.assertEqual(est5["estimated_usd"], 0.60)
+        self.assertEqual(est9["estimated_usd"], 1.20)
         self.assertIn("Estimated", est5["notes"])
+
+        rw_turbo = RunwayVideoProvider(api_key="rk_secret_123", model="gen4_turbo")
+        self.assertEqual(rw_turbo.estimate_cost(5.0, "16:9")["estimated_usd"], 0.25)
+        self.assertEqual(rw_turbo.estimate_cost(9.0, "9:16")["estimated_usd"], 0.50)
 
         # Missing keyframe returns safe structured error without leaking key
         res = rw.generate_clip(

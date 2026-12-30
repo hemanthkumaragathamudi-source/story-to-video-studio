@@ -2428,6 +2428,7 @@ const List<String> kVideoPrepareProviders = <String>[
   'ffmpeg',
   'mock',
   'runway',
+  'veo',
 ];
 
 int? _optIntSafe(dynamic v) {
@@ -2620,6 +2621,10 @@ class VideoCapabilities {
     this.supportsAspectRatio = false,
     this.supportsAsyncJobs = false,
     this.supportsCancellation = false,
+    this.supportedResolutions = const <String>[],
+    this.supportsNativeAudio = false,
+    this.supportsLastFrame = false,
+    this.referenceForcesDuration,
   });
 
   final bool supportsTextToVideo;
@@ -2633,8 +2638,13 @@ class VideoCapabilities {
   final bool supportsAspectRatio;
   final bool supportsAsyncJobs;
   final bool supportsCancellation;
+  final List<String> supportedResolutions;
+  final bool supportsNativeAudio;
+  final bool supportsLastFrame;
+  final int? referenceForcesDuration;
 
   factory VideoCapabilities.fromJson(Map<String, dynamic> json) {
+    final rawRes = json['supported_resolutions'];
     return VideoCapabilities(
       supportsTextToVideo: json['supports_text_to_video'] == true,
       supportsImageToVideo: json['supports_image_to_video'] == true,
@@ -2647,6 +2657,15 @@ class VideoCapabilities {
       supportsAspectRatio: json['supports_aspect_ratio'] == true,
       supportsAsyncJobs: json['supports_async_jobs'] == true,
       supportsCancellation: json['supports_cancellation'] == true,
+      supportedResolutions: rawRes is List
+          ? rawRes
+              .map((e) => e?.toString().trim() ?? '')
+              .where((s) => s.isNotEmpty)
+              .toList()
+          : const <String>[],
+      supportsNativeAudio: json['supports_native_audio'] == true,
+      supportsLastFrame: json['supports_last_frame'] == true,
+      referenceForcesDuration: _optIntSafe(json['reference_forces_duration']),
     );
   }
 }

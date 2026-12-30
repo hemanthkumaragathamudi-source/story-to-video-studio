@@ -135,6 +135,7 @@ from app.providers.base import (
     validate_video_generation_request,
 )
 from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
+from app.providers.veo_provider import VEO_EST_USD_PER_SEC, VEO_FORCED_REF_DURATION, VEO_SUPPORTED_DURATIONS
 from app.providers.image_provider import MockImageProvider, get_image_provider
 from app.providers.ocr_provider import (
     GeminiVisionOCRProvider,
@@ -4512,14 +4513,21 @@ async def prepare_scene_video_request(
         character_count=len(bundle["characters"]),
     )
 
-    is_paid = pid == "runway"
+    is_paid = pid in {"runway", "veo"}
     production_mode = str(project.get("production_mode") or "free_local").lower()
     offline = bool(project.get("offline_mode")) or (
         isinstance(x_offline_mode, str) and x_offline_mode.strip().lower() == "true"
     )
-    if is_paid:
+    if pid == "runway":
         billable_dur = 10 if int(duration) >= 8 else 5
         estimated_usd = round(billable_dur * RUNWAY_EST_USD_PER_SEC, 2)
+    elif pid == "veo":
+        if ref_paths:
+            billable_dur = VEO_FORCED_REF_DURATION
+        else:
+            raw_dur = int(round(duration))
+            billable_dur = min(VEO_SUPPORTED_DURATIONS, key=lambda d: abs(d - raw_dur))
+        estimated_usd = round(billable_dur * VEO_EST_USD_PER_SEC, 2)
     else:
         estimated_usd = 0.0
 
