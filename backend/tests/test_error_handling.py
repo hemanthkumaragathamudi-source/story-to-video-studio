@@ -124,7 +124,9 @@ class TestErrorHandling(unittest.TestCase):
         def fake_urlopen(req, timeout=25):
             calls.append(req.full_url)
             if len(calls) == 1:
-                raise _http_error(404, f"Model missing for key {secret}")
+                err = _http_error(404, f"Model missing for key {secret}")
+                self.addCleanup(err.close)
+                raise err
             return _FakeHttpResponse(good_payload)
 
         with (
@@ -143,7 +145,9 @@ class TestErrorHandling(unittest.TestCase):
 
         # Persistent errors must raise ValueError with redacted key.
         def always_fail(req, timeout=25):
-            raise _http_error(503, f"Overloaded for {secret}")
+            err = _http_error(503, f"Overloaded for {secret}")
+            self.addCleanup(err.close)
+            raise err
 
         with (
             mock.patch.object(scene_splitter.urllib.request, "urlopen", side_effect=always_fail),

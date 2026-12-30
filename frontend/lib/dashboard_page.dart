@@ -63,7 +63,7 @@ class DashboardPage extends StatefulWidget {
 }
 
 class _DashboardPageState extends State<DashboardPage> {
-  late final StudioApiClient _api;
+  late StudioApiClient _api;
   late final bool _ownsApiClient;
   late final ApiKeyStorage _keyStorage;
   final TextEditingController _titleController = TextEditingController();
@@ -168,8 +168,28 @@ class _DashboardPageState extends State<DashboardPage> {
     _keyStorage = widget.apiKeyStorage ?? ApiKeyStorage();
     _titleController.addListener(() => setState(() {}));
     _storyFilenameController.addListener(() => setState(() {}));
-    _checkBackendHealth();
+    _initBackendAndHealth();
     _loadApiKeys();
+  }
+
+  Future<void> _initBackendAndHealth() async {
+    if (_ownsApiClient) {
+      try {
+        final saved = await _keyStorage.loadBackendUrl();
+        if (saved != null && validateBackendUrl(saved) == null) {
+          final normalized = normalizeBackendUrl(saved);
+          if (normalized != _api.baseUrl && mounted) {
+            _api.dispose();
+            _api = StudioApiClient(baseUrl: normalized);
+          }
+        }
+      } catch (_) {
+        // Keep default/dart-define URL if storage cannot be read.
+      }
+    }
+    if (mounted) {
+      await _checkBackendHealth();
+    }
   }
 
   @override
@@ -215,12 +235,32 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _openSettings() async {
+    final activeProj = _selectedProject;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SettingsPage(
           themeMode: widget.themeMode,
           onThemeModeChanged: widget.onThemeModeChanged ?? (_) {},
           apiKeyStorage: _keyStorage,
+          currentBackendUrl: _api.baseUrl,
+          activeProjectId: activeProj?.id,
+          activeProjectTitle: activeProj?.title,
+          onBackendUrlChanged: (newUrl) {
+            if (!mounted || !_ownsApiClient) {
+              return;
+            }
+            if (validateBackendUrl(newUrl) != null) {
+              return;
+            }
+            final normalized = normalizeBackendUrl(newUrl);
+            if (normalized != _api.baseUrl) {
+              _api.dispose();
+              setState(() {
+                _api = StudioApiClient(baseUrl: normalized);
+              });
+              _checkBackendHealth();
+            }
+          },
         ),
       ),
     );

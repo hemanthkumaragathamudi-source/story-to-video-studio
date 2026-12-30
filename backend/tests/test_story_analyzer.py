@@ -32,13 +32,15 @@ class TestStoryAnalyzer(unittest.TestCase):
         secret = "SECRET_STORY_KEY_777"
 
         def fail(req, timeout=25):
-            raise urllib.error.HTTPError(
+            err = urllib.error.HTTPError(
                 url="https://example.com",
                 code=503,
                 msg="fail",
                 hdrs=None,  # type: ignore[arg-type]
                 fp=io.BytesIO(f"bad key {secret}".encode("utf-8")),
             )
+            self.addCleanup(err.close)
+            raise err
 
         with (
             mock.patch.object(story_analyzer.urllib.request, "urlopen", side_effect=fail),

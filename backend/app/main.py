@@ -134,6 +134,7 @@ from app.providers.base import (
     list_registered_video_providers,
     validate_video_generation_request,
 )
+from app.logging_setup import configure_backend_logging
 from app.providers.runway_provider import RUNWAY_EST_USD_PER_SEC, RunwayVideoProvider
 from app.providers.veo_provider import VEO_EST_USD_PER_SEC, VEO_FORCED_REF_DURATION, VEO_SUPPORTED_DURATIONS
 from app.providers.image_provider import MockImageProvider, get_image_provider
@@ -236,6 +237,7 @@ def _remove_superseded_files(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    configure_backend_logging()
     init_db()
     job_manager.set_executor(_execute_background_job)
     job_manager.start()
@@ -5637,3 +5639,141 @@ async def export_project_usage(
 @app.get("/system/usage/monthly")
 async def get_system_monthly_usage(month: str | None = None) -> dict[str, Any]:
     return get_monthly_usage_summary(year_month=month)
+
+
+_SAFE_CACHE_EXTENSIONS = {".png", ".mp4", ".part", ".tmp"}
+
+
+class CacheClearRequest(BaseModel):
+    clear_thumbs: bool = True
+    clear_export_cache: bool = True
+
+
+def _resolve_project_cache_dirs(project_id: str) -> tuple[Path, Path, Path]:
+    project_dir = _resolve_project_dir(project_id)
+    thumbs_dir = (project_dir / "characters" / ".thumbs").resolve()
+    export_cache_dir = (project_dir / "exports" / ".cache").resolve()
+    return project_dir, thumbs_dir, export_cache_dir
+
+
+def _scan_cache_dir(project_dir: Path, cache_dir: Path) -> tuple[int, int]:
+    """Read-only scan of direct files inside a contained cache directory."""
+    if project_dir not in cache_dir.parents or not cache_dir.is_dir():
+        return 0, 0
+    file_count = 0
+    total_bytes = 0
+    try:
+        for entry in cache_dir.iterdir():
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            resolved = entry.resolve()
+            if cache_dir not in resolved.parents:
+                continue
+            try:
+                total_bytes += resolved.stat().st_size
+                file_count += 1
+            except OSError:
+                continue
+    except OSError:
+        return 0, 0
+    return file_count, total_bytes
+
+
+def _clear_cache_dir(project_dir: Path, cache_dir: Path) -> tuple[int, int, int]:
+    """Delete only safe cache files directly inside a contained cache directory."""
+    if project_dir not in cache_dir.parents or not cache_dir.is_dir():
+        return 0, 0, 0
+    deleted = 0
+    freed = 0
+    skipped = 0
+    for entry in list(cache_dir.iterdir()):
+        if not entry.is_file() or entry.is_symlink():
+            skipped += 1
+            continue
+        resolved = entry.resolve()
+        if cache_dir not in resolved.parents or resolved.suffix.lower() not in _SAFE_CACHE_EXTENSIONS:
+            skipped += 1
+            continue
+        try:
+            size = resolved.stat().st_size
+            resolved.unlink()
+            deleted += 1
+            freed += size
+        except OSError as exc:
+            logger.warning("Failed deleting cache file %s: %s", resolved.name, exc)
+            skipped += 1
+    return deleted, freed, skipped
+
+
+def _count_active_project_jobs(project_id: str) -> int:
+    jobs = list_jobs(project_id)
+    return sum(1 for j in jobs if str(j.get("status") or "").lower() in {"queued", "running"})
+
+
+@app.get("/projects/{project_id}/cache")
+async def get_project_cache_info(project_id: str) -> dict[str, Any]:
+    """Read-only report of regenerable thumbnail and export-segment cache usage."""
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    project_dir, thumbs_dir, export_cache_dir = _resolve_project_cache_dirs(project_id)
+    thumbs_files, thumbs_bytes = _scan_cache_dir(project_dir, thumbs_dir)
+    export_files, export_bytes = _scan_cache_dir(project_dir, export_cache_dir)
+    return {
+        "project_id": project_id,
+        "thumbs_files": thumbs_files,
+        "thumbs_bytes": thumbs_bytes,
+        "export_cache_files": export_files,
+        "export_cache_bytes": export_bytes,
+        "total_bytes": thumbs_bytes + export_bytes,
+        "active_jobs_count": _count_active_project_jobs(project_id),
+    }
+
+
+@app.post("/projects/{project_id}/cache/clear")
+async def clear_project_cache(
+    project_id: str,
+    payload: CacheClearRequest = Body(default=CacheClearRequest()),
+) -> dict[str, Any]:
+    """Safely remove regenerable cache files only when no project jobs are queued/running."""
+    _validate_project_id(project_id)
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    active_jobs = _count_active_project_jobs(project_id)
+    if active_jobs > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot clear cache while {active_jobs} job(s) are queued or running for '{project_id}'.",
+        )
+    project_dir, thumbs_dir, export_cache_dir = _resolve_project_cache_dirs(project_id)
+    deleted = 0
+    freed = 0
+    skipped = 0
+    if payload.clear_thumbs:
+        d, f, s = _clear_cache_dir(project_dir, thumbs_dir)
+        deleted += d
+        freed += f
+        skipped += s
+    if payload.clear_export_cache:
+        d, f, s = _clear_cache_dir(project_dir, export_cache_dir)
+        deleted += d
+        freed += f
+        skipped += s
+    _, thumbs_after = _scan_cache_dir(project_dir, thumbs_dir)
+    _, export_after = _scan_cache_dir(project_dir, export_cache_dir)
+    remaining = thumbs_after + export_after
+    logger.info(
+        "Cleared cache for project=%s deleted=%d freed_bytes=%d skipped=%d remaining_bytes=%d",
+        project_id,
+        deleted,
+        freed,
+        skipped,
+        remaining,
+    )
+    return {
+        "project_id": project_id,
+        "deleted_files": deleted,
+        "freed_bytes": freed,
+        "remaining_bytes": remaining,
+        "skipped_files": skipped,
+    }
