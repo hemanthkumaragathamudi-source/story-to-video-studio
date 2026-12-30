@@ -29,11 +29,120 @@ class ApiException implements Exception {
   String toString() => message;
 }
 
+const String kDefaultBackendUrl = String.fromEnvironment(
+  'STUDIO_BACKEND_URL',
+  defaultValue: 'http://127.0.0.1:8000',
+);
+
+/// Validates and normalizes an http/https backend base URL (strips trailing '/').
+/// Returns the normalized URL on success, or throws [FormatException].
+String normalizeBackendUrl(String raw) {
+  final trimmed = raw.trim().replaceAll(RegExp(r'/+$'), '');
+  if (trimmed.isEmpty) {
+    throw const FormatException('Backend URL cannot be empty.');
+  }
+  if (trimmed.contains(RegExp(r'\s'))) {
+    throw const FormatException('Backend URL cannot contain spaces.');
+  }
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null ||
+      (uri.scheme != 'http' && uri.scheme != 'https') ||
+      uri.host.isEmpty) {
+    throw const FormatException(
+      'Enter a valid http:// or https:// URL (e.g. http://127.0.0.1:8000).',
+    );
+  }
+  return trimmed;
+}
+
+/// Returns a human-readable validation error for [raw], or null if valid.
+String? validateBackendUrl(String raw) {
+  try {
+    normalizeBackendUrl(raw);
+    return null;
+  } on FormatException catch (e) {
+    return e.message;
+  }
+}
+
+class ProjectCacheInfo {
+  const ProjectCacheInfo({
+    required this.projectId,
+    required this.thumbsFiles,
+    required this.thumbsBytes,
+    required this.exportCacheFiles,
+    required this.exportCacheBytes,
+    required this.totalBytes,
+    required this.activeJobsCount,
+  });
+
+  final String projectId;
+  final int thumbsFiles;
+  final int thumbsBytes;
+  final int exportCacheFiles;
+  final int exportCacheBytes;
+  final int totalBytes;
+  final int activeJobsCount;
+
+  factory ProjectCacheInfo.fromJson(Map<String, dynamic> json) {
+    int readInt(String k) {
+      final v = json[k];
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '') ?? 0;
+    }
+
+    return ProjectCacheInfo(
+      projectId: (json['project_id'] ?? '').toString(),
+      thumbsFiles: readInt('thumbs_files'),
+      thumbsBytes: readInt('thumbs_bytes'),
+      exportCacheFiles: readInt('export_cache_files'),
+      exportCacheBytes: readInt('export_cache_bytes'),
+      totalBytes: readInt('total_bytes'),
+      activeJobsCount: readInt('active_jobs_count'),
+    );
+  }
+}
+
+class CacheClearResult {
+  const CacheClearResult({
+    required this.projectId,
+    required this.deletedFiles,
+    required this.freedBytes,
+    required this.remainingBytes,
+    required this.skippedFiles,
+  });
+
+  final String projectId;
+  final int deletedFiles;
+  final int freedBytes;
+  final int remainingBytes;
+  final int skippedFiles;
+
+  factory CacheClearResult.fromJson(Map<String, dynamic> json) {
+    int readInt(String k) {
+      final v = json[k];
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '') ?? 0;
+    }
+
+    return CacheClearResult(
+      projectId: (json['project_id'] ?? '').toString(),
+      deletedFiles: readInt('deleted_files'),
+      freedBytes: readInt('freed_bytes'),
+      remainingBytes: readInt('remaining_bytes'),
+      skippedFiles: readInt('skipped_files'),
+    );
+  }
+}
+
 class StudioApiClient {
   StudioApiClient({
-    this.baseUrl = 'http://127.0.0.1:8000',
+    String baseUrl = kDefaultBackendUrl,
     http.Client? client,
-  }) : _client = client ?? http.Client();
+  })  : baseUrl = baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
+        _client = client ?? http.Client();
 
   final String baseUrl;
   final http.Client _client;
@@ -3170,6 +3279,47 @@ class StudioApiClient {
       );
     }
     return VideoPrepareResult.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<ProjectCacheInfo> getProjectCache(String projectId) async {
+    final response = await _client
+        .get(_endpoint('/projects/${Uri.encodeComponent(projectId)}/cache'))
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to read cache info.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return ProjectCacheInfo.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<CacheClearResult> clearProjectCache(
+    String projectId, {
+    bool clearThumbs = true,
+    bool clearExportCache = true,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint('/projects/${Uri.encodeComponent(projectId)}/cache/clear'),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'clear_thumbs': clearThumbs,
+            'clear_export_cache': clearExportCache,
+          }),
+        )
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to clear cache.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CacheClearResult.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
   }

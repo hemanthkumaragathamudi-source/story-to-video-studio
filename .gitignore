@@ -8,6 +8,8 @@ __pycache__/
 # Project storage (keep .gitkeep)
 storage/projects/*
 !storage/projects/.gitkeep
+storage/logs/*
+!storage/logs/.gitkeep
 
 # Flutter
 build/

@@ -65,11 +65,21 @@ class SettingsPage extends StatefulWidget {
     required this.themeMode,
     required this.onThemeModeChanged,
     this.apiKeyStorage,
+    this.currentBackendUrl,
+    this.onBackendUrlChanged,
+    this.activeProjectId,
+    this.activeProjectTitle,
+    this.apiClientFactory,
   });
 
   final ThemeMode themeMode;
   final ValueChanged<ThemeMode> onThemeModeChanged;
   final ApiKeyStorage? apiKeyStorage;
+  final String? currentBackendUrl;
+  final ValueChanged<String>? onBackendUrlChanged;
+  final String? activeProjectId;
+  final String? activeProjectTitle;
+  final StudioApiClient Function(String baseUrl)? apiClientFactory;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -78,6 +88,21 @@ class SettingsPage extends StatefulWidget {
 class _SettingsPageState extends State<SettingsPage> {
   late final ApiKeyStorage _keyStorage;
   late ThemeMode _selectedThemeMode;
+
+  final TextEditingController _backendUrlController = TextEditingController();
+  late String _activeBackendUrl;
+  late StudioApiClient _healthApi;
+  bool _ownsHealthApi = false;
+  bool _savingBackendUrl = false;
+  bool _testingBackendUrl = false;
+  String? _backendUrlError;
+  String? _backendUrlFeedback;
+
+  bool _loadingCache = false;
+  bool _clearingCache = false;
+  ProjectCacheInfo? _cacheInfo;
+  String? _cacheFeedback;
+  String? _cacheError;
 
   final Map<ApiKeyProvider, TextEditingController> _keyControllers =
       <ApiKeyProvider, TextEditingController>{
@@ -112,19 +137,271 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     _selectedThemeMode = widget.themeMode;
     _keyStorage = widget.apiKeyStorage ?? ApiKeyStorage();
+    _activeBackendUrl = widget.currentBackendUrl ?? kDefaultBackendUrl;
+    _backendUrlController.text = _activeBackendUrl;
+    _healthApi = _createApiClient(_activeBackendUrl);
     for (final controller in _keyControllers.values) {
       controller.addListener(() => setState(() {}));
     }
     _loadApiKeys();
+    _loadBackendUrl();
+    if (widget.activeProjectId != null) {
+      _loadCacheInfo();
+    }
+  }
+
+  StudioApiClient _createApiClient(String baseUrl) {
+    if (widget.apiClientFactory != null) {
+      _ownsHealthApi = false;
+      return widget.apiClientFactory!(baseUrl);
+    }
+    _ownsHealthApi = true;
+    return StudioApiClient(baseUrl: baseUrl);
+  }
+
+  void _replaceHealthApi(String baseUrl) {
+    if (_ownsHealthApi) {
+      _healthApi.dispose();
+    }
+    _healthApi = _createApiClient(baseUrl);
   }
 
   @override
   void dispose() {
     _feedbackTimer?.cancel();
+    _backendUrlController.dispose();
+    if (_ownsHealthApi) {
+      _healthApi.dispose();
+    }
     for (final controller in _keyControllers.values) {
       controller.dispose();
     }
     super.dispose();
+  }
+
+  Future<void> _loadBackendUrl() async {
+    try {
+      final stored = await _keyStorage.loadBackendUrl();
+      if (!mounted || stored == null) {
+        return;
+      }
+      if (validateBackendUrl(stored) == null) {
+        final normalized = normalizeBackendUrl(stored);
+        if (normalized != _activeBackendUrl) {
+          setState(() {
+            _activeBackendUrl = normalized;
+            _backendUrlController.text = normalized;
+            _replaceHealthApi(normalized);
+          });
+        }
+      }
+    } catch (_) {
+      // Keep default/current URL if storage is unavailable.
+    }
+  }
+
+  Future<void> _saveBackendUrl() async {
+    final err = validateBackendUrl(_backendUrlController.text);
+    if (err != null) {
+      setState(() {
+        _backendUrlError = err;
+        _backendUrlFeedback = null;
+      });
+      return;
+    }
+    final normalized = normalizeBackendUrl(_backendUrlController.text);
+    setState(() {
+      _savingBackendUrl = true;
+      _backendUrlError = null;
+      _backendUrlFeedback = null;
+    });
+    try {
+      if (normalized == kDefaultBackendUrl) {
+        await _keyStorage.clearBackendUrl();
+      } else {
+        await _keyStorage.saveBackendUrl(normalized);
+      }
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _activeBackendUrl = normalized;
+        _backendUrlController.text = normalized;
+        _replaceHealthApi(normalized);
+        _savingBackendUrl = false;
+        _backendUrlFeedback = 'Saved backend URL: $normalized';
+      });
+      widget.onBackendUrlChanged?.call(normalized);
+      if (widget.activeProjectId != null) {
+        await _loadCacheInfo();
+      }
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingBackendUrl = false;
+        _backendUrlError = 'Could not save backend URL: $e';
+      });
+    }
+  }
+
+  Future<void> _resetBackendUrl() async {
+    setState(() {
+      _savingBackendUrl = true;
+      _backendUrlError = null;
+      _backendUrlFeedback = null;
+    });
+    try {
+      await _keyStorage.clearBackendUrl();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _activeBackendUrl = kDefaultBackendUrl;
+        _backendUrlController.text = kDefaultBackendUrl;
+        _replaceHealthApi(kDefaultBackendUrl);
+        _savingBackendUrl = false;
+        _backendUrlFeedback = 'Reset to default ($kDefaultBackendUrl).';
+      });
+      widget.onBackendUrlChanged?.call(kDefaultBackendUrl);
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _savingBackendUrl = false;
+        _backendUrlError = 'Could not reset backend URL: $e';
+      });
+    }
+  }
+
+  Future<void> _testBackendHealth() async {
+    final err = validateBackendUrl(_backendUrlController.text);
+    if (err != null) {
+      setState(() {
+        _backendUrlError = err;
+        _backendUrlFeedback = null;
+      });
+      return;
+    }
+    final normalized = normalizeBackendUrl(_backendUrlController.text);
+    setState(() {
+      _testingBackendUrl = true;
+      _backendUrlError = null;
+      _backendUrlFeedback = null;
+    });
+    final ownsProbe = widget.apiClientFactory == null;
+    final probeClient = widget.apiClientFactory != null
+        ? widget.apiClientFactory!(normalized)
+        : StudioApiClient(baseUrl: normalized);
+    try {
+      final status = await probeClient.checkHealth();
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _testingBackendUrl = false;
+        if (status.isOnline) {
+          _backendUrlFeedback =
+              'Connected to $normalized (${status.providerMode} mode).';
+          _backendUrlError = null;
+        } else {
+          _backendUrlError =
+              status.errorMessage ?? 'Backend at $normalized is offline.';
+          _backendUrlFeedback = null;
+        }
+      });
+    } finally {
+      if (ownsProbe) {
+        probeClient.dispose();
+      }
+    }
+  }
+
+  Future<void> _loadCacheInfo() async {
+    final pid = widget.activeProjectId;
+    if (pid == null) {
+      return;
+    }
+    setState(() {
+      _loadingCache = true;
+      _cacheError = null;
+    });
+    try {
+      final info = await _healthApi.getProjectCache(pid);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _cacheInfo = info;
+        _loadingCache = false;
+      });
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loadingCache = false;
+        _cacheError = 'Unable to read cache info: $e';
+      });
+    }
+  }
+
+  Future<void> _clearCache() async {
+    final pid = widget.activeProjectId;
+    if (pid == null) {
+      return;
+    }
+    final info = _cacheInfo;
+    final sizeLabel = _formatBytes(info?.totalBytes ?? 0);
+    final confirmed = await showConfirmDialog(
+      context,
+      title: 'Clear Regenerable Cache',
+      message:
+          'Delete cached thumbnails and export segments ($sizeLabel) for "$pid"? '
+          'Original character references, keyframes, audio, clips, and final exports will NOT be deleted.',
+      confirmLabel: 'Clear Cache',
+      cancelLabel: 'Cancel',
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    setState(() {
+      _clearingCache = true;
+      _cacheError = null;
+      _cacheFeedback = null;
+    });
+    try {
+      final res = await _healthApi.clearProjectCache(pid);
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _clearingCache = false;
+        _cacheFeedback =
+            'Removed ${res.deletedFiles} cached file(s), freed ${_formatBytes(res.freedBytes)}.';
+      });
+      await _loadCacheInfo();
+    } catch (e) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _clearingCache = false;
+        _cacheError = '$e';
+      });
+    }
+  }
+
+  static String _formatBytes(int bytes) {
+    if (bytes < 1024) {
+      return '$bytes B';
+    }
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
   void _showFeedback(String message) {
@@ -286,8 +563,14 @@ class _SettingsPageState extends State<SettingsPage> {
                         const SizedBox(height: 20),
                         _buildApiKeysCard(c),
                         const SizedBox(height: 20),
+                        _buildBackendConnectionCard(c),
+                        if (widget.activeProjectId != null) ...<Widget>[
+                          const SizedBox(height: 20),
+                          _buildCacheCard(c),
+                        ],
+                        const SizedBox(height: 20),
                         ProviderHealthPanel(
-                          api: StudioApiClient(),
+                          api: _healthApi,
                           keyValues: <ApiKeyProvider, String>{
                             for (final provider in ApiKeyProvider.values)
                               provider: _keyControllers[provider]!.text,
@@ -347,6 +630,212 @@ class _SettingsPageState extends State<SettingsPage> {
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBackendConnectionCard(_SettingsColors c) {
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: c.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.dns_outlined, size: 16, color: c.inkSecondary),
+              const SizedBox(width: 8),
+              Text(
+                'BACKEND CONNECTION',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 1.2,
+                  color: c.inkSecondary,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Override the local FastAPI backend address (default: $kDefaultBackendUrl).',
+            style: TextStyle(fontSize: 12, color: c.inkMuted),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _backendUrlController,
+            enabled: !_savingBackendUrl && !_testingBackendUrl,
+            style: TextStyle(
+              fontSize: 12,
+              fontFamily: 'monospace',
+              color: c.ink,
+            ),
+            decoration: const InputDecoration(
+              labelText: 'Backend URL',
+              hintText: 'http://127.0.0.1:8000',
+              isDense: true,
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              ElevatedButton(
+                onPressed: _savingBackendUrl ? null : _saveBackendUrl,
+                child: Text(_savingBackendUrl ? 'Saving...' : 'Save URL'),
+              ),
+              OutlinedButton(
+                onPressed: _savingBackendUrl ? null : _resetBackendUrl,
+                child: const Text('Reset to Default'),
+              ),
+              OutlinedButton.icon(
+                onPressed: _testingBackendUrl ? null : _testBackendHealth,
+                icon: const Icon(Icons.favorite_outline, size: 14),
+                label: Text(_testingBackendUrl ? 'Testing...' : 'Test /health'),
+              ),
+            ],
+          ),
+          if (_backendUrlFeedback != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _backendUrlFeedback!,
+              style: TextStyle(fontSize: 11, color: c.ink),
+            ),
+          ],
+          if (_backendUrlError != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _backendUrlError!,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: c.ink,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCacheCard(_SettingsColors c) {
+    final info = _cacheInfo;
+    final hasActiveJobs = (info?.activeJobsCount ?? 0) > 0;
+    final title = widget.activeProjectTitle ?? widget.activeProjectId ?? '';
+    return Container(
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border.all(color: c.border),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(Icons.cleaning_services_outlined,
+                  size: 16, color: c.inkSecondary),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  'CACHE — $title',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: 1.2,
+                    color: c.inkSecondary,
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Refresh cache size',
+                onPressed: _loadingCache ? null : _loadCacheInfo,
+                icon: const Icon(Icons.refresh, size: 16),
+                color: c.inkSecondary,
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Only regenerable reference thumbnails (.thumbs/) and export segment cache (exports/.cache/) are removed. Originals and exports are never deleted.',
+            style: TextStyle(fontSize: 11, color: c.inkMuted),
+          ),
+          const SizedBox(height: 10),
+          if (_loadingCache)
+            Text(
+              'Scanning cache...',
+              style: TextStyle(fontSize: 11, color: c.inkSecondary),
+            )
+          else if (info != null)
+            Wrap(
+              spacing: 12,
+              runSpacing: 6,
+              children: <Widget>[
+                Text(
+                  'Thumbnails: ${info.thumbsFiles} (${_formatBytes(info.thumbsBytes)})',
+                  style: TextStyle(
+                      fontSize: 11, fontFamily: 'monospace', color: c.ink),
+                ),
+                Text(
+                  'Export cache: ${info.exportCacheFiles} (${_formatBytes(info.exportCacheBytes)})',
+                  style: TextStyle(
+                      fontSize: 11, fontFamily: 'monospace', color: c.ink),
+                ),
+                Text(
+                  'Total: ${_formatBytes(info.totalBytes)}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontFamily: 'monospace',
+                    fontWeight: FontWeight.w700,
+                    color: c.ink,
+                  ),
+                ),
+              ],
+            ),
+          if (hasActiveJobs) ...<Widget>[
+            const SizedBox(height: 6),
+            Text(
+              'Cache cleanup is paused while ${info!.activeJobsCount} job(s) are queued or running.',
+              style: TextStyle(fontSize: 11, color: c.inkSecondary),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: <Widget>[
+              OutlinedButton.icon(
+                onPressed: (_clearingCache || _loadingCache || hasActiveJobs)
+                    ? null
+                    : _clearCache,
+                icon: const Icon(Icons.delete_outline, size: 15),
+                label: Text(_clearingCache ? 'Clearing...' : 'Clear Cache'),
+              ),
+            ],
+          ),
+          if (_cacheFeedback != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _cacheFeedback!,
+              style: TextStyle(fontSize: 11, color: c.ink),
+            ),
+          ],
+          if (_cacheError != null) ...<Widget>[
+            const SizedBox(height: 8),
+            Text(
+              _cacheError!,
+              style: TextStyle(
+                  fontSize: 11, fontWeight: FontWeight.w600, color: c.ink),
+            ),
+          ],
         ],
       ),
     );

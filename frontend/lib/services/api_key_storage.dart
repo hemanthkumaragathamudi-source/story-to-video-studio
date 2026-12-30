@@ -31,7 +31,27 @@ class ApiKeyStorage {
   ApiKeyStorage({FlutterSecureStorage? storage})
       : _storage = storage ?? const FlutterSecureStorage();
 
+  static const String backendUrlStorageKey = 'backend_base_url';
   final FlutterSecureStorage _storage;
+
+  Future<String?> loadBackendUrl() async {
+    final value = await _storage.read(key: backendUrlStorageKey);
+    final trimmed = value?.trim() ?? '';
+    return trimmed.isEmpty ? null : trimmed;
+  }
+
+  Future<void> saveBackendUrl(String url) async {
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      await _storage.delete(key: backendUrlStorageKey);
+      return;
+    }
+    await _storage.write(key: backendUrlStorageKey, value: trimmed);
+  }
+
+  Future<void> clearBackendUrl() async {
+    await _storage.delete(key: backendUrlStorageKey);
+  }
 
   Future<Map<ApiKeyProvider, String>> loadAll() async {
     final result = <ApiKeyProvider, String>{};
