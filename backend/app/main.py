@@ -6024,6 +6024,26 @@ async def get_staged_scene_clip(project_id: str, scene_number: int) -> dict[str,
     }
 
 
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip/file")
+async def get_staged_scene_clip_file(project_id: str, scene_number: int) -> FileResponse:
+    """Read-only endpoint serving a scene's staged paid MP4 inside clips/.staging/."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    if meta is None or staged_file is None:
+        raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
+    if staging_dir not in staged_file.resolve().parents:
+        raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
+    return FileResponse(staged_file, media_type="video/mp4", filename=staged_file.name)
+
+
 @app.post("/projects/{project_id}/scenes/{scene_number}/staged-clip/accept")
 async def accept_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
     """Atomically promote a scene's staged paid clip to clips/scene_{n}.mp4."""

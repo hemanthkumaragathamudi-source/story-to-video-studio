@@ -6174,6 +6174,7 @@ class _DashboardPageState extends State<DashboardPage> {
               api: _api,
               projectId: project.id,
               sceneId: scene.id!,
+              sceneNumber: scene.sceneNumber,
               defaultDurationSeconds: scene.effectiveDurationSeconds,
               surfaceColor: _Palette.surface,
               subtleColor: _Palette.subtle,
@@ -6182,6 +6183,19 @@ class _DashboardPageState extends State<DashboardPage> {
               secondaryColor: _Palette.inkSecondary,
               mutedColor: _Palette.inkMuted,
               onRenderLocal: () => _renderSceneClip(project, scene),
+              onPreviewStaged: (info) {
+                final name = info.filename;
+                if (name != null && name.isNotEmpty) {
+                  _openLocalPreview(
+                    project,
+                    'storage/projects/${project.id}/clips/.staging/$name',
+                  );
+                }
+              },
+              onStagedClipChanged: () {
+                _fetchProjectScenes(project.id);
+                _fetchReadiness(project.id);
+              },
             ),
           ],
           ShotsSection(

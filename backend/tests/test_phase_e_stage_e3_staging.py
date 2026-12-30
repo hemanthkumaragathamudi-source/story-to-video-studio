@@ -126,6 +126,24 @@ class TestPhaseEStageE3Staging(unittest.TestCase):
         self.assertEqual(self.active_clip.read_bytes(), b"ORIGINAL_FFMPEG_CLIP")
         self.assertFalse(asyncio.run(main.get_staged_scene_clip("e3", 1))["exists"])
 
+        # Missing staged clip returns 404 from file route
+        with self.assertRaises(HTTPException) as ctx_404:
+            asyncio.run(main.get_staged_scene_clip_file("e3", 1))
+        self.assertEqual(ctx_404.exception.status_code, 404)
+
+    def test_staged_clip_file_route_serves_mp4_404_and_400_traversal(self) -> None:
+        self._mock_paid_stage(b"STAGE_E4_MP4_STREAM_BYTES")
+        resp = asyncio.run(main.get_staged_scene_clip_file("e3", 1))
+        self.assertEqual(resp.media_type, "video/mp4")
+        self.assertEqual(Path(resp.path).read_bytes(), b"STAGE_E4_MP4_STREAM_BYTES")
+
+        # Overwrite metadata with traversal path -> 400
+        meta_path = self.projects_dir / "e3" / "clips" / ".staging" / "scene_1.meta.json"
+        meta_path.write_text(json.dumps({"filename": "../scene_1.mp4"}), encoding="utf-8")
+        with self.assertRaises(HTTPException) as ctx_400:
+            asyncio.run(main.get_staged_scene_clip_file("e3", 1))
+        self.assertEqual(ctx_400.exception.status_code, 400)
+
     def test_staged_metadata_traversal_rejected_400(self) -> None:
         staging_dir = self.projects_dir / "e3" / "clips" / ".staging"
         staging_dir.mkdir(parents=True, exist_ok=True)

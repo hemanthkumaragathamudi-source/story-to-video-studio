@@ -3286,6 +3286,9 @@ class StudioApiClient {
     );
   }
 
+  String stagedClipFileUrl(String projectId, int sceneNumber) =>
+      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/file';
+
   Future<StagedClipInfo> getStagedClip(String projectId, int sceneNumber) async {
     final response = await _client
         .get(
