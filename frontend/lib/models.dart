@@ -2431,6 +2431,11 @@ const List<String> kVideoPrepareProviders = <String>[
   'veo',
 ];
 
+const List<String> kRunwayModels = <String>[
+  'gen4_turbo',
+  'gen4.5',
+];
+
 int? _optIntSafe(dynamic v) {
   if (v is int) return v;
   if (v is num) return v.toInt();
@@ -2705,6 +2710,7 @@ class VideoPrepareResult {
   const VideoPrepareResult({
     required this.sceneId,
     required this.providerId,
+    this.model,
     required this.capabilities,
     required this.validation,
     this.promptText = '',
@@ -2719,6 +2725,7 @@ class VideoPrepareResult {
 
   final int sceneId;
   final String providerId;
+  final String? model;
   final VideoCapabilities capabilities;
   final VideoPrepareValidation validation;
   final String promptText;
@@ -2739,6 +2746,7 @@ class VideoPrepareResult {
     return VideoPrepareResult(
       sceneId: _optIntSafe(json['scene_id']) ?? 0,
       providerId: (json['provider_id'] ?? 'ffmpeg').toString(),
+      model: _optStrSafe(json['model']),
       capabilities: VideoCapabilities.fromJson(
         capsRaw is Map<String, dynamic> ? capsRaw : const <String, dynamic>{},
       ),
@@ -2757,6 +2765,52 @@ class VideoPrepareResult {
       blockedByOffline: json['blocked_by_offline'] == true,
       blockedByProductionMode: json['blocked_by_production_mode'] == true,
       wouldExceedBudget: json['would_exceed_budget'] == true,
+    );
+  }
+}
+
+@immutable
+class StagedClipInfo {
+  const StagedClipInfo({
+    required this.exists,
+    required this.sceneNumber,
+    this.filename,
+    this.sizeBytes = 0,
+    this.provider,
+    this.model,
+    this.estimatedCostUsd = 0.0,
+    this.durationSeconds,
+    this.taskId,
+    this.createdAt,
+  });
+
+  final bool exists;
+  final int sceneNumber;
+  final String? filename;
+  final int sizeBytes;
+  final String? provider;
+  final String? model;
+  final double estimatedCostUsd;
+  final double? durationSeconds;
+  final String? taskId;
+  final String? createdAt;
+
+  factory StagedClipInfo.fromJson(Map<String, dynamic> json) {
+    return StagedClipInfo(
+      exists: json['exists'] == true,
+      sceneNumber: _optIntSafe(json['scene_number']) ?? 0,
+      filename: _optStrSafe(json['filename']),
+      sizeBytes: _optIntSafe(json['size_bytes']) ?? 0,
+      provider: _optStrSafe(json['provider']),
+      model: _optStrSafe(json['model']),
+      estimatedCostUsd: json['estimated_cost_usd'] is num
+          ? (json['estimated_cost_usd'] as num).toDouble()
+          : 0.0,
+      durationSeconds: json['duration_seconds'] is num
+          ? (json['duration_seconds'] as num).toDouble()
+          : null,
+      taskId: _optStrSafe(json['task_id']),
+      createdAt: _optStrSafe(json['created_at']),
     );
   }
 }

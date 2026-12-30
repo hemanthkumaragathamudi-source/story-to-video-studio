@@ -44,6 +44,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
   bool _busy = false;
   bool _useCharMemory = true;
   String _providerId = 'ffmpeg';
+  String _runwayModel = 'gen4_turbo';
   String _generationMode = 'image_to_video';
   VideoPrepareResult? _result;
   String? _error;
@@ -79,6 +80,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
         durationSeconds: dur,
         negativePrompt: _negPromptCtrl.text.trim(),
         useCharacterMemory: _useCharMemory,
+        model: _providerId == 'runway' ? _runwayModel : null,
       );
       if (mounted) {
         setState(() => _result = res);
@@ -175,6 +177,36 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                                 },
                         ),
                       ),
+                      if (_providerId == 'runway')
+                        SizedBox(
+                          width: 135,
+                          child: DropdownButtonFormField<String>(
+                            initialValue: _runwayModel,
+                            isExpanded: true,
+                            isDense: true,
+                            decoration:
+                                const InputDecoration(labelText: 'Model'),
+                            items: kRunwayModels
+                                .map(
+                                  (m) => DropdownMenuItem<String>(
+                                    value: m,
+                                    child: Text(m,
+                                        style: const TextStyle(fontSize: 11)),
+                                  ),
+                                )
+                                .toList(),
+                            onChanged: _busy
+                                ? null
+                                : (v) {
+                                    if (v != null && v != _runwayModel) {
+                                      setState(() {
+                                        _runwayModel = v;
+                                        _result = null;
+                                      });
+                                    }
+                                  },
+                          ),
+                        ),
                       SizedBox(
                         width: 155,
                         child: DropdownButtonFormField<String>(
@@ -309,6 +341,8 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                         _badge(
                           'est: \$${res.estimatedCostUsd.toStringAsFixed(2)}',
                         ),
+                        if (res.model != null && res.model!.isNotEmpty)
+                          _badge('model: ${res.model}'),
                         if (res.requiresPaidApproval)
                           _badge('requires paid approval'),
                         if (res.blockedByOffline)

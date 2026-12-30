@@ -3256,7 +3256,9 @@ class StudioApiClient {
     double? durationSeconds,
     String negativePrompt = '',
     bool useCharacterMemory = true,
+    String? model,
   }) async {
+    final cleanModel = model?.trim();
     final response = await _client
         .post(
           _endpoint(
@@ -3269,6 +3271,7 @@ class StudioApiClient {
             'duration_seconds': ?durationSeconds,
             'negative_prompt': negativePrompt,
             'use_character_memory': useCharacterMemory,
+            if (cleanModel != null && cleanModel.isNotEmpty) 'model': cleanModel,
           }),
         )
         .timeout(const Duration(seconds: 15));
@@ -3281,6 +3284,65 @@ class StudioApiClient {
     return VideoPrepareResult.fromJson(
       jsonDecode(response.body) as Map<String, dynamic>,
     );
+  }
+
+  Future<StagedClipInfo> getStagedClip(String projectId, int sceneNumber) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to fetch staged clip info.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return StagedClipInfo.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<Map<String, dynamic>> acceptStagedClip(
+    String projectId,
+    int sceneNumber,
+  ) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/accept',
+          ),
+        )
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to accept staged clip.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> rejectStagedClip(
+    String projectId,
+    int sceneNumber,
+  ) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to reject staged clip.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
   }
 
   Future<ProjectCacheInfo> getProjectCache(String projectId) async {
