@@ -16,6 +16,7 @@ class CharacterRefsStrip extends StatefulWidget {
     required this.inkColor,
     required this.secondaryColor,
     required this.mutedColor,
+    this.outfits = const <CharacterOutfit>[],
   });
 
   final StudioApiClient api;
@@ -26,6 +27,7 @@ class CharacterRefsStrip extends StatefulWidget {
   final Color inkColor;
   final Color secondaryColor;
   final Color mutedColor;
+  final List<CharacterOutfit> outfits;
 
   @override
   State<CharacterRefsStrip> createState() => _CharacterRefsStripState();
@@ -38,6 +40,7 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
   bool _busy = false;
   int _imgVersion = 0;
   String _selectedCategory = 'custom';
+  int? _selectedOutfitId;
   String? _error;
 
   @override
@@ -89,6 +92,9 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
         filePath: path,
         category: _selectedCategory,
         isPrimary: _refs.isEmpty,
+        outfitId: widget.outfits.any((o) => o.id == _selectedOutfitId)
+            ? _selectedOutfitId
+            : null,
       );
       _imgVersion++;
       await _load();
@@ -281,6 +287,48 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
                       },
               ),
             ),
+            if (widget.outfits.isNotEmpty)
+              SizedBox(
+                width: 130,
+                child: DropdownButtonFormField<int?>(
+                  key: ValueKey<String>(
+                    'ref-outfit-${widget.outfits.length}-${_selectedOutfitId ?? 'none'}',
+                  ),
+                  initialValue:
+                      widget.outfits.any((o) => o.id == _selectedOutfitId)
+                          ? _selectedOutfitId
+                          : null,
+                  isExpanded: true,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 6,
+                    ),
+                  ),
+                  items: <DropdownMenuItem<int?>>[
+                    const DropdownMenuItem<int?>(
+                      value: null,
+                      child: Text(
+                        'General ref',
+                        style: TextStyle(fontSize: 10),
+                      ),
+                    ),
+                    for (final o in widget.outfits)
+                      DropdownMenuItem<int?>(
+                        value: o.id,
+                        child: Text(
+                          o.name,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 10),
+                        ),
+                      ),
+                  ],
+                  onChanged: _uploading
+                      ? null
+                      : (v) => setState(() => _selectedOutfitId = v),
+                ),
+              ),
             TextButton.icon(
               onPressed: _uploading || _busy ? null : _upload,
               icon: const Icon(Icons.add_photo_alternate_outlined, size: 14),
@@ -323,6 +371,12 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
     final dimText = (ref.width != null && ref.height != null)
         ? '${ref.width}x${ref.height}'
         : null;
+    final outfitName = ref.outfitId == null
+        ? null
+        : widget.outfits
+            .where((o) => o.id == ref.outfitId)
+            .map((o) => o.name)
+            .firstOrNull;
 
     return Container(
       width: 146,
@@ -405,6 +459,16 @@ class _CharacterRefsStripState extends State<CharacterRefsStrip> {
                       fontSize: 9,
                       fontFamily: 'monospace',
                       color: widget.mutedColor,
+                    ),
+                  ),
+                if (outfitName != null)
+                  Text(
+                    'Outfit: $outfitName',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 9,
+                      color: widget.secondaryColor,
                     ),
                   ),
                 const SizedBox(height: 2),

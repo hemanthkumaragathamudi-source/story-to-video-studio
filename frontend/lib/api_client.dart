@@ -2629,6 +2629,7 @@ class StudioApiClient {
     String category = 'custom',
     String? description,
     bool isPrimary = false,
+    int? outfitId,
   }) async {
     final request = http.MultipartRequest(
       'POST',
@@ -2644,6 +2645,9 @@ class StudioApiClient {
       request.fields['description'] = description.trim();
     }
     request.fields['is_primary'] = isPrimary ? 'true' : 'false';
+    if (outfitId != null) {
+      request.fields['outfit_id'] = outfitId.toString();
+    }
     request.files.add(await http.MultipartFile.fromPath('file', filePath));
     final streamed =
         await _client.send(request).timeout(const Duration(seconds: 60));
@@ -2757,6 +2761,112 @@ class StudioApiClient {
     if (response.statusCode < 200 || response.statusCode >= 300) {
       throw ApiException(
         _extractErrorDetail(response, 'Failed to delete reference image.'),
+        statusCode: response.statusCode,
+      );
+    }
+  }
+
+  Future<List<CharacterOutfit>> listCharacterOutfits({
+    required String projectId,
+    required int characterId,
+  }) async {
+    final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/outfits',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to load character outfits.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body);
+    if (decoded is! List) {
+      throw const ApiException('Unexpected response from /outfits.');
+    }
+    return decoded
+        .whereType<Map<String, dynamic>>()
+        .map(CharacterOutfit.fromJson)
+        .toList();
+  }
+
+  Future<CharacterOutfit> addCharacterOutfit({
+    required String projectId,
+    required int characterId,
+    required String name,
+    String? description,
+    bool isDefault = false,
+  }) async {
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/outfits',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(<String, dynamic>{
+            'name': name.trim(),
+            'description': (description != null && description.trim().isNotEmpty)
+                ? description.trim()
+                : null,
+            'is_default': isDefault,
+          }),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to create outfit.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CharacterOutfit.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<CharacterOutfit> updateCharacterOutfit({
+    required String projectId,
+    required int characterId,
+    required int outfitId,
+    required Map<String, dynamic> updates,
+  }) async {
+    final response = await _client
+        .patch(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/outfits/$outfitId',
+          ),
+          headers: const <String, String>{'Content-Type': 'application/json'},
+          body: jsonEncode(updates),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to update outfit.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return CharacterOutfit.fromJson(
+      jsonDecode(response.body) as Map<String, dynamic>,
+    );
+  }
+
+  Future<void> deleteCharacterOutfit({
+    required String projectId,
+    required int characterId,
+    required int outfitId,
+  }) async {
+    final response = await _client
+        .delete(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/characters/$characterId/outfits/$outfitId',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to delete outfit.'),
         statusCode: response.statusCode,
       );
     }

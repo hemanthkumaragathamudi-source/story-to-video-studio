@@ -1709,6 +1709,56 @@ class StoryAnalysisRecord {
 }
 
 @immutable
+class CharacterOutfit {
+  const CharacterOutfit({
+    required this.id,
+    required this.projectId,
+    required this.characterId,
+    required this.name,
+    this.description,
+    this.isDefault = false,
+    this.sortOrder = 0,
+    this.createdAt,
+    this.updatedAt,
+  });
+
+  final int id;
+  final String projectId;
+  final int characterId;
+  final String name;
+  final String? description;
+  final bool isDefault;
+  final int sortOrder;
+  final String? createdAt;
+  final String? updatedAt;
+
+  factory CharacterOutfit.fromJson(Map<String, dynamic> json) {
+    String? cleanOpt(dynamic v) {
+      final t = v?.toString().trim();
+      return (t == null || t.isEmpty) ? null : t;
+    }
+
+    int? optInt(dynamic v) {
+      if (v is int) return v;
+      if (v is num) return v.toInt();
+      return int.tryParse(v?.toString() ?? '');
+    }
+
+    return CharacterOutfit(
+      id: optInt(json['id']) ?? 0,
+      projectId: (json['project_id'] ?? '').toString(),
+      characterId: optInt(json['character_id']) ?? 0,
+      name: (json['name'] ?? '').toString(),
+      description: cleanOpt(json['description']),
+      isDefault: json['is_default'] == true || json['is_default'] == 1,
+      sortOrder: optInt(json['sort_order']) ?? 0,
+      createdAt: cleanOpt(json['created_at']),
+      updatedAt: cleanOpt(json['updated_at']),
+    );
+  }
+}
+
+@immutable
 class CharacterReferenceItem {
   const CharacterReferenceItem({
     required this.id,
@@ -1724,6 +1774,7 @@ class CharacterReferenceItem {
     this.width,
     this.height,
     this.sizeBytes,
+    this.outfitId,
     this.createdAt,
   });
 
@@ -1740,6 +1791,7 @@ class CharacterReferenceItem {
   final int? width;
   final int? height;
   final int? sizeBytes;
+  final int? outfitId;
   final String? createdAt;
 
   String get filename {
@@ -1778,6 +1830,7 @@ class CharacterReferenceItem {
       width: optInt(json['width']),
       height: optInt(json['height']),
       sizeBytes: optInt(json['size_bytes']),
+      outfitId: optInt(json['outfit_id']),
       createdAt: cleanOpt(json['created_at']),
     );
   }

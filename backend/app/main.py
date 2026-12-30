@@ -26,17 +26,20 @@ from app.models.database import (
     VALID_CONSISTENCY_MODES,
     VALID_REFERENCE_CATEGORIES,
     add_character,
+    add_character_outfit,
     add_character_reference,
     add_image_asset,
     add_shot,
     append_scene,
     apply_scene_reorder,
     delete_character,
+    delete_character_outfit,
     delete_character_reference,
     delete_image_asset,
     delete_scene,
     delete_shot,
     get_character,
+    get_character_outfit,
     get_character_reference as db_get_character_reference,
     get_document_page,
     get_image_asset,
@@ -47,6 +50,7 @@ from app.models.database import (
     get_scene,
     get_shot,
     init_db,
+    list_character_outfits,
     list_character_references,
     list_characters,
     list_document_pages,
@@ -81,6 +85,7 @@ from app.models.database import (
     split_scene_row,
     update_audio_license,
     update_character,
+    update_character_outfit,
     update_character_reference,
     update_document_page,
     update_project_export_settings,
@@ -305,10 +310,23 @@ class CharacterReferenceUpdateRequest(BaseModel):
     category: str | None = None
     description: str | None = None
     is_primary: bool | None = None
+    outfit_id: int | None = None
 
 
 class CharacterReferenceReorderRequest(BaseModel):
     ref_ids: list[int] = Field(..., min_length=1)
+
+
+class CharacterOutfitCreateRequest(BaseModel):
+    name: str = Field(..., min_length=1)
+    description: str | None = None
+    is_default: bool = False
+
+
+class CharacterOutfitUpdateRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    is_default: bool | None = None
 
 
 def _clean_optional_text(value: str | None) -> str | None:
@@ -3676,6 +3694,7 @@ async def upload_character_extra_reference(
     category: str = Form(default="custom"),
     description: str | None = Form(default=None),
     is_primary: bool = Form(default=False),
+    outfit_id: str | None = Form(default=None),
 ) -> dict[str, Any]:
     try:
         project_dir = _resolve_project_dir(project_id)
@@ -3683,6 +3702,17 @@ async def upload_character_extra_reference(
             raise HTTPException(status_code=404, detail="Character not found.")
         clean_category = (category.strip().lower() if isinstance(category, str) else "custom") or "custom"
         clean_is_primary = bool(is_primary) if isinstance(is_primary, bool) else False
+        clean_outfit_id: int | None = None
+        if isinstance(outfit_id, str) and outfit_id.strip():
+            try:
+                clean_outfit_id = int(outfit_id.strip())
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="outfit_id must be an integer.") from exc
+            if get_character_outfit(project_id, character_id, clean_outfit_id) is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="outfit_id does not belong to this character and project.",
+                )
         if clean_category not in VALID_REFERENCE_CATEGORIES:
             raise HTTPException(
                 status_code=400,
@@ -3717,6 +3747,7 @@ async def upload_character_extra_reference(
             width=w,
             height=h,
             size_bytes=len(data),
+            outfit_id=clean_outfit_id,
         )
     finally:
         await file.close()
@@ -3746,6 +3777,17 @@ async def edit_character_extra_reference(
         elif key == "is_primary":
             if value is not None:
                 cleaned["is_primary"] = bool(value)
+        elif key == "outfit_id":
+            if value is None:
+                cleaned["outfit_id"] = None
+            else:
+                oid = int(value)
+                if get_character_outfit(project_id, character_id, oid) is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="outfit_id does not belong to this character and project.",
+                    )
+                cleaned["outfit_id"] = oid
         else:
             cleaned[key] = _clean_optional_text(value)
     updated = update_character_reference(project_id, character_id, ref_id, **cleaned)
@@ -3825,6 +3867,81 @@ async def reorder_character_extra_references(
             detail="ref_ids must be an exact permutation of this character's reference images.",
         )
     return reorder_character_references(project_id, character_id, payload.ref_ids)
+
+
+# --- Stage 2: Character Outfits ---
+
+
+@app.get("/projects/{project_id}/characters/{character_id}/outfits")
+async def get_character_outfits(project_id: str, character_id: int) -> list[dict[str, Any]]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    return list_character_outfits(project_id, character_id)
+
+
+@app.post("/projects/{project_id}/characters/{character_id}/outfits", status_code=201)
+async def create_character_outfit(
+    project_id: str,
+    character_id: int,
+    payload: CharacterOutfitCreateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    name = payload.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Outfit name must not be empty.")
+    return add_character_outfit(
+        project_id,
+        character_id,
+        name=name,
+        description=_clean_optional_text(payload.description),
+        is_default=bool(payload.is_default),
+    )
+
+
+@app.patch("/projects/{project_id}/characters/{character_id}/outfits/{outfit_id}")
+async def edit_character_outfit(
+    project_id: str,
+    character_id: int,
+    outfit_id: int,
+    payload: CharacterOutfitUpdateRequest,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    raw_updates = payload.model_dump(exclude_unset=True)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw_updates.items():
+        if key == "name":
+            if value is None or not str(value).strip():
+                raise HTTPException(status_code=400, detail="Outfit name must not be empty.")
+            cleaned["name"] = str(value).strip()
+        elif key == "is_default":
+            if value is not None:
+                cleaned["is_default"] = bool(value)
+        else:
+            cleaned[key] = _clean_optional_text(value)
+    updated = update_character_outfit(project_id, character_id, outfit_id, **cleaned)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Outfit not found.")
+    return updated
+
+
+@app.delete("/projects/{project_id}/characters/{character_id}/outfits/{outfit_id}")
+async def remove_character_outfit(
+    project_id: str,
+    character_id: int,
+    outfit_id: int,
+) -> dict[str, Any]:
+    _validate_project_id(project_id)
+    if get_character(project_id, character_id) is None:
+        raise HTTPException(status_code=404, detail="Character not found.")
+    deleted = delete_character_outfit(project_id, character_id, outfit_id)
+    if deleted is None:
+        raise HTTPException(status_code=404, detail="Outfit not found.")
+    return {"deleted": True, "outfit_id": outfit_id}
 
 
 @app.delete("/projects/{project_id}/characters/{character_id}/references/{ref_id}")

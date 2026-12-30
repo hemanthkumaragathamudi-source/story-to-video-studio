@@ -12,6 +12,7 @@ import 'services/api_key_storage.dart';
 import 'settings_page.dart';
 import 'widgets/assets_panel.dart';
 import 'widgets/audio_studio_panel.dart';
+import 'widgets/character_outfits_section.dart';
 import 'widgets/character_refs_strip.dart';
 import 'widgets/confirm_dialog.dart';
 import 'widgets/document_panel.dart';
@@ -1694,6 +1695,7 @@ class _DashboardPageState extends State<DashboardPage> {
         kConsistencyModes.contains(character.consistencyMode)
             ? character.consistencyMode
             : 'locked';
+    List<CharacterOutfit> dialogOutfits = <CharacterOutfit>[];
     String? selectedVoice = _ttsVoices.any((v) => v.id == character.voicePreset)
         ? character.voicePreset
         : null;
@@ -2203,6 +2205,21 @@ class _DashboardPageState extends State<DashboardPage> {
                           ),
                         ),
                         const SizedBox(height: 12),
+                        CharacterOutfitsSection(
+                          api: _api,
+                          projectId: project.id,
+                          characterId: character.id,
+                          surfaceColor: _Palette.surface,
+                          borderColor: _Palette.border,
+                          subtleColor: _Palette.subtle,
+                          inkColor: _Palette.ink,
+                          secondaryColor: _Palette.inkSecondary,
+                          mutedColor: _Palette.inkMuted,
+                          onOutfitsChanged: (list) {
+                            setDialogState(() => dialogOutfits = list);
+                          },
+                        ),
+                        const SizedBox(height: 12),
                         CharacterRefsStrip(
                           api: _api,
                           projectId: project.id,
@@ -2212,6 +2229,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           inkColor: _Palette.ink,
                           secondaryColor: _Palette.inkSecondary,
                           mutedColor: _Palette.inkMuted,
+                          outfits: dialogOutfits,
                         ),
                         if (dialogError != null) ...<Widget>[
                           const SizedBox(height: 10),
