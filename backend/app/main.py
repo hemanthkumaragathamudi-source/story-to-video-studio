@@ -380,6 +380,7 @@ class VideoPrepareRequest(BaseModel):
     negative_prompt: str = ""
     use_character_memory: bool = True
     model: str | None = None
+    prompt_override: str | None = None
 
 
 def _resolve_runway_model(model: str | None) -> str:
@@ -4596,9 +4597,13 @@ async def prepare_scene_video_request(
     char_context = "\n".join(c["prompt_block"] for c in bundle["characters"] if c.get("prompt_block"))
     keyframe_path = str(scene.get("keyframe_path") or "")
 
+    compiled_prompt = bundle["prompt_text"] or str(scene.get("visual_prompt") or scene.get("title") or "")
+    raw_override = payload.prompt_override.strip() if isinstance(payload.prompt_override, str) else ""
+    effective_prompt = raw_override if raw_override else compiled_prompt
+
     req = VideoGenerationRequest(
         keyframe_path=keyframe_path,
-        prompt_text=bundle["prompt_text"] or str(scene.get("visual_prompt") or scene.get("title") or ""),
+        prompt_text=effective_prompt,
         output_path=f"storage/projects/{project_id}/clips/scene_{scene['scene_number']}.mp4",
         duration_seconds=duration,
         aspect_ratio=aspect_ratio,
@@ -4656,6 +4661,8 @@ async def prepare_scene_video_request(
         "scene_number": scene.get("scene_number"),
         "provider_id": pid,
         "model": selected_model,
+        "compiled_prompt": compiled_prompt,
+        "prompt_override_used": bool(raw_override),
         "capabilities": caps,
         "request_preview": {
             "generation_mode": req.generation_mode,
@@ -5905,6 +5912,27 @@ def _staged_meta_path(staging_dir: Path, scene_number: int) -> Path:
     return (staging_dir / f"scene_{int(scene_number)}.meta.json").resolve()
 
 
+def _validate_staged_filename(staging_dir: Path, raw_name: str) -> Path:
+    """Strictly validate a staged clip filename and ensure containment inside staging_dir."""
+    cleaned = (raw_name or "").strip()
+    if (
+        not cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or not _STAGED_FILENAME_RE.match(cleaned)
+    ):
+        raise HTTPException(status_code=400, detail="Invalid staged clip filename.")
+    staged_file = (staging_dir / cleaned).resolve()
+    if staging_dir not in staged_file.parents:
+        raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
+    return staged_file
+
+
+def _attempt_meta_path(staging_dir: Path, filename: str) -> Path:
+    return (staging_dir / f"{Path(filename).stem}.meta.json").resolve()
+
+
 def _write_staged_clip_meta(
     *,
     staging_dir: Path,
@@ -5917,8 +5945,11 @@ def _write_staged_clip_meta(
     task_id: str | None = None,
 ) -> None:
     staging_dir.mkdir(parents=True, exist_ok=True)
-    meta_path = _staged_meta_path(staging_dir, scene_number)
-    if staging_dir not in meta_path.parents:
+    # Write per-attempt sidecar so earlier attempts remain browsable, plus update
+    # legacy scene_{n}.meta.json pointer to newest attempt for backward compatibility.
+    attempt_meta = _attempt_meta_path(staging_dir, filename)
+    legacy_meta = _staged_meta_path(staging_dir, scene_number)
+    if staging_dir not in attempt_meta.parents or staging_dir not in legacy_meta.parents:
         raise HTTPException(status_code=400, detail="Invalid staging metadata path.")
     payload = {
         "scene_number": int(scene_number),
@@ -5930,86 +5961,111 @@ def _write_staged_clip_meta(
         "task_id": task_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    with tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        prefix=".meta_",
-        suffix=".json",
-        dir=str(staging_dir),
-        delete=False,
-    ) as tmp:
-        tmp_path = Path(tmp.name)
-        json.dump(payload, tmp, indent=2)
-    os.replace(tmp_path, meta_path)
+    for dest in (attempt_meta, legacy_meta):
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".meta_",
+            suffix=".json",
+            dir=str(staging_dir),
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(payload, tmp, indent=2)
+        os.replace(tmp_path, dest)
 
 
-def _read_staged_clip_meta(staging_dir: Path, scene_number: int) -> tuple[dict[str, Any] | None, Path | None]:
+def _list_staged_clips(staging_dir: Path, scene_number: int) -> list[tuple[dict[str, Any], Path]]:
+    """Return all valid staged attempts for scene_number, newest first."""
+    if not staging_dir.is_dir():
+        return []
+    meta_files: list[Path] = []
+    meta_files.extend(sorted(staging_dir.glob(f"scene_{int(scene_number)}_*.meta.json")))
+    legacy_meta = _staged_meta_path(staging_dir, scene_number)
+    if staging_dir in legacy_meta.parents and legacy_meta.is_file():
+        meta_files.append(legacy_meta)
+
+    seen: set[str] = set()
+    items: list[tuple[dict[str, Any], Path]] = []
+    for mp in meta_files:
+        if staging_dir not in mp.parents or not mp.is_file():
+            continue
+        try:
+            data = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        raw_name = str(data.get("filename") or "").strip()
+        staged_file = _validate_staged_filename(staging_dir, raw_name)
+        if staged_file.name in seen:
+            continue
+        if not staged_file.is_file():
+            continue
+        seen.add(staged_file.name)
+        items.append((data, staged_file))
+
+    items.sort(
+        key=lambda pair: (str(pair[0].get("created_at") or ""), pair[1].name),
+        reverse=True,
+    )
+    return items
+
+
+def _read_staged_clip_meta(
+    staging_dir: Path,
+    scene_number: int,
+    filename: str | None = None,
+) -> tuple[dict[str, Any] | None, Path | None]:
     if not staging_dir.is_dir():
         return None, None
-    meta_path = _staged_meta_path(staging_dir, scene_number)
-    if staging_dir not in meta_path.parents or not meta_path.is_file():
+    clean_name = filename.strip() if isinstance(filename, str) else ""
+    if clean_name:
+        target = _validate_staged_filename(staging_dir, clean_name)
+        attempt_mp = _attempt_meta_path(staging_dir, target.name)
+        if staging_dir in attempt_mp.parents and attempt_mp.is_file():
+            try:
+                data = json.loads(attempt_mp.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and target.is_file():
+                    return data, target
+            except (OSError, json.JSONDecodeError):
+                pass
+        for data, sf in _list_staged_clips(staging_dir, scene_number):
+            if sf.name == target.name:
+                return data, sf
         return None, None
-    try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    items = _list_staged_clips(staging_dir, scene_number)
+    if not items:
         return None, None
-    if not isinstance(data, dict):
-        return None, None
-    raw_name = str(data.get("filename") or "").strip()
-    if (
-        not raw_name
-        or "/" in raw_name
-        or "\\" in raw_name
-        or ".." in raw_name
-        or not _STAGED_FILENAME_RE.match(raw_name)
-    ):
-        raise HTTPException(status_code=400, detail="Invalid staged clip filename.")
-    staged_file = (staging_dir / raw_name).resolve()
-    if staging_dir not in staged_file.parents:
-        raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
-    if not staged_file.is_file():
-        return None, None
-    return data, staged_file
+    return items[0]
 
 
-def _cleanup_scene_staging(staging_dir: Path, scene_number: int, keep_meta: bool = False) -> int:
+def _remove_single_staged_attempt(staging_dir: Path, scene_number: int, filename: str) -> int:
+    """Remove a single staged MP4 and its metadata without touching other attempts."""
     if not staging_dir.is_dir():
         return 0
+    target = _validate_staged_filename(staging_dir, filename)
     removed = 0
-    if not keep_meta:
-        meta_path = _staged_meta_path(staging_dir, scene_number)
-        if staging_dir in meta_path.parents and meta_path.is_file():
+    for candidate in (target, _attempt_meta_path(staging_dir, target.name)):
+        if staging_dir in candidate.parents and candidate.is_file():
             try:
-                meta_path.unlink()
+                candidate.unlink()
                 removed += 1
             except OSError:
                 pass
-    for cand in list(staging_dir.glob(f"scene_{int(scene_number)}_*.mp4")):
-        resolved = cand.resolve()
-        if staging_dir in resolved.parents and resolved.is_file():
-            try:
-                resolved.unlink()
+    legacy_meta = _staged_meta_path(staging_dir, scene_number)
+    if staging_dir in legacy_meta.parents and legacy_meta.is_file():
+        try:
+            legacy_data = json.loads(legacy_meta.read_text(encoding="utf-8"))
+            if isinstance(legacy_data, dict) and str(legacy_data.get("filename") or "") == target.name:
+                legacy_meta.unlink()
                 removed += 1
-            except OSError:
-                pass
+        except (OSError, json.JSONDecodeError):
+            pass
     return removed
 
 
-@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip")
-async def get_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
-    """Return metadata for a scene's staged paid clip, if one exists."""
-    _validate_project_id(project_id)
-    if scene_number < 1:
-        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
-    if get_project(project_id) is None:
-        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
-    if get_scene(project_id, scene_number) is None:
-        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
-    project_dir = _resolve_project_dir(project_id)
-    staging_dir = _resolve_staging_dir(project_dir)
-    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
-    if meta is None or staged_file is None:
-        return {"exists": False, "scene_number": scene_number}
+def _serialize_staged_clip(scene_number: int, meta: dict[str, Any], staged_file: Path) -> dict[str, Any]:
     return {
         "exists": True,
         "scene_number": scene_number,
@@ -6024,9 +6080,61 @@ async def get_staged_scene_clip(project_id: str, scene_number: int) -> dict[str,
     }
 
 
-@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip/file")
-async def get_staged_scene_clip_file(project_id: str, scene_number: int) -> FileResponse:
-    """Read-only endpoint serving a scene's staged paid MP4 inside clips/.staging/."""
+def _cleanup_scene_staging(staging_dir: Path, scene_number: int, keep_meta: bool = False) -> int:
+    if not staging_dir.is_dir():
+        return 0
+    removed = 0
+    if not keep_meta:
+        meta_path = _staged_meta_path(staging_dir, scene_number)
+        if staging_dir in meta_path.parents and meta_path.is_file():
+            try:
+                meta_path.unlink()
+                removed += 1
+            except OSError:
+                pass
+        for mp in list(staging_dir.glob(f"scene_{int(scene_number)}_*.meta.json")):
+            resolved = mp.resolve()
+            if staging_dir in resolved.parents and resolved.is_file():
+                try:
+                    resolved.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+    for cand in list(staging_dir.glob(f"scene_{int(scene_number)}_*.mp4")):
+        resolved = cand.resolve()
+        if staging_dir in resolved.parents and resolved.is_file():
+            try:
+                resolved.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clips")
+async def list_staged_scene_clips(project_id: str, scene_number: int) -> dict[str, Any]:
+    """Return all staged paid-clip attempts for a scene (newest first)."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    items = _list_staged_clips(staging_dir, scene_number)
+    attempts = [_serialize_staged_clip(scene_number, meta, sf) for meta, sf in items]
+    return {
+        "scene_number": scene_number,
+        "count": len(attempts),
+        "attempts": attempts,
+    }
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip")
+async def get_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
+    """Return metadata for a scene's newest staged paid clip, if one exists."""
     _validate_project_id(project_id)
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -6038,6 +6146,28 @@ async def get_staged_scene_clip_file(project_id: str, scene_number: int) -> File
     staging_dir = _resolve_staging_dir(project_dir)
     meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
     if meta is None or staged_file is None:
+        return {"exists": False, "scene_number": scene_number}
+    return _serialize_staged_clip(scene_number, meta, staged_file)
+
+
+@app.get("/projects/{project_id}/scenes/{scene_number}/staged-clip/file")
+async def get_staged_scene_clip_file(
+    project_id: str,
+    scene_number: int,
+    filename: str | None = None,
+) -> FileResponse:
+    """Read-only endpoint serving a scene's staged paid MP4 inside clips/.staging/."""
+    _validate_project_id(project_id)
+    if scene_number < 1:
+        raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
+    if get_project(project_id) is None:
+        raise HTTPException(status_code=404, detail=f"Project '{project_id}' not found.")
+    if get_scene(project_id, scene_number) is None:
+        raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
+    project_dir = _resolve_project_dir(project_id)
+    staging_dir = _resolve_staging_dir(project_dir)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number, filename=filename)
+    if meta is None or staged_file is None:
         raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
     if staging_dir not in staged_file.resolve().parents:
         raise HTTPException(status_code=400, detail="Staged clip path escapes staging directory.")
@@ -6045,7 +6175,11 @@ async def get_staged_scene_clip_file(project_id: str, scene_number: int) -> File
 
 
 @app.post("/projects/{project_id}/scenes/{scene_number}/staged-clip/accept")
-async def accept_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
+async def accept_staged_scene_clip(
+    project_id: str,
+    scene_number: int,
+    filename: str | None = None,
+) -> dict[str, Any]:
     """Atomically promote a scene's staged paid clip to clips/scene_{n}.mp4."""
     _validate_project_id(project_id)
     if scene_number < 1:
@@ -6057,10 +6191,11 @@ async def accept_staged_scene_clip(project_id: str, scene_number: int) -> dict[s
     project_dir = _resolve_project_dir(project_id)
     clips_dir = (project_dir / "clips").resolve()
     staging_dir = _resolve_staging_dir(project_dir)
-    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number, filename=filename)
     if meta is None or staged_file is None:
         raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
 
+    accepted_name = staged_file.name
     clips_dir.mkdir(parents=True, exist_ok=True)
     target_clip = (clips_dir / f"scene_{scene_number}.mp4").resolve()
     if clips_dir not in target_clip.parents:
@@ -6083,18 +6218,23 @@ async def accept_staged_scene_clip(project_id: str, scene_number: int) -> dict[s
         clip_path=rel_clip_path,
         clip_duration_seconds=clip_dur,
     )
-    _cleanup_scene_staging(staging_dir, scene_number, keep_meta=False)
+    _remove_single_staged_attempt(staging_dir, scene_number, accepted_name)
     return {
         "accepted": True,
         "scene_number": scene_number,
+        "accepted_filename": accepted_name,
         "clip_path": rel_clip_path,
         "scene": updated_scene,
     }
 
 
 @app.delete("/projects/{project_id}/scenes/{scene_number}/staged-clip")
-async def reject_staged_scene_clip(project_id: str, scene_number: int) -> dict[str, Any]:
-    """Reject and delete a scene's staged paid clip without touching the active clip."""
+async def reject_staged_scene_clip(
+    project_id: str,
+    scene_number: int,
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Reject and delete a staged paid-clip attempt without touching others or the active clip."""
     _validate_project_id(project_id)
     if scene_number < 1:
         raise HTTPException(status_code=400, detail="scene_number must be >= 1.")
@@ -6104,13 +6244,14 @@ async def reject_staged_scene_clip(project_id: str, scene_number: int) -> dict[s
         raise HTTPException(status_code=404, detail=f"Scene {scene_number} not found.")
     project_dir = _resolve_project_dir(project_id)
     staging_dir = _resolve_staging_dir(project_dir)
-    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number)
-    if meta is None and staged_file is None:
+    meta, staged_file = _read_staged_clip_meta(staging_dir, scene_number, filename=filename)
+    if meta is None or staged_file is None:
         raise HTTPException(status_code=404, detail=f"No staged clip found for scene {scene_number}.")
-    removed = _cleanup_scene_staging(staging_dir, scene_number, keep_meta=False)
+    removed = _remove_single_staged_attempt(staging_dir, scene_number, staged_file.name)
     return {
         "rejected": True,
         "scene_number": scene_number,
+        "rejected_filename": staged_file.name,
         "removed_files": removed,
     }
 

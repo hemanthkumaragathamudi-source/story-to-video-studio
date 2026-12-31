@@ -2714,6 +2714,8 @@ class VideoPrepareResult {
     required this.capabilities,
     required this.validation,
     this.promptText = '',
+    this.compiledPrompt = '',
+    this.promptOverrideUsed = false,
     this.referenceImagePaths = const <String>[],
     this.estimatedCostUsd = 0.0,
     this.requiresPaidApproval = false,
@@ -2729,6 +2731,8 @@ class VideoPrepareResult {
   final VideoCapabilities capabilities;
   final VideoPrepareValidation validation;
   final String promptText;
+  final String compiledPrompt;
+  final bool promptOverrideUsed;
   final List<String> referenceImagePaths;
   final double estimatedCostUsd;
   final bool requiresPaidApproval;
@@ -2743,6 +2747,7 @@ class VideoPrepareResult {
     final reqRaw = json['request_preview'];
     final reqMap = reqRaw is Map<String, dynamic> ? reqRaw : const <String, dynamic>{};
     final rawRefs = reqMap['reference_image_paths'];
+    final promptTxt = (reqMap['prompt_text'] ?? '').toString();
     return VideoPrepareResult(
       sceneId: _optIntSafe(json['scene_id']) ?? 0,
       providerId: (json['provider_id'] ?? 'ffmpeg').toString(),
@@ -2753,7 +2758,9 @@ class VideoPrepareResult {
       validation: VideoPrepareValidation.fromJson(
         valRaw is Map<String, dynamic> ? valRaw : const <String, dynamic>{},
       ),
-      promptText: (reqMap['prompt_text'] ?? '').toString(),
+      promptText: promptTxt,
+      compiledPrompt: (json['compiled_prompt'] ?? promptTxt).toString(),
+      promptOverrideUsed: json['prompt_override_used'] == true,
       referenceImagePaths: rawRefs is List
           ? rawRefs.map((e) => e.toString()).toList()
           : const <String>[],
