@@ -26,13 +26,22 @@ Versions and license expressions verified from installed `backend/.venv` package
 | `edge-tts` | `7.4.2` | LGPL-3.0-only AND MIT |
 | `pypdf` | `7.4.2` | BSD-3-Clause |
 
+### Optional Offline Python Dependencies (`backend/requirements-offline.txt`)
+Lazy-imported optional packages for local scanned-PDF rasterization and offline CPU OCR (not required in mandatory `backend/requirements.txt`):
+
+| Package | Pinned / Resolved Version | License | Notes |
+|---|---|---|---|
+| `pypdfium2` | `5.16.1` | BSD-3-Clause / Apache-2.0 | Scanned PDF page rasterization (PDFium). |
+| `Pillow` (`pillow`) | `13.0.0` | MIT-CMU / HPND | Image rendering & PNG encoding helper. |
+| `rapidocr-onnxruntime` | `1.2.3` | Apache-2.0 | Offline CPU OCR engine (bundled PP-OCR models Apache-2.0). |
+| `onnxruntime` *(transitive)* | `1.32.0` | MIT | CPU inference runtime for RapidOCR. |
+| `opencv-python` *(transitive)* | `5.1.0.95` | Apache-2.0 | Image preprocessing dependency for RapidOCR. |
+
 ### Optional / Uninstalled Python Packages
 The backend supports lazy, optional imports for these packages without requiring them in `requirements.txt`:
 
-- `pypdfium2` — scanned PDF page rasterization (Apache-2.0 / BSD-3-Clause; not installed)
-- `rapidocr-onnxruntime` — local OCR engine (Apache-2.0; not installed)
-- `piper-tts` — local neural TTS (MIT; not installed)
-- `kokoro-onnx` — local neural TTS (Apache-2.0; not installed)
+- `piper-tts` — local neural TTS (`OHF-Voice/piper1-gpl`, **GPL-3.0-or-later**; deferred, not installed)
+- `kokoro-onnx` — local neural TTS (MIT wrapper / Apache-2.0 weights / GPLv3 `espeak-ng` dependency; deferred, not installed)
 
 ---
 
