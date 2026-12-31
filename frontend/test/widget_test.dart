@@ -24,7 +24,7 @@ void main() {
     await tester.pumpWidget(const StoryToVideoApp());
     await tester.pump();
 
-    expect(find.text('STORY TO VIDEO STUDIO'), findsOneWidget);
+    expect(find.text('SVS'), findsNWidgets(2));
     expect(find.byIcon(Icons.settings_outlined), findsOneWidget);
     expect(find.text('Create Project'), findsOneWidget);
   });

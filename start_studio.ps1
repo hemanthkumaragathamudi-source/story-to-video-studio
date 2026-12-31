@@ -2,7 +2,7 @@
 .SYNOPSIS
     Launches Story-to-Video AI Studio (FastAPI backend + Flutter Windows desktop app).
 .DESCRIPTION
-    Checks prerequisites (backend\.venv, ffmpeg on PATH, Release frontend.exe),
+    Checks prerequisites (backend\.venv, ffmpeg on PATH, Release SVS.exe),
     reuses an existing healthy backend on -Port if already running, otherwise starts
     a hidden uvicorn process, waits for /health, runs the desktop app, and stops
     only the backend process started by this launcher when the app exits.
@@ -19,7 +19,7 @@ $ErrorActionPreference = 'Stop'
 $RepoRoot = $PSScriptRoot
 $BackendDir = Join-Path $RepoRoot 'backend'
 $PythonExe = Join-Path $BackendDir '.venv\Scripts\python.exe'
-$FrontendExe = Join-Path $RepoRoot 'frontend\build\windows\x64\runner\Release\frontend.exe'
+$FrontendExe = Join-Path $RepoRoot 'frontend\build\windows\x64\runner\Release\SVS.exe'
 $LogPath = Join-Path $RepoRoot 'storage\logs\backend.log'
 $HealthUrl = "http://127.0.0.1:$Port/health"
 
@@ -86,7 +86,7 @@ try {
         Write-Host "Backend ready at $HealthUrl (PID $($BackendProc.Id))." -ForegroundColor Green
     }
 
-    Write-Host "Launching Story-to-Video AI Studio..." -ForegroundColor Gray
+    Write-Host "Launching SVS - Story-to-Video AI Studio..." -ForegroundColor Gray
     $FrontendProc = Start-Process -FilePath $FrontendExe -WorkingDirectory (Split-Path $FrontendExe -Parent) -Wait -PassThru
     exit $FrontendProc.ExitCode
 } finally {

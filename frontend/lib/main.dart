@@ -227,7 +227,7 @@ class _StoryToVideoAppState extends State<StoryToVideoApp> {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Story to Video Studio',
+      title: 'SVS',
       debugShowCheckedModeBanner: false,
       theme: _buildLightTheme(),
       darkTheme: _buildDarkTheme(),

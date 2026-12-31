@@ -3037,19 +3037,20 @@ class _DashboardPageState extends State<DashboardPage> {
       child: Row(
         children: <Widget>[
           Container(
-            width: 28,
             height: 28,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
             decoration: BoxDecoration(
               color: _Palette.ink,
               borderRadius: BorderRadius.circular(4),
             ),
             alignment: Alignment.center,
             child: Text(
-              'S',
+              'SVS',
               style: TextStyle(
                 color: _Palette.inverseInk,
                 fontWeight: FontWeight.w700,
-                fontSize: 15,
+                fontSize: 12,
+                letterSpacing: 0.8,
               ),
             ),
           ),
@@ -3059,7 +3060,7 @@ class _DashboardPageState extends State<DashboardPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: <Widget>[
               Text(
-                'STORY TO VIDEO STUDIO',
+                'SVS',
                 style: TextStyle(
                   color: _Palette.ink,
                   fontSize: 13,
