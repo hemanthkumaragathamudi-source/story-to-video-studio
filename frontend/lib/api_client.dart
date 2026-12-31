@@ -3257,8 +3257,10 @@ class StudioApiClient {
     String negativePrompt = '',
     bool useCharacterMemory = true,
     String? model,
+    String? promptOverride,
   }) async {
     final cleanModel = model?.trim();
+    final cleanOverride = promptOverride?.trim();
     final response = await _client
         .post(
           _endpoint(
@@ -3272,6 +3274,8 @@ class StudioApiClient {
             'negative_prompt': negativePrompt,
             'use_character_memory': useCharacterMemory,
             if (cleanModel != null && cleanModel.isNotEmpty) 'model': cleanModel,
+            if (cleanOverride != null && cleanOverride.isNotEmpty)
+              'prompt_override': cleanOverride,
           }),
         )
         .timeout(const Duration(seconds: 15));
@@ -3286,8 +3290,15 @@ class StudioApiClient {
     );
   }
 
-  String stagedClipFileUrl(String projectId, int sceneNumber) =>
-      '$baseUrl/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/file';
+  String stagedClipFileUrl(String projectId, int sceneNumber, {String? filename}) {
+    final base =
+        '$baseUrl/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/file';
+    final clean = filename?.trim();
+    if (clean != null && clean.isNotEmpty) {
+      return '$base?filename=${Uri.encodeQueryComponent(clean)}';
+    }
+    return base;
+  }
 
   Future<StagedClipInfo> getStagedClip(String projectId, int sceneNumber) async {
     final response = await _client
@@ -3308,14 +3319,45 @@ class StudioApiClient {
     );
   }
 
-  Future<Map<String, dynamic>> acceptStagedClip(
+  Future<List<StagedClipInfo>> listStagedClips(
     String projectId,
     int sceneNumber,
   ) async {
     final response = await _client
+        .get(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clips',
+          ),
+        )
+        .timeout(const Duration(seconds: 10));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to list staged clip attempts.'),
+        statusCode: response.statusCode,
+      );
+    }
+    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+    final raw = decoded['attempts'];
+    if (raw is! List) return const <StagedClipInfo>[];
+    return raw
+        .whereType<Map<String, dynamic>>()
+        .map(StagedClipInfo.fromJson)
+        .toList();
+  }
+
+  Future<Map<String, dynamic>> acceptStagedClip(
+    String projectId,
+    int sceneNumber, {
+    String? filename,
+  }) async {
+    final clean = filename?.trim();
+    final qp = (clean != null && clean.isNotEmpty)
+        ? '?filename=${Uri.encodeQueryComponent(clean)}'
+        : '';
+    final response = await _client
         .post(
           _endpoint(
-            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/accept',
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip/accept$qp',
           ),
         )
         .timeout(const Duration(seconds: 20));
@@ -3330,18 +3372,50 @@ class StudioApiClient {
 
   Future<Map<String, dynamic>> rejectStagedClip(
     String projectId,
-    int sceneNumber,
-  ) async {
+    int sceneNumber, {
+    String? filename,
+  }) async {
+    final clean = filename?.trim();
+    final qp = (clean != null && clean.isNotEmpty)
+        ? '?filename=${Uri.encodeQueryComponent(clean)}'
+        : '';
     final response = await _client
         .delete(
           _endpoint(
-            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip',
+            '/projects/${Uri.encodeComponent(projectId)}/scenes/$sceneNumber/staged-clip$qp',
           ),
         )
         .timeout(const Duration(seconds: 10));
     if (response.statusCode != 200) {
       throw ApiException(
         _extractErrorDetail(response, 'Failed to reject staged clip.'),
+        statusCode: response.statusCode,
+      );
+    }
+    return jsonDecode(response.body) as Map<String, dynamic>;
+  }
+
+  Future<Map<String, dynamic>> cancelRunwayTask(
+    String projectId,
+    String taskId, {
+    String? runwayKey,
+  }) async {
+    final headers = <String, String>{};
+    final key = runwayKey?.trim();
+    if (key != null && key.isNotEmpty) {
+      headers['X-Runway-Key'] = key;
+    }
+    final response = await _client
+        .post(
+          _endpoint(
+            '/projects/${Uri.encodeComponent(projectId)}/videos/runway/cancel/${Uri.encodeComponent(taskId)}',
+          ),
+          headers: headers,
+        )
+        .timeout(const Duration(seconds: 20));
+    if (response.statusCode != 200) {
+      throw ApiException(
+        _extractErrorDetail(response, 'Failed to cancel remote Runway task.'),
         statusCode: response.statusCode,
       );
     }

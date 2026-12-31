@@ -6196,6 +6196,7 @@ class _DashboardPageState extends State<DashboardPage> {
                 _fetchProjectScenes(project.id);
                 _fetchReadiness(project.id);
               },
+              runwayApiKey: _apiKeys[ApiKeyProvider.runway],
             ),
           ],
           ShotsSection(

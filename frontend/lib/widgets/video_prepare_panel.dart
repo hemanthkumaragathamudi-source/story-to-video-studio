@@ -23,6 +23,8 @@ class VideoPreparePanel extends StatefulWidget {
     this.onPreviewStaged,
     this.onStagedClipChanged,
     this.initialStagedClip,
+    this.initialStagedClips,
+    this.runwayApiKey,
   });
 
   final StudioApiClient api;
@@ -41,6 +43,8 @@ class VideoPreparePanel extends StatefulWidget {
   final ValueChanged<StagedClipInfo>? onPreviewStaged;
   final VoidCallback? onStagedClipChanged;
   final StagedClipInfo? initialStagedClip;
+  final List<StagedClipInfo>? initialStagedClips;
+  final String? runwayApiKey;
 
   @override
   State<VideoPreparePanel> createState() => _VideoPreparePanelState();
@@ -49,7 +53,9 @@ class VideoPreparePanel extends StatefulWidget {
 class _VideoPreparePanelState extends State<VideoPreparePanel> {
   final TextEditingController _negPromptCtrl = TextEditingController();
   final TextEditingController _durCtrl = TextEditingController();
+  final TextEditingController _promptOverrideCtrl = TextEditingController();
   bool _expanded = false;
+  bool _showPromptOverride = false;
   bool _busy = false;
   bool _useCharMemory = true;
   String _providerId = 'ffmpeg';
@@ -57,7 +63,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
   String _generationMode = 'image_to_video';
   VideoPrepareResult? _result;
   String? _error;
-  StagedClipInfo? _stagedClip;
+  List<StagedClipInfo> _stagedClips = <StagedClipInfo>[];
   bool _stagedBusy = false;
   String? _stagedMessage;
 
@@ -65,40 +71,60 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
   void initState() {
     super.initState();
     _expanded = widget.initiallyExpanded;
-    _stagedClip = widget.initialStagedClip;
+    if (widget.initialStagedClips != null) {
+      _stagedClips = widget.initialStagedClips!.where((c) => c.exists).toList();
+    } else if (widget.initialStagedClip != null && widget.initialStagedClip!.exists) {
+      _stagedClips = <StagedClipInfo>[widget.initialStagedClip!];
+    }
     if (widget.defaultDurationSeconds != null) {
       _durCtrl.text = widget.defaultDurationSeconds!.toStringAsFixed(0);
     }
-    if (widget.initialStagedClip == null && widget.sceneNumber != null) {
-      _loadStagedClip();
+    if (widget.initialStagedClips == null &&
+        widget.initialStagedClip == null &&
+        widget.sceneNumber != null) {
+      _loadStagedClips();
     }
   }
 
-  Future<void> _loadStagedClip() async {
+  Future<void> _loadStagedClips() async {
     final sn = widget.sceneNumber;
     if (sn == null) return;
     try {
+      final list = await widget.api.listStagedClips(widget.projectId, sn);
+      if (mounted) {
+        setState(() => _stagedClips = list.where((c) => c.exists).toList());
+        return;
+      }
+    } catch (_) {
+      // Fallback to single-clip endpoint for legacy servers/tests.
+    }
+    try {
       final info = await widget.api.getStagedClip(widget.projectId, sn);
       if (mounted) {
-        setState(() => _stagedClip = info.exists ? info : null);
+        setState(() => _stagedClips = info.exists ? <StagedClipInfo>[info] : <StagedClipInfo>[]);
       }
     } catch (_) {
       // Quietly skip when offline or endpoint unavailable in legacy tests.
     }
   }
 
-  Future<void> _acceptStaged() async {
-    final sn = widget.sceneNumber ?? _stagedClip?.sceneNumber;
-    if (sn == null) return;
+  Future<void> _acceptStaged(StagedClipInfo target) async {
+    final sn = widget.sceneNumber ?? target.sceneNumber;
     setState(() {
       _stagedBusy = true;
       _stagedMessage = null;
     });
     try {
-      await widget.api.acceptStagedClip(widget.projectId, sn);
+      await widget.api.acceptStagedClip(
+        widget.projectId,
+        sn,
+        filename: target.filename,
+      );
       if (!mounted) return;
       setState(() {
-        _stagedClip = null;
+        _stagedClips = _stagedClips
+            .where((c) => c.filename != target.filename)
+            .toList();
         _stagedBusy = false;
         _stagedMessage = 'Accepted staged clip into active scene clip.';
       });
@@ -112,14 +138,14 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
     }
   }
 
-  Future<void> _rejectStaged() async {
-    final sn = widget.sceneNumber ?? _stagedClip?.sceneNumber;
-    if (sn == null) return;
+  Future<void> _rejectStaged(StagedClipInfo target) async {
+    final sn = widget.sceneNumber ?? target.sceneNumber;
+    final label = target.filename ?? 'Scene $sn staged clip';
     final confirmed = await showConfirmDialog(
       context,
       title: 'Reject Staged Clip',
       message:
-          'Delete the staged paid clip for Scene $sn? Your active scene clip will not be modified.',
+          'Delete staged attempt "$label" for Scene $sn? Other attempts and your active scene clip will not be modified.',
       confirmLabel: 'Reject',
       cancelLabel: 'Cancel',
     );
@@ -129,10 +155,16 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
       _stagedMessage = null;
     });
     try {
-      await widget.api.rejectStagedClip(widget.projectId, sn);
+      await widget.api.rejectStagedClip(
+        widget.projectId,
+        sn,
+        filename: target.filename,
+      );
       if (!mounted) return;
       setState(() {
-        _stagedClip = null;
+        _stagedClips = _stagedClips
+            .where((c) => c.filename != target.filename)
+            .toList();
         _stagedBusy = false;
         _stagedMessage = 'Rejected and removed staged clip.';
       });
@@ -142,6 +174,31 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
       setState(() {
         _stagedBusy = false;
         _stagedMessage = 'Reject failed: $e';
+      });
+    }
+  }
+
+  Future<void> _cancelRemoteTask(String taskId) async {
+    setState(() {
+      _stagedBusy = true;
+      _stagedMessage = null;
+    });
+    try {
+      final res = await widget.api.cancelRunwayTask(
+        widget.projectId,
+        taskId,
+        runwayKey: widget.runwayApiKey,
+      );
+      if (!mounted) return;
+      setState(() {
+        _stagedBusy = false;
+        _stagedMessage = (res['message'] ?? 'Cancellation requested.').toString();
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _stagedBusy = false;
+        _stagedMessage = 'Cancel failed: $e';
       });
     }
   }
@@ -156,6 +213,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
   void dispose() {
     _negPromptCtrl.dispose();
     _durCtrl.dispose();
+    _promptOverrideCtrl.dispose();
     super.dispose();
   }
 
@@ -166,6 +224,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
     });
     try {
       final dur = double.tryParse(_durCtrl.text.trim());
+      final overrideText = _promptOverrideCtrl.text.trim();
       final res = await widget.api.prepareSceneVideo(
         projectId: widget.projectId,
         sceneId: widget.sceneId,
@@ -175,6 +234,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
         negativePrompt: _negPromptCtrl.text.trim(),
         useCharacterMemory: _useCharMemory,
         model: _providerId == 'runway' ? _runwayModel : null,
+        promptOverride: overrideText.isNotEmpty ? overrideText : null,
       );
       if (mounted) {
         setState(() => _result = res);
@@ -203,8 +263,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
-          if (_stagedClip != null && _stagedClip!.exists)
-            _buildStagedBanner(_stagedClip!),
+          if (_stagedClips.isNotEmpty) _buildStagedSection(_stagedClips),
           if (_stagedMessage != null)
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 6, 10, 0),
@@ -374,6 +433,69 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
                   Wrap(
                     spacing: 8,
                     runSpacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: <Widget>[
+                      TextButton.icon(
+                        onPressed: _busy
+                            ? null
+                            : () => setState(() => _showPromptOverride = !_showPromptOverride),
+                        icon: Icon(
+                          _showPromptOverride
+                              ? Icons.expand_less
+                              : Icons.edit_note_outlined,
+                          size: 15,
+                        ),
+                        label: const Text(
+                          'Prompt Override',
+                          style: TextStyle(fontSize: 11),
+                        ),
+                      ),
+                      if (_promptOverrideCtrl.text.trim().isNotEmpty)
+                        TextButton.icon(
+                          onPressed: _busy
+                              ? null
+                              : () {
+                                  setState(() {
+                                    _promptOverrideCtrl.clear();
+                                    _result = null;
+                                  });
+                                },
+                          icon: const Icon(Icons.restore, size: 14),
+                          label: const Text(
+                            'Restore Compiled Prompt',
+                            style: TextStyle(fontSize: 11),
+                          ),
+                        ),
+                    ],
+                  ),
+                  if (_showPromptOverride) ...<Widget>[
+                    TextField(
+                      controller: _promptOverrideCtrl,
+                      enabled: !_busy,
+                      maxLines: 3,
+                      minLines: 2,
+                      onChanged: (_) => setState(() {}),
+                      style: TextStyle(fontSize: 11, color: widget.inkColor),
+                      decoration: const InputDecoration(
+                        labelText: 'Prompt override (dry-run only; never modifies scene)',
+                        isDense: true,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Original scene visual description stays intact in SQLite.',
+                      style: TextStyle(fontSize: 10, color: widget.mutedColor),
+                    ),
+                  ],
+                  const SizedBox(height: 6),
+                  Text(
+                    'Note: Audio from generated AI video does not automatically replace project dialogue, voice, music, or SFX.',
+                    style: TextStyle(fontSize: 10, color: widget.mutedColor),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
                     children: <Widget>[
                       OutlinedButton.icon(
                         onPressed: _busy ? null : _prepare,
@@ -535,10 +657,10 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
     );
   }
 
-  Widget _buildStagedBanner(StagedClipInfo info) {
-    final durLabel = info.durationSeconds != null
-        ? '${info.durationSeconds!.toStringAsFixed(1)}s'
-        : '—';
+  Widget _buildStagedSection(List<StagedClipInfo> items) {
+    final header = items.length > 1
+        ? 'STAGED CLIPS PENDING APPROVAL (${items.length} ATTEMPTS — NEWEST FIRST)'
+        : 'STAGED CLIP PENDING APPROVAL';
     return Container(
       margin: const EdgeInsets.fromLTRB(8, 8, 8, 0),
       padding: const EdgeInsets.all(10),
@@ -551,7 +673,7 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
           Text(
-            'STAGED CLIP PENDING APPROVAL',
+            header,
             style: TextStyle(
               fontSize: 10,
               fontWeight: FontWeight.w700,
@@ -560,47 +682,89 @@ class _VideoPreparePanelState extends State<VideoPreparePanel> {
             ),
           ),
           const SizedBox(height: 4),
-          Wrap(
-            spacing: 6,
-            runSpacing: 4,
-            children: <Widget>[
-              _badge('provider: ${info.provider ?? 'paid'}'),
-              if (info.model != null) _badge('model: ${info.model}'),
-              _badge('dur: $durLabel'),
-              _badge('size: ${_formatBytes(info.sizeBytes)}'),
-              _badge('est: \$${info.estimatedCostUsd.toStringAsFixed(2)}'),
-            ],
+          Text(
+            'Accepting promotes one attempt over the active scene clip. Generated video audio does not overwrite project dialogue/voice/music/SFX.',
+            style: TextStyle(fontSize: 9.5, color: widget.mutedColor),
           ),
-          const SizedBox(height: 8),
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: <Widget>[
-              if (widget.onPreviewStaged != null)
-                OutlinedButton.icon(
-                  onPressed: _stagedBusy
-                      ? null
-                      : () => widget.onPreviewStaged!(info),
-                  icon: const Icon(Icons.play_arrow, size: 14),
-                  label: const Text('Preview', style: TextStyle(fontSize: 11)),
-                ),
-              FilledButton.icon(
-                onPressed: _stagedBusy ? null : _acceptStaged,
-                icon: const Icon(Icons.check, size: 14),
-                label: Text(
-                  _stagedBusy ? 'Working...' : 'Accept Clip',
-                  style: const TextStyle(fontSize: 11),
-                ),
-              ),
-              OutlinedButton.icon(
-                onPressed: _stagedBusy ? null : _rejectStaged,
-                icon: const Icon(Icons.close, size: 14),
-                label: const Text('Reject', style: TextStyle(fontSize: 11)),
-              ),
-            ],
-          ),
+          for (var i = 0; i < items.length; i++) ...<Widget>[
+            const SizedBox(height: 8),
+            if (i > 0) Divider(height: 1, color: widget.borderColor),
+            if (i > 0) const SizedBox(height: 8),
+            _buildStagedItem(items[i], isNewest: i == 0, showIndex: items.length > 1, index: i + 1),
+          ],
         ],
       ),
+    );
+  }
+
+  Widget _buildStagedItem(
+    StagedClipInfo info, {
+    required bool isNewest,
+    required bool showIndex,
+    required int index,
+  }) {
+    final durLabel = info.durationSeconds != null
+        ? '${info.durationSeconds!.toStringAsFixed(1)}s'
+        : '—';
+    final hasTaskId = info.taskId != null && info.taskId!.isNotEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Wrap(
+          spacing: 6,
+          runSpacing: 4,
+          children: <Widget>[
+            if (showIndex) _badge(isNewest ? 'attempt #$index (newest)' : 'attempt #$index'),
+            if (info.filename != null) _badge(info.filename!),
+            _badge('provider: ${info.provider ?? 'paid'}'),
+            if (info.model != null) _badge('model: ${info.model}'),
+            _badge('dur: $durLabel'),
+            _badge('size: ${_formatBytes(info.sizeBytes)}'),
+            _badge('est: \$${info.estimatedCostUsd.toStringAsFixed(2)}'),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: <Widget>[
+            if (widget.onPreviewStaged != null)
+              OutlinedButton.icon(
+                onPressed: _stagedBusy
+                    ? null
+                    : () => widget.onPreviewStaged!(info),
+                icon: const Icon(Icons.play_arrow, size: 14),
+                label: const Text('Preview', style: TextStyle(fontSize: 11)),
+              ),
+            FilledButton.icon(
+              onPressed: _stagedBusy ? null : () => _acceptStaged(info),
+              icon: const Icon(Icons.check, size: 14),
+              label: Text(
+                _stagedBusy ? 'Working...' : 'Accept Clip',
+                style: const TextStyle(fontSize: 11),
+              ),
+            ),
+            OutlinedButton.icon(
+              onPressed: _stagedBusy ? null : () => _rejectStaged(info),
+              icon: const Icon(Icons.close, size: 14),
+              label: const Text('Reject', style: TextStyle(fontSize: 11)),
+            ),
+            if (hasTaskId && info.provider == 'runway')
+              OutlinedButton.icon(
+                onPressed: _stagedBusy ? null : () => _cancelRemoteTask(info.taskId!),
+                icon: const Icon(Icons.cancel_outlined, size: 14),
+                label: const Text('Cancel Remote Task', style: TextStyle(fontSize: 11)),
+              ),
+          ],
+        ),
+        if (hasTaskId && info.provider == 'runway') ...<Widget>[
+          const SizedBox(height: 4),
+          Text(
+            'Note: Cancellation may not prevent vendor charges already incurred.',
+            style: TextStyle(fontSize: 9.5, color: widget.mutedColor),
+          ),
+        ],
+      ],
     );
   }
 
