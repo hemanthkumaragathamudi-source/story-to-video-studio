@@ -19,6 +19,7 @@ import 'widgets/video_prepare_panel.dart';
 import 'widgets/confirm_dialog.dart';
 import 'widgets/document_panel.dart';
 import 'widgets/jobs_panel.dart';
+import 'widgets/paste_story_editor.dart';
 import 'widgets/production_mode_bar.dart';
 import 'widgets/readiness_card.dart';
 import 'widgets/shots_section.dart';
@@ -155,6 +156,10 @@ class _DashboardPageState extends State<DashboardPage> {
 
   PlatformFile? _selectedFile;
   int? _selectedFileSize;
+  bool _pasteStoryMode = false;
+  final TextEditingController _pasteStoryFilenameController =
+      TextEditingController(text: 'story.txt');
+  final TextEditingController _pasteStoryTextController = TextEditingController();
   bool _isUploading = false;
   UploadResult? _lastUploadResult;
   String? _uploadError;
@@ -197,6 +202,8 @@ class _DashboardPageState extends State<DashboardPage> {
     _jobsPollTimer?.cancel();
     _titleController.dispose();
     _storyFilenameController.dispose();
+    _pasteStoryFilenameController.dispose();
+    _pasteStoryTextController.dispose();
     _charNameController.dispose();
     _charDescController.dispose();
     _charVoiceController.dispose();
@@ -844,6 +851,8 @@ class _DashboardPageState extends State<DashboardPage> {
       _projectJobs = <StudioJob>[];
       _readiness = null;
       _storyFilenameController.text = project.latestStoryFilename ?? '';
+      _pasteStoryFilenameController.text = 'story.txt';
+      _pasteStoryTextController.clear();
     });
     await Future.wait<void>(<Future<void>>[
       _fetchProjectScenes(project.id),
@@ -2834,6 +2843,8 @@ class _DashboardPageState extends State<DashboardPage> {
         _scenesError = null;
         _charactersError = null;
         _storyFilenameController.clear();
+        _pasteStoryFilenameController.text = 'story.txt';
+        _pasteStoryTextController.clear();
         _titleController.clear();
       });
 
@@ -6410,9 +6421,69 @@ class _DashboardPageState extends State<DashboardPage> {
               color: _Palette.inkMuted,
             ),
           ),
-          const SizedBox(height: 16),
-          Container(
-            padding: const EdgeInsets.all(16),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: <Widget>[
+              ChoiceChip(
+                label: const Text('Upload File'),
+                selected: !_pasteStoryMode,
+                onSelected: _isUploading
+                    ? null
+                    : (_) => setState(() => _pasteStoryMode = false),
+              ),
+              ChoiceChip(
+                label: const Text('Paste Story'),
+                selected: _pasteStoryMode,
+                onSelected: _isUploading
+                    ? null
+                    : (_) => setState(() => _pasteStoryMode = true),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          if (_pasteStoryMode)
+            PasteStoryEditor(
+              api: _api,
+              projectId: project.id,
+              filenameController: _pasteStoryFilenameController,
+              textController: _pasteStoryTextController,
+              isUploading: _isUploading,
+              bgColor: _Palette.bg,
+              surfaceColor: _Palette.surface,
+              borderColor: _Palette.border,
+              inkColor: _Palette.ink,
+              secondaryColor: _Palette.inkSecondary,
+              mutedColor: _Palette.inkMuted,
+              onUploadStarted: () {
+                setState(() {
+                  _isUploading = true;
+                  _uploadError = null;
+                  _lastUploadResult = null;
+                });
+              },
+              onUploadSuccess: (result) {
+                setState(() {
+                  project.uploads.insert(0, result);
+                  if (isStoryFilename(result.filename)) {
+                    _storyFilenameController.text = result.filename;
+                  }
+                  _lastUploadResult = result;
+                  _isUploading = false;
+                });
+                _fetchReadiness(project.id);
+              },
+              onUploadError: (message) {
+                setState(() {
+                  _uploadError = message;
+                  _isUploading = false;
+                });
+              },
+            )
+          else
+            Container(
+              padding: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               color: _Palette.bg,
               border: Border.all(color: _Palette.border),
