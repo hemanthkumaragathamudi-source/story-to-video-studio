@@ -1,3 +1,3 @@
 {
-    "cmake.sourceDirectory": "C:/Users/heman/story-to-video-studio/frontend/windows"
+    "cmake.sourceDirectory": "${workspaceFolder}/frontend/windows"
 }

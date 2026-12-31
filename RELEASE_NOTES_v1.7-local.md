@@ -45,3 +45,11 @@
 - **Veo 3.1 endpoint status:** `veo-3.1-generate-preview` was sunset Oct 22, 2026; set `VEO_MODEL` to an active Gemini replacement or configure Vertex AI GA before live use.
 - **F3 deferred:** `piper-tts` (`OHF-Voice/piper1-gpl`, **GPL-3.0-or-later**) and `kokoro-onnx` remain uninstalled; fully offline narration falls back to local mock WAV (`edge-tts` requires internet).
 - **External GPLv3 FFmpeg:** Invoked from `PATH`, not bundled in the repository or Release folder.
+
+---
+
+## Post-Tag Update (`main` @ `252bdb3`)
+
+- **Paste Story Editor (`ed6eceb` / `252bdb3`):** Added the **Upload File** / **Paste Story** toggle inside the `UPLOAD SOURCE FILE` card (`paste_story_editor.dart`), uploading inline UTF-8 text directly to `POST /projects/{id}/upload` with filename sanitization and live character count.
+- **Updated Flutter Test Count:** **`56/56 OK`** (includes 2 new tests in `frontend/test/paste_story_upload_test.dart`; `flutter analyze` `0` issues).
+- **Manual Windows GUI Acceptance:** Passed the full 10-step manual Windows acceptance pass (including Paste Story editor, FFmpeg + `edge-tts` MP4 export, clean shutdown, and restart persistence).

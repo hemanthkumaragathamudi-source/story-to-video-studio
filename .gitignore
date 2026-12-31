@@ -4,12 +4,20 @@ __pycache__/
 *.py[cod]
 .env
 *.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.log
 
 # Project storage (keep .gitkeep)
 storage/projects/*
 !storage/projects/.gitkeep
 storage/logs/*
 !storage/logs/.gitkeep
+storage_backup_*/
 
 # Flutter
 build/
