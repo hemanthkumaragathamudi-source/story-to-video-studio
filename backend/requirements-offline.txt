@@ -1,0 +1,14 @@
+# Optional offline upgrades for Story-to-Video AI Studio (NOT required in backend/requirements.txt).
+# Install manually into backend/.venv when you want local scanned-PDF rasterization and offline OCR:
+#   backend\.venv\Scripts\python.exe -m pip install -r backend\requirements-offline.txt
+#
+# Verified on Python 3.14.7 / Windows x64 (prebuilt binary wheels, zero conflicts).
+
+# Scanned PDF page rasterization (BSD-3-Clause / Apache-2.0)
+pypdfium2==5.16.1
+
+# Image encoding/saving helper used by pypdfium2 and RapidOCR (MIT-CMU / HPND)
+pillow==13.0.0
+
+# Offline CPU OCR engine (Apache-2.0; pulls onnxruntime MIT + opencv-python Apache-2.0)
+rapidocr-onnxruntime==1.2.3
